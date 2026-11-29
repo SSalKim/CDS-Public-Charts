@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import re
 import unittest
 from unittest.mock import Mock,patch
 
@@ -33,17 +34,53 @@ class BatchWindowTests(unittest.TestCase):
         for field,value in (("MINUTES_INPUT","20"),("CYCLE_INPUT","2026111812"),("DRY_RUN","true")):
             self.assertNotIn("--adaptive-rollover",action_args("coordinator",{**env,field:value}))
 
-    def test_only_ready_operational_work_extends_once_to_thirty_minutes(self):
+    def test_ready_operational_work_extends_in_steps_up_to_forty_five_minutes(self):
         clock=[100.]
         window=BatchWindow(20,adaptive=True,clock=lambda:clock[0])
         clock[0]=1209
-        self.assertEqual(window.extend(True),0)
+        self.assertEqual(window.extend(True),0,"only inside the last 90 seconds")
         clock[0]=1210
-        self.assertEqual(window.extend(False),0)
+        self.assertEqual(window.extend(False),0,"nothing ready, the run hands over")
         self.assertEqual(window.extend(True),600)
         self.assertEqual(window.deadline,1900)
+        self.assertEqual(window.extend(True),0,"one step per deadline")
         clock[0]=1810
+        self.assertEqual(window.extend(True),600)
+        self.assertEqual(window.deadline,2500)
+        clock[0]=2410
+        self.assertEqual(window.extend(True),300,"capped at 45 minutes from the start")
+        self.assertEqual(window.deadline,2800)
+        clock[0]=2710
         self.assertEqual(window.extend(True),0)
+        self.assertEqual(window.extra_seconds,1500)
+
+    def test_backlog_stops_extending_once_the_queue_drains(self):
+        clock=[0.]
+        window=BatchWindow(20,adaptive=True,clock=lambda:clock[0])
+        clock[0]=1150
+        self.assertEqual(window.extend(True),600)
+        clock[0]=1750
+        self.assertEqual(window.extend(False),0)
+        self.assertEqual(window.deadline,1800)
+
+    def test_extension_after_late_intake_still_stops_at_forty_five_minutes(self):
+        clock=[0.]
+        window=BatchWindow(20,adaptive=True,clock=lambda:clock[0])
+        clock[0]=1150
+        self.assertEqual(window.admit(lambda:True),550)
+        clock[0]=1700
+        self.assertEqual(window.extend(True),600)
+        self.assertEqual(window.deadline,2350)
+        clock[0]=2300
+        self.assertEqual(window.extend(True),350)
+        self.assertEqual(window.deadline,2700)
+
+    def test_job_timeout_leaves_room_after_the_longest_run(self):
+        from pathlib import Path
+        from public_charts.resources import BACKLOG_MAX_MINUTES
+        workflow=(Path(__file__).resolve().parents[1]/".github/workflows/public_charts.yml").read_text(encoding="utf-8")
+        timeout=int(re.search(r"^    timeout-minutes: (\d+)",workflow,re.M).group(1))
+        self.assertGreaterEqual(timeout,BACKLOG_MAX_MINUTES+12,"drain, final publish and job setup need room")
 
     def test_short_manual_and_expired_windows_never_extend(self):
         for minutes,adaptive in ((1,True),(20,False),(30,True),(0,True)):

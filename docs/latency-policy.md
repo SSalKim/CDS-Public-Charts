@@ -23,9 +23,12 @@ environments and Node artifact modules can be reused on a persistent runner;
 their signatures include the interpreter/runtime identity and dependency pins.
 GitHub-hosted machines remain ephemeral and still install their isolated runtime.
 
-Normal automatic production opts into one ready-operational-backlog extension
-near its preparation cutoff. A normal 20-minute dispatch can continue to at most
-30 minutes; explicit manual budgets and chosen-cycle jobs are not extended.
+Normal automatic production opts into ready-operational-backlog extensions near
+its preparation cutoff: while ready work is still waiting at the deadline, the run
+continues in ten-minute steps, to at most 45 minutes from its start (job timeout 60).
+Each handoff costs about seven minutes in which no new render starts, so a busy
+peak (GFS, AIGFS and CMC at 00/12Z) is better served by one longer run than by two.
+Explicit manual budgets and chosen-cycle jobs are not extended.
 
 Each rollover leaves about five minutes in which no run accepts new leads (about
 three minutes of drain, then about two of dispatch and setup). A model cycle that
