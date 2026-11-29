@@ -86,10 +86,15 @@ LATE_INTAKE_SECONDS = 600
 LATE_INTAKE_MAX_MINUTES = 40
 # Reopening only pays off when there is still time to prepare and render a few leads.
 LATE_INTAKE_MIN_PREPARE_SECONDS = 180
+# Each handoff to the next run leaves the render slots idle for about seven minutes (drain,
+# job start, prefetch). While ready work is still waiting at the deadline, the run keeps going
+# in ten-minute steps instead, up to 45 minutes from its start; the job timeout is 60 minutes.
+BACKLOG_EXTENSION_SECONDS = 600
+BACKLOG_MAX_MINUTES = 45
 
 
 class BatchWindow:
-    """Allow one bounded rollover deferral for already-ready operational work."""
+    """Defer the rollover, in bounded steps, while ready operational work is waiting."""
 
     def __init__(self,minutes,*,adaptive=False,clock=None):
         self.clock=clock or time.monotonic
@@ -99,12 +104,16 @@ class BatchWindow:
         self.late_seconds=0
 
     def extend(self,ready):
-        if (not ready or not self.adaptive or self.extra_seconds or not 10<=self.minutes<30
+        if (not ready or not self.adaptive or self.deadline is None or not 10<=self.minutes<30
                 or not self.deadline-90<=self.clock()<self.deadline):
             return 0
-        self.extra_seconds=min(600,(30-self.minutes)*60)
-        self.deadline+=self.extra_seconds
-        return self.extra_seconds
+        target=min(self.deadline+BACKLOG_EXTENSION_SECONDS,self.started+BACKLOG_MAX_MINUTES*60)
+        if target<=self.deadline:
+            return 0
+        extra=target-self.deadline
+        self.extra_seconds+=extra
+        self.deadline=target
+        return extra
 
     def admit(self,fresh):
         """Reopen once, during the rollover, for a model cycle this run has not started.

@@ -62,9 +62,9 @@ The [CDS viewer](https://ssalkim.github.io/CDS/) and VTG remain in
   Post-publication cleanup uses up to 12 bounded I/O threads, prioritizing larger
   expired images within the same 90-second submission and 900-file limits.
   Ownership, folder, ETag, exact-manifest and cached-link grace checks are unchanged.
-- Automatic production may defer rollover once when already-ready operational
-  work remains near the normal deadline: the total dispatch budget is capped at
-  30 minutes. Explicit manual budgets, dry runs, forced runs and selected-cycle
+- Automatic production defers rollover in ten-minute steps while already-ready
+  operational work remains at the deadline: the total dispatch budget is capped at
+  45 minutes (job timeout 60). Explicit manual budgets, dry runs, forced runs and selected-cycle
   jobs do not opt in. In-flight transfers and renderer drain limits remain bounded.
 - Helper selection runs on the GitHub coordinator without a separate route job.
   Both Drive inventories are still freshly verified but their independent reads
