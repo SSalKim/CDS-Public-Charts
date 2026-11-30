@@ -11,6 +11,17 @@ class ResourceTests(unittest.TestCase):
         self.assertEqual(worker_count(memory=12*1024**3, cpus=4), 4)
         self.assertEqual(worker_count(memory=8*1024**3, cpus=16), 4)
 
+    def test_github_hosted_runner_with_ample_memory_gets_a_fifth_render_slot(self):
+        gib=1024**3
+        self.assertEqual(worker_count(memory=14*gib, cpus=4, extra_slot=True), 5)
+        self.assertEqual(worker_count("5", memory=14*gib, cpus=4, extra_slot=True), 5)
+        self.assertEqual(worker_count("4", memory=14*gib, cpus=4, extra_slot=True), 4)
+        self.assertEqual(worker_count(memory=11*gib, cpus=4, extra_slot=True), 4, "not enough spare memory")
+        self.assertEqual(worker_count(memory=14*gib, cpus=2, extra_slot=True), 2, "too few CPUs")
+        self.assertEqual(worker_count(memory=14*gib, cpus=16), 4, "laptops and helpers keep four")
+        self.assertEqual(worker_count("5", memory=14*gib, cpus=16), 4)
+        self.assertEqual(worker_count(local=True, extra_slot=True), 1)
+
     def test_wsl_memory_or_cpu_limits_reduce_parallelism(self):
         self.assertEqual(worker_count(memory=6*1024**3, cpus=16), 3)
         self.assertEqual(worker_count(memory=4*1024**3, cpus=16), 2)

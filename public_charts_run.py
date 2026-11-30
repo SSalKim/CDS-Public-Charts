@@ -742,7 +742,7 @@ def main():
     parser.add_argument("--start-cycle", help="Never produce initialization cycles before this UTC YYYYMMDDHH")
     parser.add_argument("--hours", nargs="+", type=int)
     parser.add_argument("--max-leads", type=int, default=2)
-    parser.add_argument("--workers", choices=("auto", "1", "2", "3", "4"), default="auto",
+    parser.add_argument("--workers", choices=("auto", "1", "2", "3", "4", "5"), default="auto",
                         help="Separate renderers, capped by available CPU and memory")
     parser.add_argument("--upload-workers", type=int, choices=(1, 2, 3, 4), default=3)
     parser.add_argument("--prepare-workers", type=int, choices=(1, 2, 3, 4), default=4,
@@ -771,7 +771,8 @@ def main():
     parser.add_argument("--check-drive", action="store_true")
     parser.add_argument("--finalize-cleanup", action="store_true")
     args = parser.parse_args()
-    args.workers = worker_count(args.workers, local=args.local)
+    args.workers = worker_count(args.workers, local=args.local,
+                                extra_slot=os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted")
     if not 1 <= args.publish_interval_seconds <= 60 or not 5 <= args.refresh_seconds <= 120:
         parser.error("Publication must use 1-60 seconds and source-plan refresh 5-120 seconds")
     if not 0 <= args.state_interval_seconds <= 300:

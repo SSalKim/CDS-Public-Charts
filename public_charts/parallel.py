@@ -501,8 +501,8 @@ def execute_leads(queue, work, workers, consume, *, force=False, raw_override=No
                   memory_budget=None, can_prepare=None, target_valid=None, prepare_workers=2,
                   helper_memory_wait=None):
     """consume runs only on the main process, including after renderer failures."""
-    if workers not in (1, 2, 3, 4) or workers > 1 and raw_override:
-        raise ValueError("Use one to four workers; a local cache override requires one")
+    if workers not in (1, 2, 3, 4, 5) or workers > 1 and raw_override:
+        raise ValueError("Use one to five workers; a local cache override requires one")
     if renderer is not None and prefetcher is None:
         prefetch = False
     # Preparation is mostly network wait, so a slow source (CMC, ICON) must not hold every
