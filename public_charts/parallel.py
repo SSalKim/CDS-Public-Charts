@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import shutil
 import signal
+import sys
 import time
 import traceback
 from queue import Queue, Empty, Full
@@ -62,6 +63,23 @@ def check_task_cancelled():
         raise SourceDeferred("task_revoked")
 
 
+def release_memory():
+    """Hand freed heap back to the OS between tasks.
+
+    Render processes live for the whole run. glibc keeps freed arrays in its heap, so a worker
+    that rendered a UKMO lead stayed near 1.6 GiB while it then rendered 550 MiB AIFS leads,
+    and the memory budget learned those inflated peaks. malloc_trim returns the free pages.
+    """
+    gc.collect()
+    if not sys.platform.startswith("linux"):
+        return False
+    try:
+        import ctypes
+        return bool(ctypes.CDLL("libc.so.6").malloc_trim(0))
+    except (OSError, AttributeError):
+        return False
+
+
 def invoke_task(slot, function, *args):
     global _TASK_SLOT
     _TASK_SLOT=slot
@@ -69,6 +87,7 @@ def invoke_task(slot, function, *args):
         return function(*args)
     finally:
         _TASK_SLOT=None
+        release_memory()
 
 
 def initialize_renderer(events=None, cancelled=None, task_flags=None, work=None):
