@@ -6,7 +6,8 @@ No grid resolution, scientific formula, product or image dimensions change.
 
 ## Compute
 
-- Each node has at most four render processes and two preparation processes.
+- Each node has at most four render processes (five on a GitHub-hosted runner with
+  at least 12 GiB free) and its preparation processes.
   Both pools share one physical-memory budget; these are caps, not guaranteed
   concurrent allocations. Completed preparations wait on disk, with at most
   one renderer-pool-sized queue of prepared leads, with up to two extra disk

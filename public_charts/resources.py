@@ -59,7 +59,13 @@ def cpu_capacity():
     return max(1, count)
 
 
-def worker_count(requested="auto", *, local=False, memory=None, cpus=None):
+# A GitHub-hosted runner (4 vCPU, 16 GB) stayed 40-63% CPU busy and kept 10-12 GB free in
+# its busiest runs with four render slots: renders also wait on reads and uploads. A fifth
+# slot uses that idle time; the memory budget still gates every start.
+EXTRA_RENDER_SLOT_MEMORY = 12*1024**3
+
+
+def worker_count(requested="auto", *, local=False, memory=None, cpus=None, extra_slot=False):
     if local and requested == "auto":
         return 1
     free = available_memory() if memory is None else memory
@@ -68,6 +74,8 @@ def worker_count(requested="auto", *, local=False, memory=None, cpus=None):
     if free is not None and free < 3*1024**3:
         cap = 1
     cap = min(cap, cpus, 4)
+    if extra_slot and not local and cap == 4 and free is not None and free >= EXTRA_RENDER_SLOT_MEMORY:
+        cap = 5
     return cap if requested == "auto" else min(int(requested), cap)
 
 

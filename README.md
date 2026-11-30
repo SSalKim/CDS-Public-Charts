@@ -113,7 +113,9 @@ The [CDS viewer](https://ssalkim.github.io/CDS/) and VTG remain in
   coordinator saves and publishes the manifest. Network concurrency is unchanged;
   only the coordinator reserves bytes, records results and publishes URLs.
 - Rendering defaults to `auto`: up to four processes, limited by effective CPU
-  and available memory (including WSL/container limits). Windows host headroom is
+  and available memory (including WSL/container limits). A GitHub-hosted runner
+  with four CPUs and at least 12 GiB free gets a fifth render process, since its
+  CPUs sit partly idle while renders read inputs and upload. Windows host headroom is
   also sampled. Model-independent admission reserves 1 GiB free in Linux and
   1.5 GiB on Windows, plus growth room for every active worker. New starts pause
   under memory pressure and resume when headroom recovers; running work is not
@@ -145,7 +147,7 @@ The [CDS viewer](https://ssalkim.github.io/CDS/) and VTG remain in
   in-flight work is drained and published after the dispatch deadline.
 - A missing +000h, or two missing nonzero leads, pauses that model/cycle for two
   minutes during lookahead. An unseen cycle gets one readiness probe at a time,
-  so absent data cannot occupy all four workers. Late rain postpones only that
+  so absent data cannot occupy every worker. Late rain postpones only that
   lead's surface products, not subsequent upper-air leads.
 - Disk-backed lookahead prepares upcoming leads while ready leads render within
   the same four-process budget. Each renderer fetches rain/winter inputs on one

@@ -437,6 +437,20 @@ class StagingTests(unittest.TestCase):
             self.assertEqual(sorted(received),[(0,None),(6,None),(12,None)])
             self.assertFalse(budget.tasks)
 
+    def test_five_render_slots_finish_every_lead(self):
+        with tempfile.TemporaryDirectory() as directory:
+            received=[]
+            budget=WorkerMemoryBudget(5,memory_reader=lambda:14*1024**3,host_reader=lambda:None)
+            hours=(0,6,12,18,24,30,36)
+            execute_leads(LeadQueue([target(hour=h) for h in hours],set(),len(hours)),directory,5,
+                          lambda item,staged:received.append((item["hour"],staged["error"])),
+                          renderer=saturated_renderer,prefetch=True,prefetcher=saturated_prepare,
+                          memory_budget=budget,prepare_workers=4)
+            self.assertEqual(sorted(received),[(h,None) for h in hours])
+            self.assertFalse(budget.tasks)
+        with self.assertRaises(ValueError):
+            execute_leads(LeadQueue([target()],set(),1),".",6,lambda *_:None)
+
     def test_live_prefetch_rechecks_pending_inputs_after_one_minute(self):
         queue = LeadQueue([target()],set(),2)
         with tempfile.TemporaryDirectory() as directory:
