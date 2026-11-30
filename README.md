@@ -64,7 +64,8 @@ The [CDS viewer](https://ssalkim.github.io/CDS/) and VTG remain in
   Ownership, folder, ETag, exact-manifest and cached-link grace checks are unchanged.
 - Automatic production defers rollover in ten-minute steps while already-ready
   operational work remains at the deadline: the total dispatch budget is capped at
-  45 minutes (job timeout 60). Explicit manual budgets, dry runs, forced runs and selected-cycle
+  45 minutes (job timeout 60), or 30 minutes on the slowest hosted CPUs (EPYC 7763,
+  Platinum 8370C) so a peak moves to a faster runner sooner. Explicit manual budgets, dry runs, forced runs and selected-cycle
   jobs do not opt in. In-flight transfers and renderer drain limits remain bounded.
 - Helper selection runs on the GitHub coordinator without a separate route job.
   Both Drive inventories are still freshly verified but their independent reads

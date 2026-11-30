@@ -54,6 +54,22 @@ class BatchWindowTests(unittest.TestCase):
         self.assertEqual(window.extend(True),0)
         self.assertEqual(window.extra_seconds,1500)
 
+    def test_slow_runner_cpus_extend_once_then_hand_over(self):
+        from public_charts.resources import backlog_max_minutes
+        self.assertEqual(backlog_max_minutes("AMD EPYC 7763 64-Core Processor"),30)
+        self.assertEqual(backlog_max_minutes("Intel(R) Xeon(R) Platinum 8370C CPU @ 2.80GHz"),30)
+        for fast in ("Intel(R) Xeon(R) 6975P-C","AMD EPYC 9V45 96-Core Processor",
+                     "AMD EPYC 9V74 80-Core Processor","INTEL(R) XEON(R) PLATINUM 8573C",None,""):
+            self.assertEqual(backlog_max_minutes(fast),45,fast)
+        clock=[0.]
+        window=BatchWindow(20,adaptive=True,clock=lambda:clock[0],backlog_max_minutes=30)
+        clock[0]=1150
+        self.assertEqual(window.extend(True),600)
+        self.assertEqual(window.deadline,1800)
+        clock[0]=1750
+        self.assertEqual(window.extend(True),0,"30 minutes reached: the next job gets a fresh runner")
+        self.assertEqual(window.deadline,1800)
+
     def test_backlog_stops_extending_once_the_queue_drains(self):
         clock=[0.]
         window=BatchWindow(20,adaptive=True,clock=lambda:clock[0])
