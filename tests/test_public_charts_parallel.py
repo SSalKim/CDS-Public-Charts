@@ -4,6 +4,7 @@ import io
 import json
 import os
 from pathlib import Path
+import sys
 import tempfile
 import time
 import threading
@@ -390,6 +391,27 @@ class QueueTests(unittest.TestCase):
         self.assertEqual(queue.next(active), target("cmc", 75))
         active.add(("cmc", CYCLE, 75))
         self.assertIsNone(queue.next(active))
+
+
+class WorkerMemoryReleaseTests(unittest.TestCase):
+    def test_every_task_hands_memory_back_even_when_it_fails(self):
+        from unittest.mock import patch
+        from public_charts import parallel
+        with patch.object(parallel,"release_memory") as release:
+            self.assertEqual(parallel.invoke_task(0,lambda value:value*2,21),42)
+            with self.assertRaises(RuntimeError):
+                parallel.invoke_task(1,lambda:(_ for _ in ()).throw(RuntimeError("boom")))
+        self.assertEqual(release.call_count,2)
+        self.assertIsNone(parallel._TASK_SLOT)
+
+    def test_release_trims_glibc_on_linux_and_is_a_no_op_elsewhere(self):
+        from unittest.mock import patch
+        from public_charts import parallel
+        with patch.object(parallel.sys,"platform","win32"), patch.object(parallel.gc,"collect") as collect:
+            self.assertFalse(parallel.release_memory())
+            collect.assert_called_once()
+        if sys.platform.startswith("linux"):
+            self.assertIsInstance(parallel.release_memory(),bool)
 
 
 class StagingTests(unittest.TestCase):
