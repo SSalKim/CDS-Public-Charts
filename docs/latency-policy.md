@@ -28,6 +28,9 @@ its preparation cutoff: while ready work is still waiting at the deadline, the r
 continues in ten-minute steps, to at most 45 minutes from its start (job timeout 60).
 Each handoff costs about seven minutes in which no new render starts, so a busy
 peak (GFS, AIGFS and CMC at 00/12Z) is better served by one longer run than by two.
+On the slowest hosted CPUs (AMD EPYC 7763 and Xeon Platinum 8370C, which render
+about 1.4-1.5x slower than the median runner) the cap is 30 minutes instead: one
+step, then the next job, which usually lands on a faster CPU, takes the rest.
 Explicit manual budgets and chosen-cycle jobs are not extended.
 
 Each rollover leaves about five minutes in which no run accepts new leads (about

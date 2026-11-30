@@ -99,14 +99,29 @@ LATE_INTAKE_MIN_PREPARE_SECONDS = 180
 # in ten-minute steps instead, up to 45 minutes from its start; the job timeout is 60 minutes.
 BACKLOG_EXTENSION_SECONDS = 600
 BACKLOG_MAX_MINUTES = 45
+# Hosted runners differ: these CPUs render about 1.4-1.5x slower than the median runner
+# (11-26..11-29: EPYC 7763 1.52x over 20 runs, Platinum 8370C 1.43x over 4). Holding one of
+# them for 45 minutes keeps a peak on the slow machine; after one step the run hands over,
+# and the next job usually lands on a faster CPU.
+SLOW_RENDER_CPUS = ("EPYC 7763", "Platinum 8370C")
+SLOW_CPU_BACKLOG_MAX_MINUTES = 30
+
+
+def backlog_max_minutes(cpu_model):
+    """Rollover budget for ready backlog on this runner's CPU."""
+    model = (cpu_model or "").casefold()
+    if any(marker.casefold() in model for marker in SLOW_RENDER_CPUS):
+        return SLOW_CPU_BACKLOG_MAX_MINUTES
+    return BACKLOG_MAX_MINUTES
 
 
 class BatchWindow:
     """Defer the rollover, in bounded steps, while ready operational work is waiting."""
 
-    def __init__(self,minutes,*,adaptive=False,clock=None):
+    def __init__(self,minutes,*,adaptive=False,clock=None,backlog_max_minutes=BACKLOG_MAX_MINUTES):
         self.clock=clock or time.monotonic
         self.minutes,self.adaptive,self.extra_seconds=minutes,adaptive,0
+        self.backlog_max_minutes=backlog_max_minutes
         self.started=self.clock()
         self.deadline=self.started+minutes*60 if minutes else None
         self.late_seconds=0
@@ -115,7 +130,7 @@ class BatchWindow:
         if (not ready or not self.adaptive or self.deadline is None or not 10<=self.minutes<30
                 or not self.deadline-90<=self.clock()<self.deadline):
             return 0
-        target=min(self.deadline+BACKLOG_EXTENSION_SECONDS,self.started+BACKLOG_MAX_MINUTES*60)
+        target=min(self.deadline+BACKLOG_EXTENSION_SECONDS,self.started+self.backlog_max_minutes*60)
         if target<=self.deadline:
             return 0
         extra=target-self.deadline

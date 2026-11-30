@@ -22,7 +22,7 @@ from public_charts_publish import publish_manifest
 from public_charts.uploads import UploadPool, UploadBudgetExceeded, StreamingUploads
 from public_charts.resources import (LaptopLease, ResourceSampler, available_memory, windows_available_memory,
                                      cpu_capacity, cpu_identity, worker_count, WorkerMemoryBudget,
-                                     BatchWindow, BACKLOG_MAX_MINUTES, LATE_INTAKE_MAX_MINUTES)
+                                     BatchWindow, backlog_max_minutes, LATE_INTAKE_MAX_MINUTES)
 
 ROOT = Path(__file__).resolve().parent
 MANIFEST_PATH = ROOT / "data/public_charts_manifest.json"
@@ -581,7 +581,8 @@ def run(args, store=None):
     memory_budget = WorkerMemoryBudget(args.workers)
     acquired = lease.acquire()
     batch_window=BatchWindow(minutes,adaptive=getattr(args,"adaptive_rollover",False) and not local
-                            and not args.cycle and not args.hours and not args.force)
+                            and not args.cycle and not args.hours and not args.force,
+                            backlog_max_minutes=backlog_max_minutes(cpu_identity().get("cpu_model")))
     stop_reason = None
     if minutes and not local and getattr(args,"source_monitor",False):
         from public_charts.monitor import SourceMonitor
@@ -600,7 +601,7 @@ def run(args, store=None):
             if remote and not remote.disabled:
                 remote.deadline+=extra
             print(json.dumps({"event":"batch_extended","reason":"ready_operational_backlog",
-                              "extra_seconds":round(extra,1),"maximum_budget_minutes":BACKLOG_MAX_MINUTES}),flush=True)
+                              "extra_seconds":round(extra,1),"maximum_budget_minutes":batch_window.backlog_max_minutes}),flush=True)
         late=batch_window.admit(lambda:queue.fresh_cycle_waiting())
         if late:
             if remote and not remote.disabled:
@@ -657,7 +658,7 @@ def run(args, store=None):
                       "prepared_cache_ttl_hours":24,"batch_drain_seconds":90,
                       "adaptive_batch_max_minutes":30 if batch_window.adaptive else minutes,
                       "late_intake_max_minutes":LATE_INTAKE_MAX_MINUTES if batch_window.adaptive else minutes,
-                      "backlog_max_minutes":BACKLOG_MAX_MINUTES if batch_window.adaptive else minutes}), flush=True)
+                      "backlog_max_minutes":batch_window.backlog_max_minutes if batch_window.adaptive else minutes}), flush=True)
     sampler.start()
     failure = None
     try:
