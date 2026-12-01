@@ -53,6 +53,10 @@ class NotReady(RuntimeError):
     """A missing file or required variable can be retried by the next polling pass."""
 
 
+class SnowfallUnavailable(NotReady):
+    """A complete ECMWF/AIFS inventory without native snowfall (sf); callers may diagnose it instead."""
+
+
 class SourceDeferred(NotReady):
     def __init__(self, reason="source_transfer_budget"):
         super().__init__(reason)
@@ -400,6 +404,8 @@ def decode(message, cycle, hour, key):
                 raise ValueError(f"Unknown precipitation unit: {unit}")
             if meta["stepType"] != "accum":
                 raise ValueError(f"Precipitation is not an accumulation: {meta}")
+        if key == "precipitation_type" and meta["stepType"] != "instant":
+            raise ValueError(f"Precipitation type must be an instantaneous code field: {meta}")
         if key in ("precipitation", "snowfall_water_equivalent", "precipitation_rate"):
             error = float(meta.get("packingError") or 0)
             if not np.isfinite(error) or error < 0:
@@ -445,6 +451,9 @@ class Provider:
             deferred=next((error for error in failures if isinstance(error,SourceDeferred)),None)
             if deferred is not None:
                 raise SourceDeferred(deferred.reason) from deferred
+            absent=next((error for error in failures if isinstance(error,SnowfallUnavailable)),None)
+            if absent is not None:
+                raise SnowfallUnavailable(str(absent)) from absent
             raise NotReady("Source mirrors are not ready; transient mirror errors will also be retried") from failures[-1]
         if failures and all(transient(error) for error in failures):
             raise SourceDeferred("source_mirrors_transient") from failures[-1]
@@ -468,7 +477,7 @@ class Provider:
             parameter = item.get("param")
             key = {"msl": "pressure_msl", "tp": "precipitation","sp":"surface_pressure",
                    "2t":"temperature_2m","2d":"dewpoint_2m","10u":"wind_u_10m","10v":"wind_v_10m",
-                   "sf":"snowfall_water_equivalent"}.get(parameter)
+                   "sf":"snowfall_water_equivalent","ptype":"precipitation_type"}.get(parameter)
             if parameter=="z" and item.get("levtype")=="sfc":
                 key="terrain_height"
             if item.get("levtype") == "pl" and parameter in FAMILIES:
@@ -479,6 +488,10 @@ class Provider:
                 raise NotReady("ECMWF index is incomplete")
             selected[key] = item
         if wanted - selected.keys():
+            if (wanted-selected.keys()=={"snowfall_water_equivalent"} and
+                    any(item.get("param")=="tp" and item.get("levtype")=="sfc" for item in entries)):
+                # The file is complete (tp is listed) but sf is not disseminated (seen from 2026113012).
+                raise SnowfallUnavailable("ECMWF inventory has no native snowfall (sf)")
             raise NotReady(f"ECMWF inventory lacks {sorted(wanted-selected.keys())}")
         result = {}
         for key, item in selected.items():
