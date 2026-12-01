@@ -181,6 +181,8 @@ def produce_lead(model, cycle, hour, root, existing, publish, *, force=False, ch
     def draw(arrays, product, domain, *, accumulation=None, pressure_only=False):
         started = time.monotonic()
         arrays = display_fields(arrays, cycle, domain, model_id=model)
+        # GFS snow is always a phase diagnostic; ECMWF/AIFS only when sf was not disseminated.
+        diagnostic_snow = model == "gfs" or bool(np.any(arrays.get("snowfall_diagnostic", 0)))
         if progress:
             progress("product_started", {"product": product, "domain": domain})
         frame = render(arrays, cycle, hour, product, domain, None, accumulation,
@@ -188,8 +190,8 @@ def produce_lead(model, cycle, hour, root, existing, publish, *, force=False, ch
                       precipitation_field="precipitation", source_note=MODELS[model]["attribution"],
                       pressure_only=pressure_only, upper_level_override=200 if product == "gph200" else None,
                       physical_barb_spacing=True, profile=PUBLIC_PROFILE, model_id=model,
-                      contour_filter=closed_contour_predicate(arrays, cycle), diagnostic_snowfall=model == "gfs",
-                      diagnostic_label="Diagnostic" if model=="gfs" else None,
+                      contour_filter=closed_contour_predicate(arrays, cycle), diagnostic_snowfall=diagnostic_snow,
+                      diagnostic_label="Diagnostic" if diagnostic_snow else None,
                       return_frame=True)
         gc.collect()
         timings["plot_seconds"] += time.monotonic() - started
