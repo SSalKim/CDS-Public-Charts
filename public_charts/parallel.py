@@ -32,6 +32,14 @@ _TASK_SLOT = None
 SLOW_TASK_SECONDS = 180
 # A worker that dies takes its pool down; rebuild the pool this many times per run.
 MAX_POOL_RESTARTS = 2
+# DWD's open-data server can slow to tens of KB/s with repeated read timeouts (2026-12-02 12Z:
+# ~320 ICON timeouts against 3 the day before). An ICON render then stopped in its surface phase
+# while fetching earlier steps, held a render worker for 1-7 minutes and retried: run 1248 lost
+# 29 render-worker minutes this way while GFS and AIGFS leads waited 10-25 minutes. These models
+# fetch their surface and earlier-step inputs on a prepare worker instead, and take at most half
+# of the prepare workers so that a newly published model is prepared at once (GFS and AIGFS
+# prepare in ~3-5 s, ICON in ~26 s and up to 3 minutes on a slow day).
+SURFACE_PREFETCH_MODELS = frozenset({"icon"})
 
 
 def child_path(root, *parts):
@@ -166,9 +174,11 @@ def report_worker(phase, target):
 def prepare_lead(target, work):
     """Bounded disk-backed lookahead; no image allocation or Drive credentials."""
     from .sources import collect
+    from .producer import prefetch_surface
     root = child_path(lead_workspace(work, target), "raw-cache")
     report_worker("prepare",target)
     started = time.monotonic()
+    surface_started = None
     try:
         restored=input_cache.restore(work,target,root)
         arrays, metadata, statistics = collect(target["model"], target["cycle"], target["hour"], root,
@@ -176,15 +186,26 @@ def prepare_lead(target, work):
                                                 upper_level=300 if "gph300" in policy.products(target["cycle"]) else 200,
                                                 deadline=started+180)
         input_cache.save(work,target,root)
-        del arrays
         status = input_status({"observed_at": datetime.now(timezone.utc).isoformat(),
                                "seconds": round(time.monotonic() - started, 3),
                                "sources": metadata.get("sources", [])})
-        return {"error": None, "inputs": status, "pid":os.getpid(), "requests": statistics.get("requests", 0),
-                "bytes": statistics.get("bytes", 0),"reused_prepared":restored,
-                "field_cache_hits":statistics.get("field_cache_hits",0)}
+        if target["model"] in SURFACE_PREFETCH_MODELS:
+            surface_started = time.monotonic()
+            prefetch_surface(target["model"], target["cycle"], target["hour"], root, arrays,
+                             child_path(input_cache.storage_work(work), "raw-cache", "checkpoints"))
+        del arrays
+        result = {"error": None, "inputs": status, "pid":os.getpid(), "requests": statistics.get("requests", 0),
+                  "bytes": statistics.get("bytes", 0),"reused_prepared":restored,
+                  "field_cache_hits":statistics.get("field_cache_hits",0)}
+        if surface_started is not None:
+            result["surface_seconds"] = round(time.monotonic() - surface_started, 3)
+        return result
     except Exception as exception:
-        return {"error": error_record(exception),"pid":os.getpid()}
+        error = error_record(exception)
+        if surface_started is not None and error["pending"]:
+            # Upper-air inputs are ready; only this lead's surface inputs wait, as after a render.
+            error["phase"] = "surface"
+        return {"error": error,"pid":os.getpid()}
     finally:
         gc.collect()
 
@@ -352,10 +373,12 @@ class LeadQueue:
                 yield self.priority(target),index,model,target
 
     @_queue_locked
-    def next(self, active, *, preparing=False,remote=False,only=None):
+    def next(self, active, *, preparing=False,remote=False,only=None,exclude_models=()):
         candidates = self._candidates(active,preparing,remote)
         if only is not None:
             candidates = (item for item in candidates if item[0][0] == 0 and item[-1] == only)
+        if exclude_models:
+            candidates = (item for item in candidates if item[2] not in exclude_models)
         chosen = min(candidates,key=lambda item:(item[0],item[1]),default=None)
         if chosen is None:
             return None
@@ -658,6 +681,15 @@ def execute_leads(queue, work, workers, consume, *, force=False, raw_override=No
                             queue.rendered(target, staged)
                             deliver(("lead", target, staged))
 
+                    def crowded_prepare():
+                        # Slow-source models leave at least half of the prepare workers to the others.
+                        if not prefetch:
+                            return ()
+                        limit = max(1, prepare_workers // 2)
+                        return frozenset(model for model in SURFACE_PREFETCH_MODELS
+                                         if sum(kind == "prepare" and item["model"] == model
+                                                for kind,item in pending.values()) >= limit)
+
                     def submit_render(target, preparation=None):
                         known = policy.expected_keys(target["model"], target["cycle"], target["hour"]) & queue.existing
                         memory_budget.start("render",target)
@@ -728,7 +760,8 @@ def execute_leads(queue, work, workers, consume, *, force=False, raw_override=No
                                    and sum(kind == phase for kind,_ in pending.values()) < phase_limit
                                    and (not prefetch or len(prepared) < workers
                                         or queue.operational_waiting(active) and len(prepared) < workers+prepare_workers)
-                                   and (target := queue.next(active, preparing=prefetch)) is not None):
+                                   and (target := queue.next(active, preparing=prefetch,
+                                                             exclude_models=crowded_prepare())) is not None):
                                 if not memory_budget.can_start(phase,target):
                                     if helper_memory_wait is not None:
                                         key = identity(target)

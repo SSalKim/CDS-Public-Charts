@@ -151,6 +151,20 @@ def prepare_diagnostic(model,cycle,hour,root,base,checkpoint_root,progress,*,cum
     return selected,total
 
 
+def prefetch_surface(model, cycle, hour, root, base, checkpoint_root):
+    """Fetch every surface and earlier-step input a lead's render needs, without drawing.
+
+    Runs on a prepare worker, so a slow source retries there instead of holding a render
+    worker. The render then reads the same raw cache and diagnostic checkpoints.
+    """
+    base, _, _ = prepare_surface(model, cycle, hour, root, base, set(), False, checkpoint_root, None)
+    acrain = bool(hour) and policy.supports_acrain(cycle, hour)
+    if policy.winter(model, cycle):
+        prepare_diagnostic(model, cycle, hour, root, base, checkpoint_root, None, cumulative=False)
+    if acrain:
+        prepare_diagnostic(model, cycle, hour, root, base, checkpoint_root, None, cumulative=True)
+
+
 def produce_lead(model, cycle, hour, root, existing, publish, *, force=False, checkpoint_root=None,
                  progress=None):
     """publish(product, domain, path, alias_of=None) commits one verified image."""
