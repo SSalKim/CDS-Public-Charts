@@ -53,7 +53,9 @@ def compose(frames, vertical):
 
 
 PALETTE_COLORS = 256
-PALETTE_FIXED = 128  # most frequent colours kept exactly: fills, background, line and label colours
+PALETTE_FIXED = 128  # colours kept exactly: reserved ones first, then the most frequent
+# Never more reserved colours than this, so anti-aliased edges keep at least 64 entries.
+PALETTE_RESERVED_MAX = 192
 _RGB_KEY = np.array([65536, 256, 1], dtype=np.int64)
 
 
@@ -61,27 +63,75 @@ def _rgb(keys):
     return np.stack([(keys >> 16) & 255, (keys >> 8) & 255, keys & 255], 1)
 
 
-def palette_quantize(frame):
-    """Reduce a chart to 256 colours without changing its dominant colours.
+def _style_keys():
+    """Every #rrggbb colour of chart_style's tables: shading levels, legends, lines and labels."""
+    import re
+    from . import chart_style
+    found = set()
+    def walk(value):
+        if isinstance(value, str):
+            if re.fullmatch(r"#[0-9a-fA-F]{6}", value):
+                found.add(int(value[1:], 16))
+        elif isinstance(value, (tuple, list, set, frozenset)):
+            for item in value:
+                walk(item)
+        elif isinstance(value, dict):
+            for item in value.values():
+                walk(item)
+    for name, value in vars(chart_style).items():
+        if name.isupper():
+            walk(value)
+    return np.array(sorted(found), dtype=np.int64)
 
-    The 128 most frequent colours (shading levels, background, contour and label colours)
-    are copied into the palette exactly. The remaining 128 entries come from MAXCOVERAGE
-    over the leftover anti-aliasing colours, and every pixel maps to its exact nearest
-    palette colour. Measured on operational charts: about 53% smaller lossless WebP, every
-    colour covering 0.1% or more of a chart unchanged, and at most 40/255 error on edge
-    pixels. PIL's own palette mapping is approximate, so the mapping is done here.
+
+STYLE_KEYS = _style_keys()
+
+
+def _solid_keys(keys):
+    """Colours that fill at least one 3x3 block: shading, legend boxes and map backgrounds."""
+    centre = keys[1:-1, 1:-1]
+    solid = np.ones(centre.shape, dtype=bool)
+    height, width = keys.shape
+    for dy in (0, 1, 2):
+        for dx in (0, 1, 2):
+            if (dy, dx) != (1, 1):
+                solid &= keys[dy:height - 2 + dy, dx:width - 2 + dx] == centre
+    return np.unique(centre[solid])
+
+
+def palette_quantize(frame):
+    """Reduce a chart to 256 colours without changing any designed colour.
+
+    Kept exactly, in this order: every chart_style colour present in the frame and every
+    colour that fills a 3x3 block (shading levels, legend boxes, backgrounds), then the most
+    frequent colours up to 128 in all (lines and labels). The remaining entries come from
+    MAXCOVERAGE over the leftover anti-aliasing colours, and every pixel maps to its exact
+    nearest palette colour. PIL's own palette mapping is approximate, so the mapping is
+    done here.
+
+    Until 2026-12-02 only the 128 most frequent colours were kept. A legend level that
+    covered no more than its legend box (~50 pixels, e.g. 110-200 mm on a dry lead) then
+    fell to an approximation that differed by up to 50/255 from chart to chart, so the
+    legend no longer matched KMA's. Reserving them leaves file sizes unchanged (-3% to
+    +0.4% on GFS 2026120212 +96 h acrain, acptot, ept850).
     """
     pixels = np.asarray(frame.convert("RGB"))
     keys = pixels.reshape(-1, 3).astype(np.int64) @ _RGB_KEY
     unique, inverse, counts = np.unique(keys, return_inverse=True, return_counts=True)
     if len(unique) <= PALETTE_COLORS:
         return frame.convert("RGB")
+    reserved = np.isin(unique, np.union1d(STYLE_KEYS, _solid_keys(keys.reshape(pixels.shape[:2]))))
+    # Most frequent reserved colours first, should a frame ever have more than the cap.
     order = np.argsort(-counts, kind="stable")
-    fixed = _rgb(unique[order[:PALETTE_FIXED]])
-    rest = _rgb(unique[order[PALETTE_FIXED:]])
+    first = order[reserved[order]][:PALETTE_RESERVED_MAX]
+    others = order[~np.isin(order, first)]
+    kept = np.concatenate([first, others[:max(0, PALETTE_FIXED - len(first))]])
+    leftover = others[max(0, PALETTE_FIXED - len(first)):]
+    fixed = _rgb(unique[kept])
+    rest = _rgb(unique[leftover])
     # Weight leftover colours by area, capped so a large near-fill cannot take every slot.
-    sample = np.repeat(rest, np.minimum(counts[order[PALETTE_FIXED:]], 64), axis=0)
-    spare = PALETTE_COLORS - PALETTE_FIXED
+    sample = np.repeat(rest, np.minimum(counts[leftover], 64), axis=0)
+    spare = PALETTE_COLORS - len(kept)
     reduced = Image.fromarray(sample.reshape(1, -1, 3).astype(np.uint8)).quantize(
         spare, method=Image.Quantize.MAXCOVERAGE, dither=Image.Dither.NONE)
     extra = np.asarray(reduced.getpalette()[:3 * spare], dtype=np.int64).reshape(-1, 3)
