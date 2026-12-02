@@ -25,6 +25,11 @@ MODEL_TERRAIN_KM = {"ukmo": 75, "ecmwf": 100, "aifs": 100, "icon": 100, "gfs": 1
 # level's height to 1 km below it.
 BELOW_GROUND_LEVELS = (925, 850, 700)
 BELOW_GROUND_MARGIN, BELOW_GROUND_RAMP = 300., 1000.
+# KMA's own UKMO Korea charts (ukum_erly_hkor) draw the UM's extrapolated values under the Kaema
+# Plateau and Paektu-san barely smoothed, centres included. An 11 km width reproduces KMA's 925 hPa
+# plateau lows to the metre on 4 of 5 leads and within 1 m on the fifth (2026-12-01 12Z +24/+144 h,
+# 2026-12-02 00Z +72/+120/+144 h); unsmoothed values are 5-10 m deeper, 75 km leaves no centre.
+UKMO_KOREA_BELOW_GROUND_KM = 11
 
 
 def _grid_steps(latitude, longitude):
@@ -81,9 +86,19 @@ def display_fields(arrays, cycle, domain="asia", model_id=None):
     """Fields as drawn: from the KMA-style cutover, Asia MSLP is terrain-smoothed for every model.
 
     From the smoothing cutover the width is per model and the 925-700 hPa fields are also smoothed
-    below ground. The Korea map is never smoothed here.
+    below ground. The Korea map keeps every field as published, except UKMO's levels below the
+    terrain from the below-ground cutover (UKMO_KOREA_BELOW_GROUND_KM).
     """
-    if domain != "asia" or not policy.kma_style(cycle) or "terrain_height" not in arrays:
+    if "terrain_height" not in arrays:
+        return arrays
+    if domain != "asia":
+        # UKMO's levels below the terrain were blanked until the below-ground cutover. From then the
+        # UM's own extrapolated values are drawn, lightly smoothed to match KMA's UKMO Korea charts.
+        # Everything above ground, and every other model, stays as published.
+        if model_id == "ukmo" and policy.ukmo_below_ground(cycle):
+            return below_ground_levels(arrays, UKMO_KOREA_BELOW_GROUND_KM)
+        return arrays
+    if not policy.kma_style(cycle):
         return arrays
     per_model = policy.model_smoothing(cycle) and model_id in MODEL_TERRAIN_KM
     km = MODEL_TERRAIN_KM[model_id] if per_model else TERRAIN_SMOOTH_KM
