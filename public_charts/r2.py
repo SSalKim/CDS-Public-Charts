@@ -47,7 +47,9 @@ IMAGE_MODES = ("off", "dual", "only")
 R2_ACCOUNT = "r2"
 R2_ID_PREFIX = "r2_"
 R2_MAX_BYTES = 60 * 1024 ** 3
-PUBLIC_BASE = "https://cds4.uzo1o1.party/"
+PUBLIC_BASE = "https://cds.uzo1o1.party/"
+# Rows written before the custom domain moved keep their old URL until retention removes them.
+LEGACY_PUBLIC_BASES = ("https://cds4.uzo1o1.party/",)
 
 
 class R2Error(RuntimeError):
@@ -173,6 +175,11 @@ def images_mode(env=None):
 
 def public_url(model, cycle, name):
     return PUBLIC_BASE + image_key(model, cycle, name)
+
+
+def is_public_url(url, model, cycle, name):
+    key = image_key(model, cycle, name)
+    return url in {base + key for base in (PUBLIC_BASE, *LEGACY_PUBLIC_BASES)}
 
 
 def r2_file_id(name):
@@ -366,7 +373,7 @@ def split_manifest(manifest):
             if not name or (name.group(1), name.group(5)) != (row["model"], row["cycle"]):
                 raise ValueError("Manifest row has an invalid R2 image name")
         if is_r2_row(row) and (row.get("r2") is None or row["file_id"] != r2_file_id(row["r2"])
-                               or row.get("url") != public_url(row["model"], row["cycle"], row["r2"])):
+                               or not is_public_url(row.get("url"), row["model"], row["cycle"], row["r2"])):
             raise ValueError("R2-only manifest row is inconsistent")
         if extra:
             item.append(extra)

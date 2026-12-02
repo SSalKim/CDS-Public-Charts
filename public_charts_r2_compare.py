@@ -156,8 +156,8 @@ def markdown(report, base):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--base", default=os.environ.get("PUBLIC_CHARTS_R2_PUBLIC_BASE", "https://cds4.uzo1o1.party/"))
-    parser.add_argument("--origin", default="https://ssalkim.github.io")
+    parser.add_argument("--base", default=os.environ.get("PUBLIC_CHARTS_R2_PUBLIC_BASE", r2.PUBLIC_BASE))
+    parser.add_argument("--origin", default="https://cds3.uzo1o1.party")
     parser.add_argument("--depth", type=int, default=40, help="Recent Git manifest commits to match against")
     parser.add_argument("--no-fetch", dest="fetch", action="store_false", help="Use the local origin/main")
     parser.add_argument("--max-age-minutes", type=float, default=45,

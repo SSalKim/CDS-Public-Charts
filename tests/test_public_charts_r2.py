@@ -139,6 +139,20 @@ class SplitTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             r2.split_manifest(manifest(bad))
 
+    def test_r2_only_rows_from_the_old_custom_domain_still_split(self):
+        name = "gfs_asia_gph500_s000_2026111900_0123456789abcdef.webp"
+        key = f"charts/gfs/2026111900/{name}"
+        self.assertEqual(r2.public_url("gfs", "2026111900", name), "https://cds.uzo1o1.party/" + key)
+        for base in ("https://cds.uzo1o1.party/", "https://cds4.uzo1o1.party/"):
+            with self.subTest(base=base):
+                item = row("gfs", "2026111900", 0, "gph500", "asia", r2.r2_file_id(name), r2=name, url=base + key)
+                fragments = r2.split_manifest(manifest(item))[1]
+                self.assertEqual(fragments["gfs/2026111900"]["charts"][0][4]["r2"], name)
+        stray = row("gfs", "2026111900", 0, "gph500", "asia", r2.r2_file_id(name), r2=name,
+                    url="https://cds9.uzo1o1.party/" + key)
+        with self.assertRaises(ValueError):
+            r2.split_manifest(manifest(stray))
+
     def test_rejects_duplicate_chart_identities(self):
         with self.assertRaises(ValueError):
             r2.split_manifest(manifest(row("gfs", "2026111900", 0, "gph500", "asia", "A"),
