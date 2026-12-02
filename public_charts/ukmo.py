@@ -22,6 +22,9 @@ BASE="https://met-office-atmospheric-model-data.s3.eu-west-2.amazonaws.com"
 BOUNDS=(29,45,115,138)
 PROFILE_LEVELS=(1000,975,950,925,900,850,800,750,700)
 DIAGNOSTIC_VERSION="ukmo-winter-v3-native-swe"
+# From policy.UKMO_BELOW_GROUND_CUTOVER, sr_valid keeps cells where 850 hPa is below ground. The new
+# name stops steps cached under the old rule (and restored from the Actions cache) from being reused.
+BELOW_GROUND_DIAGNOSTIC_VERSION="ukmo-winter-v4-below-ground"
 
 
 def source_open_error(error):
@@ -374,9 +377,11 @@ class WinterDiagnostics(ExtraFields):
         self.native=NativeReader(self.checkpoints/"native",cycle,deadline=deadline,fallback=Path(root)/"ukmo-native")
         self.native.grid=base["latitude"],base["longitude"]
         self.base,self.hour=base,hour
+        self.below_ground=policy.ukmo_below_ground(cycle)
+        self.version=BELOW_GROUND_DIAGNOSTIC_VERSION if self.below_ground else DIAGNOSTIC_VERSION
 
     def step(self,end):
-        name=f"{DIAGNOSTIC_VERSION}/steps/{end:03}.npz"
+        name=f"{self.version}/steps/{end:03}.npz"
         cached=self.checkpoint(name)
         if cached is not None: return cached
         source=self.native
@@ -398,7 +403,9 @@ class WinterDiagnostics(ExtraFields):
         if not np.isfinite(rh).all(): raise ValueError("Nonfinite UKMO screen RH")
         # Out-of-range cells are already excluded by sr_valid; do not discard the whole lead.
         humidity_valid=(rh>=-.2)&(rh<=100.2)
-        valid=humidity_valid&(t850["flag_850"]==0)
+        # Below the terrain the UM's extrapolated 850 hPa temperature picks the SR coefficients, as
+        # the other models' extrapolated values do; earlier cycles dropped those cells entirely.
+        valid=humidity_valid if self.below_ground else humidity_valid&(t850["flag_850"]==0)
         ratio,depth,_=snow_ratio(rain,t-273.15,np.clip(rh,0,100),t850["value_850"]-273.15,interval_hours=max(3,native_interval(end)))
         # Preserve model snowfall; surface occurrence conditions apply only to SR depth.
         result={"rain":rain,"swe":snow,"raw_swe":raw,"depth":depth,"sr_valid":valid}
@@ -409,7 +416,7 @@ class WinterDiagnostics(ExtraFields):
         return result
 
     def prefix(self,end):
-        prefix=f"{DIAGNOSTIC_VERSION}/totals"
+        prefix=f"{self.version}/totals"
         total=None;start=0
         for previous in reversed(diagnostic_ends(0,end)):
             total=self.checkpoint(f"{prefix}/{previous:03}.npz")
@@ -443,8 +450,9 @@ class WinterDiagnostics(ExtraFields):
                 "snowfall_water_equivalent":window["swe"],"snowfall_depth_diagnostic":window["depth"],
                 "total_snowfall_water_equivalent":total["swe"],"total_snowfall_depth_diagnostic":total["depth"],
                 "wet_bulb_2m":wet}
-        masks={925:self.base["valid_925"],"snowfall_depth_diagnostic":window["sr_valid"],
+        masks={"snowfall_depth_diagnostic":window["sr_valid"],
                "total_snowfall_depth_diagnostic":total["sr_valid"],"wet_bulb_2m":(rh>=-.2)&(rh<=100.2)}
+        if not self.below_ground: masks[925]=self.base["valid_925"]
         return arrays,total["rain"],masks
 
 
@@ -489,7 +497,10 @@ def produce_ukmo(cycle,hour,root,existing,publish,*,force=False,checkpoint_root=
         if full:
             for domain in ("asia","hkor"):
                 selected=crop(base,domain)
-                masks={level:selected[f"valid_{level}"] for level in (200,300,500,700,850,925) if f"valid_{level}" in selected}
+                # From the below-ground cutover nothing is blanked: like every other model, levels
+                # under the terrain show the UM's extrapolated values (smoothed on the Asia map).
+                masks=({} if policy.ukmo_below_ground(cycle) else
+                       {level:selected[f"valid_{level}"] for level in (200,300,500,700,850,925) if f"valid_{level}" in selected})
                 for product in policy.products(cycle):
                     if force or policy.key("ukmo",cycle,hour,product,domain) not in completed:
                         emit(product,domain,draw(selected,product,domain,masks=masks))

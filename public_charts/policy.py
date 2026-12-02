@@ -37,6 +37,14 @@ KMA_STYLE_RENDER_STEP = 200
 # per-model high-terrain MSLP smoothing, below-ground smoothing of 925-700 hPa, no plateau ring pruning.
 SMOOTHING_CUTOVER = "2026112018"
 SMOOTHING_RENDER_STEP = 400
+# UKMO pressure levels below the terrain are drawn from the model's own extrapolated values, like
+# every other model's, instead of being blanked by UKMO's below-surface flag (white holes over the
+# Kaema Plateau, Tibet and Japan). Below ground they are smoothed as KMA's own UKMO charts show
+# them: 75 km on the Asia map, 11 km on the Korea map. The SR snow depth likewise keeps cells where
+# 850 hPa lies below ground. Starts with the first cycle whose 156/168 h charts showed the holes;
+# those are rerendered.
+UKMO_BELOW_GROUND_CUTOVER = "2026120112"
+UKMO_BELOW_GROUND_RENDER_STEP = 800
 KEY_PATTERN = re.compile(r"(aifs|gfs|aigfs|cmc|ecmwf|icon|ukmo)/(\d{10})/(\d{3})/([a-z0-9_]+)/(asia|hkor)")
 
 
@@ -57,11 +65,16 @@ def model_smoothing(cycle):
     return cycle>=SMOOTHING_CUTOVER
 
 
+def ukmo_below_ground(cycle):
+    return cycle>=UKMO_BELOW_GROUND_CUTOVER
+
+
 def render_version(cycle,model=None,product=None,domain=None):
     base=_layout_render_version(cycle,model,product,domain)
     return (base+(PALETTE_RENDER_STEP if palette_enabled(cycle) else 0)
             +(KMA_STYLE_RENDER_STEP if kma_style(cycle) else 0)
-            +(SMOOTHING_RENDER_STEP if model_smoothing(cycle) else 0))
+            +(SMOOTHING_RENDER_STEP if model_smoothing(cycle) else 0)
+            +(UKMO_BELOW_GROUND_RENDER_STEP if model=="ukmo" and ukmo_below_ground(cycle) else 0))
 
 
 def _layout_render_version(cycle,model=None,product=None,domain=None):
