@@ -65,6 +65,10 @@ def snow_display_values(value):
     return strict_display_values(value,SNOW_THRESHOLD)
 
 
+# Fixed figure x for the public Korea threshold and diagnostic notes, between the date columns.
+KOREA_NOTE_X=.515
+
+
 def draw_time_footer(figure,pos,init,hour,size,*,public,korea):
     """Center proportional-font UTC/KST tokens in shared, borderless columns."""
     font=FontProperties(family="DejaVu Sans",size=size)
@@ -1146,17 +1150,18 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
             title_scale=fit_heading(figure,heading,right,tracking=typography["tracking"],width_scale=typography["width_scale"])
         init = parse_cycle(cycle)
         size = fs(7.5 if korea else 9)
-        footer_blocks=draw_time_footer(figure,pos,init,hour,size,public=public,korea=korea)
+        draw_time_footer(figure,pos,init,hour,size,public=public,korea=korea)
         if footer:
             note_x=(pos.x0+pos.x1)/2
             if public and korea:
-                note_x=(footer_blocks["valid"][1]+footer_blocks["init"][0])/2
+                # Date tokens have proportional widths; notes that followed the gap between them
+                # moved by a pixel from one forecast hour to the next.
+                note_x=KOREA_NOTE_X
             note_y=pos.y0-(.019 if public else .010)
             if diagnostic_label and product in snow_products:
-                # Date tokens have proportional widths; the diagnostic marker must not follow them.
                 if public and korea:
-                    label_x,label_y=.515,.033
-                    note_x,note_y=.515,.015
+                    label_x,label_y=KOREA_NOTE_X,.033
+                    note_y=.015
                 else:
                     label_x,label_y=note_x,note_y
                     note_y-=.015

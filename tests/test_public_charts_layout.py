@@ -255,6 +255,37 @@ class LayoutTests(unittest.TestCase):
         self.assertEqual(len(positions),6)
         self.assertEqual(len(set(positions)),1)
 
+    def test_threshold_note_does_not_move_across_forecast_dates_without_diagnostic_label(self):
+        latitude,longitude=np.linspace(29,45,15),np.linspace(115,138,21)
+        x,y=np.meshgrid(longitude,latitude)
+        zero=np.zeros_like(x)
+        arrays={"latitude":latitude,"longitude":longitude,"pressure_msl":101000+10*y,"precipitation":zero,
+                "snowfall_water_equivalent":zero,"snowfall_depth_diagnostic":zero,
+                "geopotential_925":(810+5*(y-38))*9.80665,"geopotential_850":(1500+5*(y-38))*9.80665,
+                "geopotential_1000":(210+0*y)*9.80665,"temperature_925":273.15+y-38,
+                "wet_bulb_2m":1.2+.5*(y-38),"wind_u_925":5+0*x,"wind_v_925":5+0*y}
+        positions={}
+        close=plt.close
+        def capture(figure):
+            if hasattr(figure,"texts"):
+                self.assertFalse(any(t.get_gid()=="diagnostic-snow-note" for t in figure.texts))
+                threshold=next(t for t in figure.texts if t.get_gid()=="rain-threshold-note")
+                positions.setdefault(product,set()).add(tuple(threshold.get_position()))
+            close(figure)
+        with patch("cartopy.mpl.geoaxes.GeoAxes.add_feature"), \
+             patch.object(plotter,"korean_admin_boundaries",return_value=[]), \
+             patch.object(plotter.plt,"close",side_effect=capture):
+            for product in ("acptot","acptot_snow","acptot_snowdepth"):
+                # 72h and 96h from 18Z put the note on different sides of a pixel edge before the fix.
+                for hour in (72,96,120,144):
+                    plotter.render(arrays,"2026120118",hour,product,"hkor",None,accumulation=zero,
+                                   profile=PUBLIC_PROFILE,model_id="aifs",precipitation_field="precipitation",
+                                   return_frame=True)
+        self.assertEqual(set(positions),{"acptot","acptot_snow","acptot_snowdepth"})
+        for product,seen in positions.items():
+            self.assertEqual(len(seen),1,product)
+            self.assertEqual(next(iter(seen))[0],plotter.KOREA_NOTE_X)
+
 
 if __name__ == "__main__":
     unittest.main()
