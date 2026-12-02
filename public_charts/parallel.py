@@ -32,6 +32,38 @@ _TASK_SLOT = None
 SLOW_TASK_SECONDS = 180
 # A worker that dies takes its pool down; rebuild the pool this many times per run.
 MAX_POOL_RESTARTS = 2
+# Any source server can slow down. On 2026-12-02 12Z DWD's fell to tens of KB/s with ~320 ICON
+# read timeouts (3 the day before). An ICON render then stopped in its surface phase while
+# fetching earlier steps, held a render worker for 1-7 minutes and retried: run 1248 lost 29
+# render-worker minutes this way while GFS and AIGFS leads waited 10-25 minutes. Every model
+# therefore fetches its surface and earlier-step inputs on a prepare worker, and a render worker
+# is claimed only once all inputs are local. UKMO's own pipeline gathers its inputs in the render.
+SURFACE_PREFETCH_EXCLUDED = frozenset({"ukmo"})
+# A model whose prepare is taking, or last took, longer than this, or last hit a transient source
+# error, leaves the last free prepare worker to a quicker model that has a lead waiting. Median
+# prepare times with surface and window inputs (2026-12-01/02 logs): GFS/AIGFS/AIFS ~10 s (p90
+# ~30 s), CMC ~12 s, UKMO ~30-40 s, ICON ~85 s and 3 minutes or more on DWD's slow day, so ICON
+# usually leaves that worker to the others. A fixed bound, not each model's usual time: usual
+# times vary too much (GFS fell to 0.7 MB/s on a normal day, ICON's normal 1.1 MB/s was 0.5 on
+# the slow one) to tell a slow server apart reliably, and a model judged slow only gives up the
+# last worker while others wait, never its own leads.
+SLOW_PREPARE_SECONDS = 60
+SOURCE_DELAY_ERRORS = frozenset({"SourceDeferred", "DiagnosticDeferred"})
+
+
+def prepare_was_slow(seconds, error):
+    """A prepare that ran long, or stopped on a transient source error or a work budget."""
+    return seconds > SLOW_PREPARE_SECONDS or bool(error) and error.get("type") in SOURCE_DELAY_ERRORS
+
+
+def last_worker_yielders(running, slow_sources, prepare_workers, now):
+    """Models that leave the last free prepare worker to a quicker one.
+
+    running: (model, started_at) of every prepare in flight.
+    """
+    if prepare_workers < 2 or prepare_workers - len(running) != 1:
+        return frozenset()
+    return frozenset(slow_sources) | {model for model,started in running if now-started > SLOW_PREPARE_SECONDS}
 
 
 def child_path(root, *parts):
@@ -166,9 +198,11 @@ def report_worker(phase, target):
 def prepare_lead(target, work):
     """Bounded disk-backed lookahead; no image allocation or Drive credentials."""
     from .sources import collect
+    from .producer import prefetch_surface
     root = child_path(lead_workspace(work, target), "raw-cache")
     report_worker("prepare",target)
     started = time.monotonic()
+    surface_started = None
     try:
         restored=input_cache.restore(work,target,root)
         arrays, metadata, statistics = collect(target["model"], target["cycle"], target["hour"], root,
@@ -176,15 +210,26 @@ def prepare_lead(target, work):
                                                 upper_level=300 if "gph300" in policy.products(target["cycle"]) else 200,
                                                 deadline=started+180)
         input_cache.save(work,target,root)
-        del arrays
         status = input_status({"observed_at": datetime.now(timezone.utc).isoformat(),
                                "seconds": round(time.monotonic() - started, 3),
                                "sources": metadata.get("sources", [])})
-        return {"error": None, "inputs": status, "pid":os.getpid(), "requests": statistics.get("requests", 0),
-                "bytes": statistics.get("bytes", 0),"reused_prepared":restored,
-                "field_cache_hits":statistics.get("field_cache_hits",0)}
+        if target["model"] not in SURFACE_PREFETCH_EXCLUDED:
+            surface_started = time.monotonic()
+            prefetch_surface(target["model"], target["cycle"], target["hour"], root, arrays,
+                             child_path(input_cache.storage_work(work), "raw-cache", "checkpoints"))
+        del arrays
+        result = {"error": None, "inputs": status, "pid":os.getpid(), "requests": statistics.get("requests", 0),
+                  "bytes": statistics.get("bytes", 0),"reused_prepared":restored,
+                  "field_cache_hits":statistics.get("field_cache_hits",0)}
+        if surface_started is not None:
+            result["surface_seconds"] = round(time.monotonic() - surface_started, 3)
+        return result
     except Exception as exception:
-        return {"error": error_record(exception),"pid":os.getpid()}
+        error = error_record(exception)
+        if surface_started is not None and error["pending"]:
+            # Upper-air inputs are ready; only this lead's surface inputs wait, as after a render.
+            error["phase"] = "surface"
+        return {"error": error,"pid":os.getpid()}
     finally:
         gc.collect()
 
@@ -352,10 +397,17 @@ class LeadQueue:
                 yield self.priority(target),index,model,target
 
     @_queue_locked
-    def next(self, active, *, preparing=False,remote=False,only=None):
+    def next(self, active, *, preparing=False,remote=False,only=None,yield_models=()):
+        """yield_models step aside while another model has a lead of the same or higher priority."""
         candidates = self._candidates(active,preparing,remote)
         if only is not None:
             candidates = (item for item in candidates if item[0][0] == 0 and item[-1] == only)
+        if yield_models:
+            candidates = list(candidates)
+            others = [item[0][0] for item in candidates if item[2] not in yield_models]
+            yielding = [item[0][0] for item in candidates if item[2] in yield_models]
+            if others and yielding and min(others) <= min(yielding):
+                candidates = [item for item in candidates if item[2] not in yield_models]
         chosen = min(candidates,key=lambda item:(item[0],item[1]),default=None)
         if chosen is None:
             return None
@@ -576,6 +628,8 @@ def execute_leads(queue, work, workers, consume, *, force=False, raw_override=No
                     pending, active, prepared, announced, finished = {}, set(), deque(), set(), set()
                     task_slots={}
                     owners, submitted_at, slow_after = {}, {}, {}
+                    # Models whose last prepare was slow or hit a transient source error.
+                    slow_sources = set()
 
                     def track(kind, future):
                         executor = executors[kind]
@@ -658,6 +712,14 @@ def execute_leads(queue, work, workers, consume, *, force=False, raw_override=No
                             queue.rendered(target, staged)
                             deliver(("lead", target, staged))
 
+                    def slow_prepare_models():
+                        if not prefetch:
+                            return ()
+                        now = time.monotonic()
+                        running = [(item["model"], submitted_at.get(future, now))
+                                   for future,(kind,item) in pending.items() if kind == "prepare"]
+                        return last_worker_yielders(running, slow_sources, prepare_workers, now)
+
                     def submit_render(target, preparation=None):
                         known = policy.expected_keys(target["model"], target["cycle"], target["hour"]) & queue.existing
                         memory_budget.start("render",target)
@@ -728,7 +790,8 @@ def execute_leads(queue, work, workers, consume, *, force=False, raw_override=No
                                    and sum(kind == phase for kind,_ in pending.values()) < phase_limit
                                    and (not prefetch or len(prepared) < workers
                                         or queue.operational_waiting(active) and len(prepared) < workers+prepare_workers)
-                                   and (target := queue.next(active, preparing=prefetch)) is not None):
+                                   and (target := queue.next(active, preparing=prefetch,
+                                                             yield_models=slow_prepare_models())) is not None):
                                 if not memory_budget.can_start(phase,target):
                                     if helper_memory_wait is not None:
                                         key = identity(target)
@@ -788,7 +851,7 @@ def execute_leads(queue, work, workers, consume, *, force=False, raw_override=No
                             for future in completed:
                                 kind, target = pending.pop(future)
                                 task_flags[task_slots.pop(future)]=0
-                                submitted_at.pop(future,None)
+                                elapsed = time.monotonic()-submitted_at.pop(future,time.monotonic())
                                 slow_after.pop(future,None)
                                 owner = owners.pop(future,None)
                                 if not future.cancelled() and isinstance(future.exception(), BrokenProcessPool):
@@ -812,6 +875,12 @@ def execute_leads(queue, work, workers, consume, *, force=False, raw_override=No
                                 if renderer is None and usage["worker_peak_rss_mib"]:
                                     deliver(("progress",target,{"event":"worker_memory",**target,"phase":kind,**usage}))
                                 result.update(usage)
+                                if kind == "prepare":
+                                    error = result["error"]
+                                    if prepare_was_slow(elapsed, error):
+                                        slow_sources.add(target["model"])
+                                    elif not error:
+                                        slow_sources.discard(target["model"])
                                 if kind == "prepare" and not result["error"]:
                                     queue.ready_cycles.add((target["model"], target["cycle"]))
                                     prepared.append((target, result))
