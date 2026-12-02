@@ -7,7 +7,8 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFilter
 
 from public_charts import policy
-from public_charts.producer import encode, palette_quantize
+from public_charts.chart_style import PUBLIC_RAIN_COLORS, PUBLIC_SNOW_COLORS, THETA_COLORS
+from public_charts.producer import PALETTE_RESERVED_MAX, STYLE_KEYS, encode, palette_quantize
 
 KEY = np.array([65536, 256, 1])
 
@@ -83,6 +84,49 @@ class PaletteQuantizeTests(unittest.TestCase):
             encode(self.frame, path)
             with Image.open(path) as decoded:
                 np.testing.assert_array_equal(np.asarray(decoded.convert("RGB")), np.asarray(self.frame))
+
+
+def with_legend(frame, colours, box=(7, 7), top=4):
+    """A legend column of small boxes, like the 110-200 mm levels of a dry lead (~50 pixels)."""
+    frame = frame.copy()
+    draw = ImageDraw.Draw(frame)
+    width, height = box
+    for index, colour in enumerate(colours):
+        y = top + index * (height + 2)
+        draw.rectangle((frame.width - width - 4, y, frame.width - 5, y + height - 1), fill=colour)
+    return frame
+
+
+class PaletteLegendTests(unittest.TestCase):
+    RAIN_TOP = PUBLIC_RAIN_COLORS[10:]
+
+    def test_every_style_colour_table_is_reserved(self):
+        for colours in (PUBLIC_RAIN_COLORS, PUBLIC_SNOW_COLORS, THETA_COLORS["asia"], THETA_COLORS["hkor"]):
+            self.assertTrue(np.isin([int(value[1:], 16) for value in colours], STYLE_KEYS).all())
+
+    def test_rare_legend_levels_keep_their_exact_colours_in_every_chart(self):
+        # Before 2026-12-02 these fell to per-chart approximations up to 50/255 away.
+        for seed in (7, 8, 9):
+            with self.subTest(seed=seed):
+                frame = with_legend(chart_like(seed=seed), self.RAIN_TOP, box=(5, 10))
+                present = set(colour_counts(palette_quantize(frame))[0].tolist())
+                self.assertTrue({int(value[1:], 16) for value in self.RAIN_TOP} <= present)
+
+    def test_any_colour_filling_a_block_is_kept_even_outside_the_style_tables(self):
+        boxes = [(13, 200 + index, 77) for index in range(12)]
+        frame = with_legend(chart_like(), boxes, box=(4, 4))
+        present = set(colour_counts(palette_quantize(frame))[0].tolist())
+        self.assertTrue({r * 65536 + g * 256 + b for r, g, b in boxes} <= present)
+
+    def test_reserved_colours_are_capped_so_edges_keep_entries(self):
+        rng = np.random.default_rng(3)
+        boxes = [tuple(int(v) for v in rng.integers(0, 256, 3)) for _ in range(PALETTE_RESERVED_MAX + 40)]
+        frame = chart_like(900, 900)
+        draw = ImageDraw.Draw(frame)
+        for index, colour in enumerate(boxes):
+            x, y = (index % 30) * 30, (index // 30) * 30
+            draw.rectangle((x, y, x + 5, y + 5), fill=colour)
+        self.assertLessEqual(len(colour_counts(palette_quantize(frame))[0]), 256)
 
 
 class PaletteCutoverTests(unittest.TestCase):
