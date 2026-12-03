@@ -124,8 +124,11 @@ def probe_source(target):
 
 
 class SourceMonitor:
-    def __init__(self, queue, work, *, probe=probe_source, emit=None, clock=time.monotonic):
-        self.queue,self.probe,self.clock=queue,probe,clock
+    def __init__(self, queue, work, *, probe=probe_source, emit=None, clock=time.monotonic,
+                 wall=lambda: datetime.now(timezone.utc)):
+        self.queue,self.probe,self.clock,self.wall=queue,probe,clock,wall
+        # (model, cycle) pairs with a representative input seen in this run: always probed every minute.
+        self.flowing=set()
         self.emit=emit or (lambda item: print(json.dumps(item),flush=True))
         self.path=Path(work)/"raw-cache/prepared/source-monitor.json"
         self.stop=Event()
@@ -148,12 +151,17 @@ class SourceMonitor:
     def accept(self,target,result):
         key=identity(target)
         now=self.clock()
-        self.due[key]=max(now,self.check_started.get(key,now)+result.get("retry_after",60))
         status=result.get("available")
+        retry=result.get("retry_after",60)
+        if status is True:
+            self.flowing.add(key[:2])
+        elif key[:2] not in self.flowing:
+            retry=max(retry,policy.source_probe_wait(target["model"],target["cycle"],self.wall()))
+        self.due[key]=max(now,self.check_started.get(key,now)+retry)
         if status is not False:
             self.queue.source_observed(target)
         event={"event":"source_probe","scope":"representative_input",**target,
-               "available":status,**{k:v for k,v in result.items() if k not in {"available"}}}
+               "available":status,**{k:v for k,v in result.items() if k not in {"available"}},"retry_after":retry}
         if status is True:
             source_id=result["source_id"]
             prior=self.observations.get(source_id)

@@ -14,6 +14,15 @@ EXTENSION_CUTOVER = "2026112212"
 ECMWF_EXTENSION_HOURS = tuple(range(252, 361, 12))
 SOURCE_CHECK_DELAY = timedelta(hours=3)
 MODEL_SOURCE_CHECK_DELAY = {"icon": timedelta(hours=2, minutes=30)}
+# Until shortly before a model's usual first input a cycle is probed every 10 minutes, not every
+# minute, so an unusually early release is still caught. Each start is the earliest first detection
+# of 2026-11-25..12-03 (UTC, after the cycle time) less 10-15 minutes. ICON keeps its check delay.
+SLOW_PROBE_SECONDS = 600
+_SOURCE_FIRST_SEEN = {"gfs": (3, 15), "aigfs": (3, 20), "cmc": (3, 35), "aifs": (5, 5), "ukmo": (5, 15)}
+FAST_PROBE_AFTER = {**{(model, hour): timedelta(hours=h, minutes=m) for model, (h, m) in _SOURCE_FIRST_SEEN.items()
+                       for hour in (0, 6, 12, 18)},
+                    **{("ecmwf", hour): timedelta(hours=7, minutes=20) for hour in (0, 12)},
+                    **{("ecmwf", hour): timedelta(hours=6, minutes=15) for hour in (6, 18)}}
 ZERO_ACRAIN_CUTOVER = "2026111612"
 MODEL_START_CYCLE = {"ecmwf": "2026111606", "icon": "2026111612", "ukmo": "2026111800"}
 TITLES = {"aifs": "ECMWF AIFS-Single (N320)", "gfs": "NCEP GFS (C768 L127)",
@@ -191,6 +200,16 @@ def retention_current(model,cycle,now=None):
 
 def source_check_delay(model=None):
     return MODEL_SOURCE_CHECK_DELAY.get(model, SOURCE_CHECK_DELAY)
+
+
+def source_probe_wait(model, cycle, now):
+    """Extra wait before re-probing a missing input: up to 10 minutes before the usual window, else 0."""
+    if now.tzinfo is None:
+        raise ValueError("Timezone-aware time required")
+    start = parse_cycle(cycle)
+    offset = FAST_PROBE_AFTER.get((model, start.hour))
+    remaining = 0 if offset is None else (start + offset - now).total_seconds()
+    return min(SLOW_PROBE_SECONDS, max(0, remaining))
 
 
 def source_check_due(cycle, now=None, *, model=None):

@@ -130,6 +130,23 @@ class PolicyTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Timezone-aware"):
             policy.source_check_due("2026111600", datetime(2026, 11, 16, 3))
 
+    def test_probes_slow_down_only_before_each_models_usual_first_input(self):
+        cycle = datetime(2026, 11, 17, 0, tzinfo=timezone.utc)
+        self.assertEqual(policy.source_probe_wait("ecmwf", "2026111700", cycle + timedelta(hours=3)), 600)
+        self.assertEqual(policy.source_probe_wait("ecmwf", "2026111700", cycle + timedelta(hours=7, minutes=15)), 300)
+        self.assertEqual(policy.source_probe_wait("ecmwf", "2026111700", cycle + timedelta(hours=7, minutes=20)), 0)
+        self.assertEqual(policy.source_probe_wait("ecmwf", "2026111706", cycle + timedelta(hours=12, minutes=15)), 0)
+        self.assertEqual(policy.source_probe_wait("icon", "2026111700", cycle + timedelta(hours=2, minutes=30)), 0)
+        for model in policy.RETENTION:
+            for hour in (0, 6, 12, 18):
+                start = policy.FAST_PROBE_AFTER.get((model, hour))
+                if start is not None:
+                    with self.subTest(model=model, hour=hour):
+                        self.assertGreaterEqual(start, policy.source_check_delay(model))
+                        self.assertLessEqual(start, timedelta(hours=8))
+        with self.assertRaisesRegex(ValueError, "Timezone-aware"):
+            policy.source_probe_wait("gfs", "2026111600", datetime(2026, 11, 16, 3))
+
     def test_ecmwf_only_off_cycles_and_no_backfill_before_launch(self):
         now = datetime(2026, 11, 16, 21, tzinfo=timezone.utc)
         planned = resolve_plan(["ecmwf"], now=now, start_cycle="2026111512")
