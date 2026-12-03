@@ -8,8 +8,8 @@ import numpy as np
 import requests
 
 from public_charts import policy
-from public_charts.icon import IconProvider, IconRemapper, native, read_native, source_urls
-from public_charts.sources import Decoded, HttpCache, NotReady, Provider
+from public_charts.icon import IconProvider, IconRemapper, native, read_native, source_url
+from public_charts.sources import Decoded, HttpCache, NotReady, Provider, SourceDeferred
 
 
 class IconPolicyTests(unittest.TestCase):
@@ -30,30 +30,37 @@ class IconPolicyTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             policy.key("icon", "2026111606", 132, "gph500", "asia")
 
-    def test_v1_urls_prefer_pressure_in_pa_and_exact_run(self):
-        urls = source_urls("2026111612", 24, "FI", 500)
-        self.assertEqual(urls[0], "https://opendata.dwd.de/weather/nwp/v1/m/icon/p/FI/"
+    def test_v1_url_uses_pressure_in_pa_and_exact_run(self):
+        self.assertEqual(source_url("2026111612", 24, "FI", 500),
+                         "https://opendata.dwd.de/weather/nwp/v1/m/icon/p/FI/"
                          "lvt1/100/lv1/50000/r/2026-11-16T12%3A00/s/PT024H00M.grib2")
-        self.assertTrue(urls[1].endswith("/12/fi/icon_global_icosahedral_pressure-level_2026111612_024_500_FI.grib2.bz2"))
-        self.assertTrue(source_urls("2026111612", 0, "CLAT", constant=True)[1].endswith(
-            "icon_global_icosahedral_time-invariant_2026111612_CLAT.grib2.bz2"))
+        self.assertEqual(source_url("2026111612", 0, "CLAT", constant=True),
+                         "https://opendata.dwd.de/weather/nwp/v1/m/icon/p/CLAT/r/2026-11-16T12%3A00/s/PT000H00M.grib2")
         for cycle, hour in (("2026111603", 0), ("2026111606", 123), ("2026111600", 181), ("2026111600", 80)):
             with self.assertRaises(ValueError):
-                source_urls(cycle, hour, "PMSL")
-
+                source_url(cycle, hour, "PMSL")
 
 class IconProviderTests(unittest.TestCase):
-    def test_slow_socket_switches_exact_cycle_feed_after_one_short_attempt(self):
+    def test_slow_field_is_retried_in_place_on_the_single_v1_feed(self):
         client = Mock()
-        client.get.side_effect = [requests.ReadTimeout("slow source"),b"second feed"]
-        with patch("public_charts.icon.read_native",return_value=(np.ones(2),{"grid":"native"})) as decode, \
-                patch("public_charts.icon._FEED_FAILURES",{}):
+        client.get.return_value = b"field"
+        with patch("public_charts.icon.read_native",return_value=(np.ones(2),{"grid":"native"})) as decode:
             values, _ = native(client,"2026111700",39,"FI",300)
-        self.assertEqual([call.args[0] for call in client.get.call_args_list],list(reversed(source_urls("2026111700",39,"FI",300))))
-        for call in client.get.call_args_list:
-            self.assertEqual(call.kwargs,{"attempts":1,"timeout":(5,8),"total_timeout":15})
-        decode.assert_called_once_with(b"second feed","2026111700",39,"FI",300,constant=False)
+        client.get.assert_called_once_with(source_url("2026111700",39,"FI",300),
+                                           attempts=3,timeout=(5,15),total_timeout=60)
+        decode.assert_called_once_with(b"field","2026111700",39,"FI",300,constant=False)
         np.testing.assert_array_equal(values,np.ones(2))
+
+    def test_stalled_field_defers_the_lead_and_missing_field_stays_not_ready(self):
+        for error, expected in ((requests.ReadTimeout("slow"), SourceDeferred),
+                                (SourceDeferred("source_transfer_budget"), SourceDeferred),
+                                (NotReady("HTTP 404"), NotReady)):
+            client = Mock()
+            client.get.side_effect = error
+            with self.assertRaises(expected) as raised:
+                native(client,"2026111700",39,"FI",300)
+            self.assertEqual(type(raised.exception), expected)
+            self.assertEqual(client.get.call_count, 1)
 
     @staticmethod
     def field(parameter, level=None):
