@@ -109,6 +109,31 @@ class MonitorTests(unittest.TestCase):
         self.assertFalse(self.queue.ready_cycles)
         self.assertEqual(self.events[-1]["modified_to_detected_seconds"],60)
 
+    def test_missing_input_is_probed_slowly_until_the_usual_window_then_every_minute(self):
+        from datetime import datetime,timezone
+        wall=[datetime(2026,11,17,15,0,tzinfo=timezone.utc)]
+        monitor=SourceMonitor(self.queue,self.directory.name,emit=self.events.append,
+                              clock=lambda:1000,wall=lambda:wall[0])
+        monitor.accept(target(),{"available":False})
+        self.assertEqual(monitor.due[("gfs","2026111712",0)],1600)
+        self.assertEqual(self.events[-1]["retry_after"],600)
+        wall[0]=datetime(2026,11,17,15,12,tzinfo=timezone.utc)
+        monitor.accept(target(),{"available":False})
+        self.assertEqual(monitor.due[("gfs","2026111712",0)],1180)
+        wall[0]=datetime(2026,11,17,15,15,tzinfo=timezone.utc)
+        monitor.accept(target(),{"available":None,"error":"ReadTimeout"})
+        self.assertEqual(monitor.due[("gfs","2026111712",0)],1060)
+
+    def test_an_early_release_switches_the_whole_cycle_to_minute_probes(self):
+        from datetime import datetime,timezone
+        monitor=SourceMonitor(self.queue,self.directory.name,emit=self.events.append,clock=lambda:1000,
+                              wall=lambda:datetime(2026,11,17,15,0,tzinfo=timezone.utc))
+        monitor.accept(target(),self.observation())
+        monitor.accept(target(hour=3),{"available":False})
+        self.assertEqual(monitor.due[("gfs","2026111712",3)],1060)
+        monitor.accept(target("aifs"),{"available":False})
+        self.assertEqual(monitor.due[("aifs","2026111712",0)],1600)
+
     def test_failed_probe_is_not_a_permanent_production_gate(self):
         self.queue.source_monitor=True
         self.monitor.accept(target(),{"available":None,"error":"ReadTimeout"})
