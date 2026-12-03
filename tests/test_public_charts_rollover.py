@@ -13,7 +13,7 @@ from unittest.mock import Mock,patch
 import numpy as np
 import requests
 
-from public_charts import icon,policy
+from public_charts import policy
 from public_charts.parallel import LeadQueue
 from public_charts.resources import BatchWindow
 from public_charts.storage import ChartDrivePool
@@ -222,27 +222,6 @@ class RetryAffinityTests(unittest.TestCase):
                     self.assertFalse(broker.leases)
                     self.assertNotIn(identity(TARGET),queue.issued)
             self.assertEqual(sum(e["event"]=="helper_source_retry" for e in events),1)
-
-
-class SharedFeedHealthTests(unittest.TestCase):
-    def test_static_feed_first_and_failed_feed_is_shared_with_other_processes(self):
-        with tempfile.TemporaryDirectory() as root,patch.dict(os.environ,{"PUBLIC_CHARTS_FIELD_CACHE_DIR":root}), \
-                patch("public_charts.icon._FEED_FAILURES",{}),patch("public_charts.icon.time.time",return_value=100) as clock, \
-                patch("public_charts.icon.read_native",return_value=(np.ones(1),{})):
-            first=Mock()
-            first.get.side_effect=[requests.ReadTimeout(),b"good"]
-            icon.native(first,"2026111812",72,"FI",500)
-            self.assertNotIn("/v1/",first.get.call_args_list[0].args[0])
-            with patch("public_charts.icon._FEED_FAILURES",{}):
-                second=Mock()
-                second.get.return_value=b"good"
-                icon.native(second,"2026111812",75,"FI",500)
-                self.assertIn("/v1/",second.get.call_args.args[0])
-            clock.return_value=401
-            third=Mock()
-            third.get.return_value=b"good"
-            icon.native(third,"2026111812",78,"FI",500)
-            self.assertNotIn("/v1/",third.get.call_args.args[0])
 
 
 class DriveReadTests(unittest.TestCase):

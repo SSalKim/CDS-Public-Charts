@@ -46,8 +46,8 @@ def probe_sources(target):
     if model=="ukmo":
         from .ukmo import source_url
         return [(source_url(cycle,hour,"pressure_at_mean_sea_level"),"metadata")]
-    from .icon import source_urls
-    return [(url,"metadata") for url in source_urls(cycle,hour,"FI",500)]
+    from .icon import source_url
+    return [(source_url(cycle,hour,"FI",500),"metadata")]
 
 
 def _check_index(payload, kind):

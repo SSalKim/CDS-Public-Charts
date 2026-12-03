@@ -14,7 +14,7 @@ import numpy as np
 import requests
 
 from .dates import parse_cycle
-from .sources import BOUNDS, Decoded, GRAVITY, Provider, atomic_json
+from .sources import BOUNDS, Decoded, GRAVITY, Provider, SourceDeferred
 from . import npz
 
 
@@ -22,9 +22,13 @@ BASE = "https://opendata.dwd.de/weather/nwp"
 GRID_VERSION = 1
 _REMAPPERS = {}
 _GRID_LOCK = threading.Lock()
-_FEED_LOCK = threading.Lock()
-_FEED_FAILURES = {}
-FEED_COOLDOWN_SECONDS = 300
+# DWD's v1 tree is the only feed that still carries the fields we read: by 2026-12-03 the legacy
+# icon/grib tree had no 06 cycle, stale 00/18 directories and only model-level variables at 12.
+# On DWD's slow days a field can stall or crawl, so it is retried in place for up to a minute
+# instead of giving the whole lead back to the queue after one short attempt.
+FIELD_ATTEMPTS = 3
+FIELD_TIMEOUT = (5, 15)
+FIELD_SECONDS = 60
 SURFACE = {"pressure_msl": "PMSL", "surface_pressure": "PS", "terrain_height": "HSURF",
            "temperature_2m": "T_2M", "dewpoint_2m": "TD_2M", "relative_humidity_2m": "RELHUM_2M",
            "wind_u_10m": "U_10M", "wind_v_10m": "V_10M", "precipitation": "TOT_PREC"}
@@ -32,7 +36,7 @@ PRESSURE = {"geopotential": "FI", "temperature": "T", "wind_u": "U", "wind_v": "
             "relative_humidity": "RELHUM"}
 
 
-def source_urls(cycle, hour, parameter, level=None, *, constant=False):
+def source_url(cycle, hour, parameter, level=None, *, constant=False):
     date = parse_cycle(cycle)
     maximum = 120 if date.hour in (6, 18) else 180
     if date.hour not in (0, 6, 12, 18) or hour < 0 or hour > maximum or (hour > 78 and hour % 3):
@@ -40,12 +44,7 @@ def source_urls(cycle, hour, parameter, level=None, *, constant=False):
     step = 0 if constant else hour
     run = date.strftime("%Y-%m-%dT%H") + "%3A00"
     pressure = f"lvt1/100/lv1/{level * 100}/" if level is not None else ""
-    primary = f"{BASE}/v1/m/icon/p/{parameter}/{pressure}r/{run}/s/PT{step:03}H00M.grib2"
-    kind = "time-invariant" if constant else "pressure-level" if level is not None else "single-level"
-    suffix = "" if constant else f"_{step:03}" + (f"_{level}" if level is not None else "")
-    legacy = (f"{BASE}/icon/grib/{cycle[8:]}/{parameter.lower()}/"
-              f"icon_global_icosahedral_{kind}_{cycle}{suffix}_{parameter}.grib2.bz2")
-    return primary, legacy
+    return f"{BASE}/v1/m/icon/p/{parameter}/{pressure}r/{run}/s/PT{step:03}H00M.grib2"
 
 
 def read_native(payload, cycle, hour, parameter, level=None, *, constant=False):
@@ -91,63 +90,20 @@ def read_native(payload, cycle, hour, parameter, level=None, *, constant=False):
         ec.codes_release(handle)
 
 
-def feed_health_path(feed):
-    root=os.environ.get("PUBLIC_CHARTS_FIELD_CACHE_DIR")
-    if not root:
-        return None
-    directory=Path(root)/".feed-health"
-    if Path(root).is_symlink() or directory.is_symlink():
-        raise ValueError("Unsafe ICON feed health path")
-    return directory/f"{feed}.json"
-
-
-def feed_unhealthy(feed,now):
-    with _FEED_LOCK:
-        until=_FEED_FAILURES.get(feed,(0,0))[1]
-    path=feed_health_path(feed)
-    if path is not None:
-        try:
-            if path.is_symlink():
-                raise ValueError("Unsafe ICON feed health file")
-            value=json.loads(path.read_text(encoding="utf-8"))
-            shared=value.get("until",0)
-            if type(shared) in (int,float) and now<shared<=now+FEED_COOLDOWN_SECONDS:
-                until=max(until,shared)
-        except (OSError,ValueError,TypeError):
-            pass
-    return now<until<=now+FEED_COOLDOWN_SECONDS
-
-
 def native(client, cycle, hour, parameter, level=None, *, constant=False):
     client.context={"model":"icon","cycle":cycle,"hour":hour,"parameter":parameter,"level":level}
     def retrieve(url):
-        # Switch exact-cycle feeds promptly instead of retrying a stalled socket for minutes.
         started = time.monotonic()
         try:
-            payload = client.get(url,attempts=1,timeout=(5,8),total_timeout=15)
-        except requests.RequestException as error:
-            feed = "v1" if "/v1/" in url else "legacy"
-            with _FEED_LOCK:
-                count, _ = _FEED_FAILURES.get(feed, (0, 0))
-                until=time.time()+FEED_COOLDOWN_SECONDS
-                _FEED_FAILURES[feed] = (count+1,until)
-            path=feed_health_path(feed)
-            if path is not None:
-                try:
-                    atomic_json(path,{"until":until})
-                except OSError:
-                    pass
-            print(json.dumps({"event":"icon_feed_retry","model":"icon","cycle":cycle,"hour":hour,
-                              "parameter":parameter,"level":level,"feed":"v1" if "/v1/" in url else "legacy",
-                              "error":type(error).__name__,"seconds":round(time.monotonic()-started,3)}),flush=True)
+            payload = client.get(url,attempts=FIELD_ATTEMPTS,timeout=FIELD_TIMEOUT,total_timeout=FIELD_SECONDS)
+        except (requests.RequestException, SourceDeferred) as error:
+            print(json.dumps({"event":"icon_source_failed","model":"icon","cycle":cycle,"hour":hour,
+                              "parameter":parameter,"level":level,"error":type(error).__name__,
+                              "seconds":round(time.monotonic()-started,3)}),flush=True)
             raise
-        result = read_native(payload, cycle, hour, parameter, level, constant=constant)
-        return result
-    urls = source_urls(cycle, hour, parameter, level, constant=constant)
-    now=time.time()
-    health={feed:feed_unhealthy(feed,now) for feed in ("v1","legacy")}
-    urls = sorted(urls,key=lambda url:(health["v1" if "/v1/" in url else "legacy"],"/v1/" in url))
-    return Provider._mirrors(urls, retrieve)
+        return read_native(payload, cycle, hour, parameter, level, constant=constant)
+    # One mirror still maps 404 to NotReady and timeouts to SourceDeferred.
+    return Provider._mirrors([source_url(cycle, hour, parameter, level, constant=constant)], retrieve)
 
 
 def inverse_distance(distance):

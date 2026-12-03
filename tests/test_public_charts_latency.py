@@ -11,7 +11,6 @@ import requests
 
 from public_charts import input_cache, policy, producer
 from public_charts.extended_sources import ExtraFields, winter_fields
-from public_charts.icon import native, source_urls
 from public_charts.sources import Decoded, HttpCache, NotReady, Provider, SourceDeferred, required_fields
 import test_public_charts_pipeline as pipeline_tests
 import test_public_charts_remote as remote_tests
@@ -60,22 +59,6 @@ class SourceBudgetTests(unittest.TestCase):
                 self.assertEqual(collect.call_args.kwargs["upper_level"],upper)
         self.assertTrue({"temperature_200","temperature_300"} <= required_fields())
 
-    def test_icon_unhealthy_feed_is_temporarily_demoted_and_reprobed(self):
-        health={}
-        client=Mock()
-        def fetch(url,**kwargs):
-            if "/v1/" not in url:
-                raise requests.ReadTimeout()
-            return b"complete"
-        client.get.side_effect=fetch
-        with patch("public_charts.icon._FEED_FAILURES",health), patch("public_charts.icon.time.time",return_value=0) as clock, \
-                patch("public_charts.icon.read_native",return_value=(np.ones(1),{})):
-            for hour in (0,3,6):
-                native(client,"2026111706",hour,"PMSL")
-            self.assertEqual(sum("/v1/" not in call.args[0] for call in client.get.call_args_list),1)
-            clock.return_value=301
-            native(client,"2026111706",9,"PMSL")
-            self.assertNotIn("/v1/",client.get.call_args_list[-2].args[0])
 
 
 class PreparedCacheTests(unittest.TestCase):
