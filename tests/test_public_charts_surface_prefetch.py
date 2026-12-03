@@ -6,7 +6,7 @@ import unittest
 from unittest.mock import patch
 
 from public_charts import policy
-from public_charts.parallel import (SLOW_PREPARE_SECONDS,SURFACE_PREFETCH_EXCLUDED,LeadQueue,child_path,
+from public_charts.parallel import (SLOW_PREPARE_SECONDS,SURFACE_PREFETCH_EXCLUDED,YIELD_LIMIT_SECONDS,LeadQueue,child_path,
                                     execute_leads,last_worker_yielders,lead_workspace,prepare_lead,prepare_was_slow)
 from public_charts.producer import prefetch_surface
 from public_charts.resources import WorkerMemoryBudget
@@ -96,6 +96,22 @@ class SurfacePrefetchTests(unittest.TestCase):
         refresh=policy.expected_keys("gfs",CYCLE,0)
         queue=LeadQueue([target(hour=0),target("gfs",hour=0)],set(),2,published=refresh)
         self.assertEqual(queue.next(set(),yield_models={"icon"})["model"],"icon")
+
+    def test_a_slow_model_stops_yielding_after_its_lead_waited_ten_minutes(self):
+        items=[target(hour=0),target(hour=3),target("gfs",hour=0),target("gfs",hour=3)]
+        queue=LeadQueue(items,set(),10)
+        queue.source_monitor=True
+        with patch("public_charts.parallel.time.monotonic",return_value=1000):
+            for item in items:
+                queue.source_observed(item)
+        with patch("public_charts.parallel.time.monotonic",return_value=1000+YIELD_LIMIT_SECONDS-1):
+            self.assertEqual(queue.next(set(),yield_models={"icon"})["model"],"gfs")
+        with patch("public_charts.parallel.time.monotonic",return_value=1000+YIELD_LIMIT_SECONDS):
+            self.assertEqual(queue.next(set(),yield_models={"icon"})["model"],"icon")
+        # Leads without a discovery time (validated path) keep the plain last-worker rule.
+        queue=LeadQueue([target(hour=0),target("gfs",hour=0)],set(),2)
+        with patch("public_charts.parallel.time.monotonic",return_value=10**6):
+            self.assertEqual(queue.next(set(),yield_models={"icon"})["model"],"gfs")
 
     def test_slow_or_failing_prepares_mark_their_source_slow(self):
         self.assertEqual(SLOW_PREPARE_SECONDS,60)

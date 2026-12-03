@@ -48,6 +48,10 @@ SURFACE_PREFETCH_EXCLUDED = frozenset({"ukmo"})
 # the slow one) to tell a slow server apart reliably, and a model judged slow only gives up the
 # last worker while others wait, never its own leads.
 SLOW_PREPARE_SECONDS = 60
+# A slow model stops stepping aside once one of its operational leads has waited this long after
+# discovery. On 2026-12-03 the four render slots stayed full for 45 minutes, so the last prepare
+# worker was the only one ever free and ICON 12Z (all inputs seen at 16:12) got no lead after 16:37.
+YIELD_LIMIT_SECONDS = 600
 SOURCE_DELAY_ERRORS = frozenset({"SourceDeferred", "DiagnosticDeferred"})
 
 
@@ -398,12 +402,18 @@ class LeadQueue:
 
     @_queue_locked
     def next(self, active, *, preparing=False,remote=False,only=None,yield_models=()):
-        """yield_models step aside while another model has a lead of the same or higher priority."""
+        """yield_models step aside while another model has a lead of the same or higher priority,
+        unless one of their operational leads has already waited YIELD_LIMIT_SECONDS since discovery."""
         candidates = self._candidates(active,preparing,remote)
         if only is not None:
             candidates = (item for item in candidates if item[0][0] == 0 and item[-1] == only)
         if yield_models:
             candidates = list(candidates)
+            now = time.monotonic()
+            waited = {item[2] for item in candidates if item[0][0] == 0 and now-self.source_ready_at.get(
+                (item[2],item[3]["cycle"],item[3]["hour"]),now) >= YIELD_LIMIT_SECONDS}
+            yield_models = frozenset(yield_models)-waited
+        if yield_models:
             others = [item[0][0] for item in candidates if item[2] not in yield_models]
             yielding = [item[0][0] for item in candidates if item[2] in yield_models]
             if others and yielding and min(others) <= min(yielding):
