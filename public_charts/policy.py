@@ -78,6 +78,17 @@ def ukmo_below_ground(cycle):
     return cycle>=UKMO_BELOW_GROUND_CUTOVER
 
 
+# From this cycle UKMO snowfall in cells that stay at or below 0 C for the whole native interval
+# is total precipitation minus large-scale rainfall accumulation, instead of the trapezoid of
+# instantaneous large-scale snowfall rates. The trapezoid kept a median 91-96 % of that amount
+# and lost 3-8 % of the hatched sub-freezing cells on 2026120400 (hourly leads).
+UKMO_SNOW_RAIN_SPLIT_CUTOVER = "2026120412"
+
+
+def ukmo_snow_rain_split(cycle):
+    return cycle>=UKMO_SNOW_RAIN_SPLIT_CUTOVER
+
+
 def render_version(cycle,model=None,product=None,domain=None):
     base=_layout_render_version(cycle,model,product,domain)
     return (base+(PALETTE_RENDER_STEP if palette_enabled(cycle) else 0)
