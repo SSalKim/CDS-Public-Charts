@@ -408,8 +408,8 @@ class LeadQueue:
         unless one of their operational leads has already waited YIELD_LIMIT_SECONDS since discovery.
 
         models limits the choice to those models. Within a priority, models outside shared come
-        first; a shared model gives its latest ready lead, so two pools working on one model meet
-        in the middle and its earliest leads stay in order."""
+        first. Every pool takes a model's earliest ready lead, so two pools on one model finish
+        neighbouring leads and the publication order gate waits only briefly."""
         candidates = self._candidates(active,preparing,remote)
         if models is not None:
             candidates = (item for item in candidates if item[2] in models)
@@ -427,8 +427,7 @@ class LeadQueue:
             if others and yielding and min(others) <= min(yielding):
                 candidates = [item for item in candidates if item[2] not in yield_models]
         shared = frozenset(shared)
-        chosen = min(candidates,key=lambda item:(item[0],item[2] in shared,item[1],
-                                                 -item[3]["hour"] if item[2] in shared else 0),default=None)
+        chosen = min(candidates,key=lambda item:(item[0],item[2] in shared,item[1]),default=None)
         if chosen is None:
             return None
         _,index,model,target = chosen
@@ -457,6 +456,27 @@ class LeadQueue:
         candidates = (item for item in self._candidates((),True,True)
                       if item[0][0] == 0 and (models is None or item[2] in models))
         return [dict(item[-1]) for item in sorted(candidates,key=lambda item:(item[0],item[1]))[:limit]]
+
+    @_queue_locked
+    def unfinished_leads(self):
+        """{(model, cycle): {hour: expected keys}} of leads either pool is working on, and of
+        leads whose source is ready but that have no image yet and are not deferred or blocked."""
+        now = time.monotonic()
+        leads = {}
+        for model,cycle,hour in self.issued:
+            leads.setdefault((model,cycle),{})[hour] = self.expected({"model":model,"cycle":cycle,"hour":hour})
+        if self.source_monitor:
+            for targets in self.queues.values():
+                for target in targets:
+                    model,cycle,hour = identity = target["model"],target["cycle"],target["hour"]
+                    if (identity not in self.source_ready or identity in self.blocked
+                            or (model,cycle) in self.blocked
+                            or max(self.retry_after.get((model,cycle),0),self.retry_after.get(identity,0)) > now):
+                        continue
+                    expected = self.expected(target)
+                    if not expected & self.existing:
+                        leads.setdefault((model,cycle),{})[hour] = expected
+        return leads
 
     @_queue_locked
     def mark_published(self, keys):
@@ -540,7 +560,10 @@ class LeadQueue:
             self.queues.setdefault(target["model"], deque()).append(target)
             self.counts.setdefault(target["model"],0)
             self.model_attempts.setdefault(target["model"],0)
-        self.order = deque(self.queues)
+        # Keep the rotation: resetting it at every refresh let the first models in the plan take
+        # every pick while a later model's ready leads waited (CMC 12Z on 2026-12-04, 39 min).
+        kept = [model for model in self.order if model in self.queues]
+        self.order = deque(kept+[model for model in self.queues if model not in kept])
         now = time.monotonic()
         self.retry_after = {key:deadline for key,deadline in self.retry_after.items() if deadline > now}
         self.misses = {key:count for key,count in self.misses.items() if key in self.retry_after}
