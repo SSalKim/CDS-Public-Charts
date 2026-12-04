@@ -332,6 +332,8 @@ def gfs_sampled_snow(extra,hour,interval,latitude,longitude):
 
 
 def snow_checkpoint_name(extra,name):
+    if extra.model=="aigfs" and policy.aigfs_sea_ramp(extra.cycle):
+        return "aigfs-sea-v2/"+name
     if extra.model=="aigfs" and policy.aigfs_sea_rh(extra.cycle):
         return "aigfs-sea-v1/"+name
     return policy.gfs_snow_checkpoint_prefix(extra.cycle)+name if extra.model=="gfs" and policy.hourly_gfs_snow(extra.cycle) else name
@@ -344,6 +346,8 @@ AIGFS_PROXY_LEVELS=(1000,925,850)
 # CMC 2.7->2.5, ICON 2.2->2.0 %.
 AIGFS_SEA_RH_COEFFICIENTS=(17.357,-0.920,0.633,-0.207)
 AIGFS_SEA_RH_LIMITS=(-10.,25.)
+# Air-sea contrast proxy T2m-T850 (K) over which the correction phases in (policy.aigfs_sea_ramp).
+AIGFS_SEA_RAMP_K=(8.,12.)
 
 
 def aigfs_sea_rh_correction(rh,temperature_2m,temperature_925,temperature_850):
@@ -377,7 +381,11 @@ def aigfs_surface_fields(extra,end):
     if policy.aigfs_sea_rh(extra.cycle):
         sea=interpolate(extra.reference_land,lat,lon,nearest=True)<.5
         t925=at(extra.get(end,"temperature_925")); t850=at(extra.get(end,"temperature_850"))
-        rh=np.where(sea,np.clip(rh+aigfs_sea_rh_correction(np.clip(rh,0,100),t,t925,t850),0,100),rh)
+        correction=aigfs_sea_rh_correction(np.clip(rh,0,100),t,t925,t850)
+        if policy.aigfs_sea_ramp(extra.cycle):
+            low,high=AIGFS_SEA_RAMP_K
+            correction=correction*np.clip((t-t850-low)/(high-low),0,1)
+        rh=np.where(sea,np.clip(rh+correction,0,100),rh)
     return {"latitude":lat,"longitude":lon,"temperature_2m":t,
             "relative_humidity_2m":np.clip(rh,0,100),"surface_pressure":pressure}
 
@@ -500,7 +508,8 @@ def winter_fields(extra,base,hour,interval,*,cumulative=True):
         extra.reference_terrain=Decoded(base["terrain_height"],base["latitude"],base["longitude"],{})
         if policy.aigfs_sea_rh(extra.cycle):
             extra.reference_land=Provider("gfs",extra.client).fetch(extra.cycle,0,{"land_mask"})["land_mask"]
-    version=("v2-rhproxy-sea" if policy.aigfs_sea_rh(extra.cycle) else "v1-rhproxy") if extra.model=="aigfs" else (("v4-gapfill" if policy.gfs_snow_gapfill(extra.cycle) else "v3-hourly")
+    version=("v3-rhproxy-sea-ramp" if policy.aigfs_sea_ramp(extra.cycle) else "v2-rhproxy-sea" if policy.aigfs_sea_rh(extra.cycle)
+             else "v1-rhproxy") if extra.model=="aigfs" else (("v4-gapfill" if policy.gfs_snow_gapfill(extra.cycle) else "v3-hourly")
              if extra.model=="gfs" and policy.hourly_gfs_snow(extra.cycle) else "v2")
     target=extra.root/f"{hour:03}"/(f"winter-{version}.npz" if cumulative else f"winter-window-{version}.npz")
     metadata_path=target.with_suffix(".json")
@@ -590,7 +599,8 @@ def winter_fields(extra,base,hour,interval,*,cumulative=True):
                                   "native endpoint GFS CSNOW: hourly through f120, 3h thereafter; not native snowfall mass"
                                   if policy.hourly_gfs_snow(extra.cycle) else "endpoint GFS CSNOW categorical diagnostic, not native snowfall mass") if extra.model=="gfs" else
                                  ("interval tp x KMA surface rule; 2 m RH carried down from 1000/925/850 hPa"
-                                  +(", GFS-fitted sea correction" if policy.aigfs_sea_rh(extra.cycle) else "")) if extra.model=="aigfs" else
+                                  +(", GFS-fitted sea correction"+(" phased in over T2m-T850 8-12 K" if policy.aigfs_sea_ramp(extra.cycle) else "")
+                                    if policy.aigfs_sea_rh(extra.cycle) else "")) if extra.model=="aigfs" else
                                  "interval tp x endpoint ptype solid fraction; native sf not disseminated" if diagnostic else
                                  "native accumulated snowfall water equivalent"),
               "ratio_convention":"KMA 2024 manual p88; natural logarithm; rain normalized to 3h-equivalent intensity; cm=mm*ratio/10",

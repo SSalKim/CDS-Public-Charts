@@ -218,6 +218,16 @@ def aigfs_sea_rh(cycle):
     return cycle >= AIGFS_SEA_RH_CUTOVER
 
 
+# From this cycle the sea correction is phased in with the air-sea contrast (T2m - T850 from 8 to 12 K).
+# Below 10 K it made the snow rule slightly worse (GFS CSI 0.981 -> 0.962, UKMO 0.953 -> 0.932);
+# the lake-effect gain at 13 K and above is unchanged (GFS 0.880 -> 0.957, UKMO 0.544 -> 0.792).
+AIGFS_SEA_RAMP_CUTOVER = "2026120418"
+
+
+def aigfs_sea_ramp(cycle):
+    return cycle >= AIGFS_SEA_RAMP_CUTOVER
+
+
 def gfs_snow_gapfill(cycle):
     return cycle >= GFS_SNOW_GAPFILL_CUTOVER
 
