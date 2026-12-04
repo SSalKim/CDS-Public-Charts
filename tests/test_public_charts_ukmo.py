@@ -387,6 +387,28 @@ class GfsHourlyTests(unittest.TestCase):
         self.assertFalse(policy.winter_composite(before, "aigfs", "acrain", "hkor"))
         self.assertEqual(policy.GFS_SNOW_GAPFILL_CUTOVER, policy.AIGFS_WINTER_CUTOVER)
 
+    def test_aigfs_sea_correction_moistens_cold_air_over_warm_sea_only(self):
+        from public_charts.extended_sources import aigfs_sea_rh_correction, aigfs_surface_fields
+        # Cold air over a warm sea (T2m 4 C, 925 hPa -6 C, 850 hPa -14 C): the carried-down RH is too dry.
+        self.assertGreater(float(aigfs_sea_rh_correction(np.array(70.),277.15,267.15,259.15)),0)
+        self.assertLessEqual(float(aigfs_sea_rh_correction(np.array(0.),330.,200.,330.)),25)
+        lat = np.array([36., 37.]); lon = np.array([125., 126.])
+        fields = {"temperature_2m": np.full((2, 2), 277.15), "pressure_msl": np.full((2, 2), 102000.)}
+        for level, t in ((1000, 275.), (925, 267.15), (850, 259.15)):
+            fields[f"temperature_{level}"] = np.full((2, 2), t)
+            fields[f"specific_humidity_{level}"] = np.full((2, 2), .002)
+        def run(cycle):
+            with tempfile.TemporaryDirectory() as root:
+                extra = ExtraFields(root, "aigfs", cycle)
+                extra.reference_terrain = Decoded(np.zeros((2, 2)), lat, lon, {})
+                extra.reference_land = Decoded(np.array([[0., 0.], [1., 1.]]), lat, lon, {})   # first row sea
+                with patch.object(extra, "prefetch"), patch.object(extra, "get",
+                        side_effect=lambda hour, key, sflux=False: Decoded(fields[key], lat, lon, {})):
+                    return aigfs_surface_fields(extra, 6)["relative_humidity_2m"]
+        corrected, plain = run(policy.AIGFS_SEA_RH_CUTOVER), run("2026120406")
+        self.assertTrue((corrected[0] > plain[0]).all(), "sea cells are moistened")
+        np.testing.assert_allclose(corrected[1], plain[1], err_msg="land cells are unchanged")
+
     def test_aigfs_2m_humidity_is_carried_down_from_the_lowest_levels(self):
         from public_charts.extended_sources import aigfs_surface_fields
         lat = np.array([36., 37.]); lon = np.array([127., 128.])
@@ -403,6 +425,7 @@ class GfsHourlyTests(unittest.TestCase):
             extra = ExtraFields(root, "aigfs", policy.AIGFS_WINTER_CUTOVER)
             # Sea level, and a station high enough for its surface to sit between 925 and 850 hPa.
             extra.reference_terrain = Decoded(np.array([[0., 0.], [0., 1200.]]), lat, lon, {})
+            extra.reference_land = Decoded(np.ones((2, 2)), lat, lon, {})
             with patch.object(extra, "prefetch"), patch.object(extra, "get",
                     side_effect=lambda hour, key, sflux=False: Decoded(fields[key], lat, lon, {})):
                 result = aigfs_surface_fields(extra, 6)

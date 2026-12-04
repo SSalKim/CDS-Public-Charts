@@ -208,6 +208,14 @@ GFS_SNOW_GAPFILL_CUTOVER = "2026120412"
 # 1000/925/850 hPa to an MSLP+terrain surface pressure and use the KMA surface rule for snowfall.
 # Inside GFS that RH proxy matched GFS's own 2 m RH within ~2 % (snow-area CSI 0.99, SR depth r 0.996).
 AIGFS_WINTER_CUTOVER = "2026120412"
+# Over the sea the carried-down RH is too dry when cold air flows over warm water (moisture from the
+# sea stays below 925 hPa): about -5 % against GFS's own 2 m RH. From this cycle a GFS-fitted
+# correction is added over the sea only; it cut sea MAE in GFS, ECMWF, UKMO, CMC and ICON alike.
+AIGFS_SEA_RH_CUTOVER = "2026120412"
+
+
+def aigfs_sea_rh(cycle):
+    return cycle >= AIGFS_SEA_RH_CUTOVER
 
 
 def gfs_snow_gapfill(cycle):

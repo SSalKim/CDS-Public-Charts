@@ -293,7 +293,8 @@ def ncep_field(entry):
           ("RH","2 m above ground"):"relative_humidity_2m",("DPT","2 m above ground"):"dewpoint_2m",
           ("UGRD","10 m above ground"):"wind_u_10m",("VGRD","10 m above ground"):"wind_v_10m",
           ("CSNOW","surface"):"categorical_snow",("CRAIN","surface"):"categorical_rain",
-          ("CICEP","surface"):"categorical_ice_pellets",("CFRZR","surface"):"categorical_freezing_rain"}
+          ("CICEP","surface"):"categorical_ice_pellets",("CFRZR","surface"):"categorical_freezing_rain",
+          ("LAND","surface"):"land_mask"}
     if (name,level) in near:
         return near[name,level] if "ave" not in entry["description"] else None
     if name == "PRMSL" and level == "mean sea level":
