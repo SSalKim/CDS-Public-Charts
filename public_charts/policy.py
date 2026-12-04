@@ -58,7 +58,7 @@ KEY_PATTERN = re.compile(r"(aifs|gfs|aigfs|cmc|ecmwf|icon|ukmo)/(\d{10})/(\d{3})
 
 
 def winter_composite(cycle,model,product,domain):
-    return (model in {"aifs","gfs","cmc","ecmwf","icon","ukmo"} and winter(model,cycle) and domain=="hkor"
+    return (model in {"aifs","gfs","aigfs","cmc","ecmwf","icon","ukmo"} and winter(model,cycle) and domain=="hkor"
             and product in {"surfce","acptot","acptot1","acrain","acrain1"})
 
 
@@ -192,7 +192,11 @@ def hourly_gfs_snow(cycle):
 # instant, so snow that stopped before the hour's end was dropped: against ASOS phase on 15 snow
 # days of winter 2025-26 (6 h leads) CSI rose from 0.88 to 0.95 and the snow share of observed-snow
 # precipitation from 0.82 to 0.97.
-GFS_SNOW_GAPFILL_CUTOVER = "2026120500"
+GFS_SNOW_GAPFILL_CUTOVER = "2026120412"
+# AIGFS has no 2 m humidity or snowfall. From this cycle its winter charts carry 2 m RH down from
+# 1000/925/850 hPa to an MSLP+terrain surface pressure and use the KMA surface rule for snowfall.
+# Inside GFS that RH proxy matched GFS's own 2 m RH within ~2 % (snow-area CSI 0.99, SR depth r 0.996).
+AIGFS_WINTER_CUTOVER = "2026120412"
 
 
 def gfs_snow_gapfill(cycle):
@@ -258,7 +262,7 @@ def products(cycle):
 
 
 def winter(model, cycle):
-    return model != "aigfs" and int(cycle[4:6]) in (10, 11, 12, 1, 2, 3, 4)
+    return (model != "aigfs" or cycle >= AIGFS_WINTER_CUTOVER) and int(cycle[4:6]) in (10, 11, 12, 1, 2, 3, 4)
 
 
 def supports_acrain(cycle, hour):

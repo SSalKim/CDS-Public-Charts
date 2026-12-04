@@ -355,11 +355,41 @@ class GfsHourlyTests(unittest.TestCase):
             self.assertIn(("surface_pressure",True),calls)
             self.assertEqual(prefetch.call_count,2)
             self.assertEqual(snow_checkpoint_name(extra,"snow/003.npz"),"gfs-hourly-v2/snow/003.npz")
-            extra.cycle="2026120418"
+            extra.cycle="2026120406"
             calls.clear()
             with patch.object(extra,"get",side_effect=get):
                 self.assertFalse(gfs_endpoint_phase(extra,7,grid,lon).any(),"earlier cycles keep CSNOW alone")
             self.assertEqual(calls,[("categorical_snow",False)])
             self.assertEqual(snow_checkpoint_name(extra,"snow/003.npz"),"gfs-hourly-v1/snow/003.npz")
+    def test_aigfs_winter_starts_at_its_cutover(self):
+        before = "2026120406"
+        self.assertFalse(policy.winter("aigfs", before))
+        self.assertTrue(policy.winter("aigfs", policy.AIGFS_WINTER_CUTOVER))
+        self.assertTrue(policy.winter_composite(policy.AIGFS_WINTER_CUTOVER, "aigfs", "acrain", "hkor"))
+        self.assertFalse(policy.winter_composite(before, "aigfs", "acrain", "hkor"))
+        self.assertEqual(policy.GFS_SNOW_GAPFILL_CUTOVER, policy.AIGFS_WINTER_CUTOVER)
+
+    def test_aigfs_2m_humidity_is_carried_down_from_the_lowest_levels(self):
+        from public_charts.extended_sources import aigfs_surface_fields
+        lat = np.array([36., 37.]); lon = np.array([127., 128.])
+        def rh_q(rh, t, p):   # specific humidity giving rh % at t K and p Pa
+            import metpy.calc as mpcalc
+            from metpy.units import units
+            return mpcalc.specific_humidity_from_dewpoint(p*units.Pa, mpcalc.dewpoint_from_relative_humidity(
+                t*units.K, rh/100)).m
+        fields = {"temperature_2m": np.full((2, 2), 271.15), "pressure_msl": np.full((2, 2), 102000.)}
+        for level, rh in ((1000, 90.), (925, 70.), (850, 50.)):
+            fields[f"temperature_{level}"] = np.full((2, 2), 270.)
+            fields[f"specific_humidity_{level}"] = np.full((2, 2), rh_q(rh, 270., level*100.))
+        with tempfile.TemporaryDirectory() as root:
+            extra = ExtraFields(root, "aigfs", policy.AIGFS_WINTER_CUTOVER)
+            # Sea level, and a station high enough for its surface to sit between 925 and 850 hPa.
+            extra.reference_terrain = Decoded(np.array([[0., 0.], [0., 1200.]]), lat, lon, {})
+            with patch.object(extra, "prefetch"), patch.object(extra, "get",
+                    side_effect=lambda hour, key, sflux=False: Decoded(fields[key], lat, lon, {})):
+                result = aigfs_surface_fields(extra, 6)
+        np.testing.assert_allclose(result["surface_pressure"][0, 0], 102000., rtol=1e-6)
+        np.testing.assert_allclose(result["relative_humidity_2m"][0, 0], 90., atol=.5, err_msg="above 1000 hPa: 1000 hPa RH")
+        self.assertTrue(50. < result["relative_humidity_2m"][1, 1] < 70., "between 925 and 850 hPa: interpolated")
 
 if __name__=="__main__": unittest.main()
