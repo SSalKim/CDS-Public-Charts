@@ -231,6 +231,16 @@ def aigfs_sea_ramp(cycle):
     return cycle >= AIGFS_SEA_RAMP_CUTOVER
 
 
+# From this cycle the sea/coast correction also uses the 700 hPa contrast, the 925/850 hPa RH and the
+# 925 hPa wind, fitted on GFS over ten cold-outbreak cases (including the 2026-11-19/20 lake-effect
+# case). Leave-one-case-out it beat the earlier form in every held-out case at T2m-T850 >= 13 K.
+AIGFS_SEA_FULL_CUTOVER = "2026120418"
+
+
+def aigfs_sea_full(cycle):
+    return cycle >= AIGFS_SEA_FULL_CUTOVER
+
+
 def gfs_snow_gapfill(cycle):
     return cycle >= GFS_SNOW_GAPFILL_CUTOVER
 

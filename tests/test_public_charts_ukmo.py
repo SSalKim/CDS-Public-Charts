@@ -426,6 +426,8 @@ class GfsHourlyTests(unittest.TestCase):
                     return aigfs_surface_fields(extra, 6)["relative_humidity_2m"][0, 0]
         before = "2026120406"
         ramp = policy.AIGFS_SEA_RAMP_CUTOVER
+        patcher = patch.object(policy, "AIGFS_SEA_FULL_CUTOVER", "9999999999")
+        patcher.start(); self.addCleanup(patcher.stop)
         weak = 277.15-6        # T2m-T850 = 6 K: no correction with the ramp
         strong = 277.15-14     # 14 K: full correction, as before the ramp
         self.assertAlmostEqual(run(ramp, weak), run(before, weak), places=6)
@@ -440,6 +442,7 @@ class GfsHourlyTests(unittest.TestCase):
         for level, t in ((1000, 275.), (925, 270.15), (850, 263.15)):
             fields[f"temperature_{level}"] = np.full((3, 4), t)
             fields[f"specific_humidity_{level}"] = np.full((3, 4), .002)
+        fields.update(temperature_700=np.full((3, 4), 253.15), wind_u_925=np.full((3, 4), 12.), wind_v_925=np.zeros((3, 4)))
         land = np.array([[0., 1., 1., 1.]]*3)          # sea in the first column
         def run(cycle):
             with tempfile.TemporaryDirectory() as root:
@@ -453,6 +456,18 @@ class GfsHourlyTests(unittest.TestCase):
         self.assertTrue((ramp[:, 0] > plain[:, 0]).all(), "sea")
         self.assertTrue((ramp[:, 1] > plain[:, 1]).all(), "coastal land touching the sea")
         np.testing.assert_allclose(ramp[:, 2:], plain[:, 2:], err_msg="inland unchanged")
+
+    def test_aigfs_full_sea_correction_uses_700_hpa_level_rh_and_wind(self):
+        from public_charts.extended_sources import aigfs_sea_rh_full_correction, AIGFS_SEA_RH_FULL_COEFFICIENTS, aigfs_surface_fields
+        c = AIGFS_SEA_RH_FULL_COEFFICIENTS
+        args = dict(rh=np.array(60.), temperature_2m=277.15, temperature_925=268.15, temperature_850=262.15,
+                    temperature_700=252.15, rh_925=np.array(80.), rh_850=np.array(70.), wind_925=np.array(12.))
+        expected = c[0]+c[1]*9+c[2]*15+c[3]*60+c[4]*25+c[5]*80+c[6]*70+c[7]*12
+        self.assertAlmostEqual(float(aigfs_sea_rh_full_correction(**args)), float(np.clip(expected, -10, 25)), places=6)
+        stronger_wind = aigfs_sea_rh_full_correction(**{**args, "wind_925": np.array(20.)})
+        self.assertGreater(float(stronger_wind), float(aigfs_sea_rh_full_correction(**args)), "a longer, windier fetch moistens more")
+        self.assertEqual(snow_checkpoint_name(ExtraFields(".", "aigfs", policy.AIGFS_SEA_FULL_CUTOVER), "snow/006.npz"),
+                         "aigfs-sea-v3/snow/006.npz")
 
     def test_aigfs_2m_humidity_is_carried_down_from_the_lowest_levels(self):
         from public_charts.extended_sources import aigfs_surface_fields
