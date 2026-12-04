@@ -381,6 +381,27 @@ class ArtifactTests(unittest.TestCase):
         self.assertEqual(api.call_args.kwargs["json"]["inputs"]["smoke_runner"],"laptop")
         self.assertEqual(api.call_args.kwargs["json"]["inputs"]["smoke"],"true")
 
+    def test_production_helper_dispatch_names_its_runner(self):
+        transport = GitHubArtifacts("owner/repo","private-token")
+        with patch.object(transport,"api") as api:
+            transport.dispatch_helper(SESSION,SHA,runner="github-hosted")
+        inputs = api.call_args.kwargs["json"]["inputs"]
+        self.assertEqual((inputs["smoke"],inputs["runner"]),("false","github-hosted"))
+        with self.assertRaises(ValueError):
+            transport.dispatch_helper(SESSION,SHA,runner="elsewhere")
+
+    def test_api_allowance_is_logged_every_five_minutes_and_each_minute_when_low(self):
+        transport = GitHubArtifacts("owner/repo","private-token")
+        def response(remaining):
+            return Mock(status_code=200,headers={"X-RateLimit-Remaining":str(remaining),
+                                                 "X-RateLimit-Limit":"5000","X-RateLimit-Resource":"core"})
+        lines = []
+        with patch("public_charts.artifacts.time.monotonic",side_effect=[0,10,301,320,400]),                 patch("builtins.print",side_effect=lambda text,**kwargs:lines.append(json.loads(text))):
+            for remaining in (4000,3990,3000,150,140):
+                transport.log_budget(response(remaining),"artifact_list")
+        self.assertEqual([line["remaining"] for line in lines],[4000,3000,140])
+        self.assertEqual((lines[0]["limit"],lines[0]["resource"]),(5000,"core"))
+
     def test_malformed_api_artifact_entries_fail_closed(self):
         transport = GitHubArtifacts("owner/repo","private-token")
         for data in ({"artifacts":[None]}, {"artifacts":[{"name":"chart-control-test"}]}, []):

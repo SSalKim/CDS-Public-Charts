@@ -627,7 +627,9 @@ def run(args, store=None):
             session = os.environ["GITHUB_RUN_ID"]+"-"+os.environ.get("GITHUB_RUN_ATTEMPT","1")
             code_sha = subprocess.check_output(["git","-c",f"safe.directory={ROOT.as_posix()}","rev-parse","HEAD"],
                                                cwd=ROOT,text=True).strip()
+            runner = os.environ.get("HELPER_RUNNER") or "laptop"
             remote = RemoteCoordinator(GitHubArtifacts(),session,code_sha,queue,work,consume,minutes=minutes,
+                                       runner=runner if runner in {"laptop","github-hosted"} else "laptop",
                                        can_assign=lambda:not budget_blocked and acquired and
                                        (batch_window.deadline is None or time.monotonic()<batch_window.deadline))
             remote.start()
