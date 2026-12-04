@@ -332,10 +332,23 @@ def gfs_sampled_snow(extra,hour,interval,latitude,longitude):
 
 
 def snow_checkpoint_name(extra,name):
+    if extra.model=="aigfs" and policy.aigfs_sea_rh(extra.cycle):
+        return "aigfs-sea-v1/"+name
     return policy.gfs_snow_checkpoint_prefix(extra.cycle)+name if extra.model=="gfs" and policy.hourly_gfs_snow(extra.cycle) else name
 
 
 AIGFS_PROXY_LEVELS=(1000,925,850)
+# Sea-only correction to the carried-down RH (percentage points), fitted on GFS sea cells of
+# 2026111900/2026120400/2026012100/2026020700 (0-72 h): intercept, (T2m-T925), (T2m-T850), RH.
+# Against each model's own 2 m RH it cut sea MAE: GFS 5.6->2.7, ECMWF 5.4->3.1, UKMO 5.4->2.4,
+# CMC 2.7->2.5, ICON 2.2->2.0 %.
+AIGFS_SEA_RH_COEFFICIENTS=(17.357,-0.920,0.633,-0.207)
+AIGFS_SEA_RH_LIMITS=(-10.,25.)
+
+
+def aigfs_sea_rh_correction(rh,temperature_2m,temperature_925,temperature_850):
+    a,b,c,d=AIGFS_SEA_RH_COEFFICIENTS
+    return np.clip(a+b*(temperature_2m-temperature_925)+c*(temperature_2m-temperature_850)+d*rh,*AIGFS_SEA_RH_LIMITS)
 
 
 def aigfs_surface_fields(extra,end):
@@ -361,6 +374,10 @@ def aigfs_surface_fields(extra,end):
     lp=np.log(pressure/100.);a,b,c=np.log(1000.),np.log(925.),np.log(850.)
     rh=np.where(lp>=a,r1000,np.where(lp>=b,r925+(r1000-r925)*(lp-b)/(a-b),
                 np.where(lp>=c,r850+(r925-r850)*(lp-c)/(b-c),r850)))
+    if policy.aigfs_sea_rh(extra.cycle):
+        sea=interpolate(extra.reference_land,lat,lon,nearest=True)<.5
+        t925=at(extra.get(end,"temperature_925")); t850=at(extra.get(end,"temperature_850"))
+        rh=np.where(sea,np.clip(rh+aigfs_sea_rh_correction(np.clip(rh,0,100),t,t925,t850),0,100),rh)
     return {"latitude":lat,"longitude":lon,"temperature_2m":t,
             "relative_humidity_2m":np.clip(rh,0,100),"surface_pressure":pressure}
 
@@ -481,7 +498,9 @@ def winter_fields(extra,base,hour,interval,*,cumulative=True):
         if not policy.winter("aigfs",extra.cycle):
             raise NotReady("AIGFS winter charts start at policy.AIGFS_WINTER_CUTOVER")
         extra.reference_terrain=Decoded(base["terrain_height"],base["latitude"],base["longitude"],{})
-    version="v1-rhproxy" if extra.model=="aigfs" else (("v4-gapfill" if policy.gfs_snow_gapfill(extra.cycle) else "v3-hourly")
+        if policy.aigfs_sea_rh(extra.cycle):
+            extra.reference_land=Provider("gfs",extra.client).fetch(extra.cycle,0,{"land_mask"})["land_mask"]
+    version=("v2-rhproxy-sea" if policy.aigfs_sea_rh(extra.cycle) else "v1-rhproxy") if extra.model=="aigfs" else (("v4-gapfill" if policy.gfs_snow_gapfill(extra.cycle) else "v3-hourly")
              if extra.model=="gfs" and policy.hourly_gfs_snow(extra.cycle) else "v2")
     target=extra.root/f"{hour:03}"/(f"winter-{version}.npz" if cumulative else f"winter-window-{version}.npz")
     metadata_path=target.with_suffix(".json")
@@ -570,7 +589,8 @@ def winter_fields(extra,base,hour,interval,*,cumulative=True):
                                   "3h thereafter; not native snowfall mass" if policy.gfs_snow_gapfill(extra.cycle) else
                                   "native endpoint GFS CSNOW: hourly through f120, 3h thereafter; not native snowfall mass"
                                   if policy.hourly_gfs_snow(extra.cycle) else "endpoint GFS CSNOW categorical diagnostic, not native snowfall mass") if extra.model=="gfs" else
-                                 "interval tp x KMA surface rule; 2 m RH carried down from 1000/925/850 hPa" if extra.model=="aigfs" else
+                                 ("interval tp x KMA surface rule; 2 m RH carried down from 1000/925/850 hPa"
+                                  +(", GFS-fitted sea correction" if policy.aigfs_sea_rh(extra.cycle) else "")) if extra.model=="aigfs" else
                                  "interval tp x endpoint ptype solid fraction; native sf not disseminated" if diagnostic else
                                  "native accumulated snowfall water equivalent"),
               "ratio_convention":"KMA 2024 manual p88; natural logarithm; rain normalized to 3h-equivalent intensity; cm=mm*ratio/10",
