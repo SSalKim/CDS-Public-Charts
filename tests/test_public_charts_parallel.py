@@ -249,6 +249,31 @@ class QueueTests(unittest.TestCase):
         queue.refresh([target(),target("gfs")])
         self.assertEqual(queue.next(set()),target("gfs"))
 
+    def test_plan_refresh_keeps_the_model_rotation(self):
+        targets=[target(model,h) for model in ("aifs","gfs","cmc") for h in (0,6,12)]
+        queue=LeadQueue(targets,set(),10)
+        picks=[]
+        for _ in range(3):
+            picks.append(queue.next(set())["model"])
+            queue.refresh(targets)
+        self.assertEqual(picks,["aifs","gfs","cmc"])
+
+    def test_unfinished_leads_are_issued_or_ready_without_images(self):
+        targets=[target("cmc",h) for h in (0,3,6,9,12)]
+        queue=LeadQueue(targets,set(),10)
+        queue.source_monitor=True
+        for item in targets:
+            queue.source_observed(item)
+        self.assertEqual(queue.next(set()),target("cmc",0))
+        queue.existing.add(policy.key("cmc",CYCLE,3,"gph500","asia"))
+        queue.blocked.add(("cmc",CYCLE,6))
+        queue.retry_after[("cmc",CYCLE,9)]=time.monotonic()+600
+        leads=queue.unfinished_leads()
+        self.assertEqual(sorted(leads[("cmc",CYCLE)]),[0,12])
+        self.assertEqual(leads[("cmc",CYCLE)][12],policy.expected_keys("cmc",CYCLE,12))
+        queue.source_monitor=False
+        self.assertEqual(sorted(queue.unfinished_leads()[("cmc",CYCLE)]),[0])
+
     def test_discovery_lookahead_does_not_hide_new_leads_behind_refreshes(self):
         targets=[target(hour=h) for h in (0,6,12,18,24,30)]
         published=set().union(*(policy.expected_keys("aifs",CYCLE,h) for h in (0,6,12,18)))
@@ -934,6 +959,54 @@ class CoordinatorTests(unittest.TestCase):
             self.assertEqual(verify.call_count, 2)
             self.assertEqual(len({row["file_id"] for row in store.data["state.json"]["rows"]}), 2)
             self.assertEqual(json.loads((args.workdir / "cleanup-plan.json").read_text(encoding="utf-8"))["delete_ids"], [])
+
+    def test_a_later_lead_stays_private_until_the_earlier_lead_is_public(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            args = argparse.Namespace(models=["aifs"], cycle=CYCLE, hours=[0, 6],
+                                      start_cycle=None, dry_run=False, workdir=root / "work", local=False,
+                                      max_leads=2, force=False, workers=1, cache_root=None,
+                                      max_bytes=1_000_000, manifest=root / "manifest.json",
+                                      publish_incremental=True, fail_fast=True,
+                                      publish_interval_seconds=0, state_interval_seconds=3600)
+            store, public = FakeStore(), []
+
+            def public_hours():
+                return sorted({row["hour"] for row in json.loads(args.manifest.read_text(encoding="utf-8"))["charts"]})
+
+            def execute(queue, work, workers, consume, **kwargs):
+                def wait(done):
+                    deadline = time.monotonic() + 30
+                    while not done():
+                        if time.monotonic() > deadline:
+                            self.fail("Publication did not settle")
+                        kwargs["on_idle"]()
+                        time.sleep(.02)
+
+                first, second = queue.next(set()), queue.next(set())
+                self.assertEqual((first["hour"], second["hour"]), (0, 6))
+                for item in (second, first):
+                    staged = stage_lead(item, work, set(), renderer=sample_renderer)
+                    queue.rendered(item, staged)
+                    queue.finished(item, staged["error"])
+                    consume(item, staged)
+                    if item is second:
+                        wait(lambda: '"publication_held"' in sys.stdout.getvalue())
+                    else:
+                        wait(lambda: public_hours() == [0, 6])
+                    public.append(public_hours())
+
+            with patch("public_charts_run.execute_leads", side_effect=execute), \
+                 patch("public_charts_run.verify_public_url"), \
+                 patch("public_charts_run.publish_manifest"), \
+                 patch("sys.stdout", new_callable=io.StringIO) as output:
+                self.assertEqual(run(args, store), 0)
+            self.assertEqual(public, [[], [0, 6]])
+            events = [json.loads(line) for line in output.getvalue().splitlines() if line.startswith("{")]
+            self.assertIn({"event": "publication_held", "model": "aifs", "cycle": CYCLE, "hour": 6, "behind_hour": 0},
+                          events)
+            waited = [event for event in events if event.get("event") == "image_published" and event["hour"] == 6]
+            self.assertTrue(waited and all("order_wait_seconds" in event for event in waited))
 
     def test_drive_state_is_written_once_per_interval_and_always_at_the_end(self):
         with tempfile.TemporaryDirectory() as directory:

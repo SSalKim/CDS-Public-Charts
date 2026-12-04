@@ -372,12 +372,12 @@ class HelperModelTests(unittest.TestCase):
         self.heartbeat(broker,capacity=1)
         self.assertEqual([lease["target"] for lease in broker.leases.values()],[target("ukmo")])
 
-    def test_on_a_shared_model_the_helper_takes_the_latest_lead(self):
+    def test_on_a_shared_model_the_helper_takes_the_next_lead_in_order(self):
         broker = self.broker([target("aifs",h) for h in (0,6,12,18)],models={"aifs"})
         self.assertEqual(self.queue.next(set()),target("aifs"))
         self.heartbeat(broker,capacity=1)
-        self.assertEqual([lease["target"] for lease in broker.leases.values()],[target("aifs",18)])
-        self.assertEqual(self.queue.next(set()),target("aifs",6))
+        self.assertEqual([lease["target"] for lease in broker.leases.values()],[target("aifs",6)])
+        self.assertEqual(self.queue.next(set()),target("aifs",12))
 
     def test_hosted_helper_model_configuration(self):
         from public_charts.remote import helper_model_config

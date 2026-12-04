@@ -319,7 +319,7 @@ def run(args, store=None):
     prepare_workers = getattr(args, "prepare_workers", 2)
     uploader = UploadPool(store, upload_workers) if not local else None
     pending_bytes = 0
-    publication_dirty = False
+    publication_dirty = order_recheck = False
     publication_metrics, pending_aliases, uploading_keys = {}, [], set()
     last_publication = 0.
     publication_interval = getattr(args, "publish_interval_seconds", 15)
@@ -331,6 +331,8 @@ def run(args, store=None):
     source_monitor = None
     from public_charts.kma_gate import KmaReleaseGate
     kma_gate=KmaReleaseGate() if not local else None
+    from public_charts.publish_order import PublishOrder
+    publish_order = PublishOrder(report=lambda event: print(json.dumps(event), flush=True))
     r2 = None
     if not local:
         from public_charts import r2 as r2_publication
@@ -372,7 +374,7 @@ def run(args, store=None):
                              "pending_delete_after": state.get("pending_delete_after", {})})
 
     def snapshot(final=False):
-        nonlocal last_publication, publication_dirty, last_drive_write, state_dirty, drive_manifest
+        nonlocal last_publication, publication_dirty, last_drive_write, state_dirty, drive_manifest, order_recheck
         state_dirty = state_dirty or publication_dirty
         drive_due = final or last_drive_write is None or time.monotonic() - last_drive_write >= state_interval
         drive_failed = False
@@ -391,7 +393,11 @@ def run(args, store=None):
         account_budgets = {account: account_limit(account) - reserve_by_account[account] for account in accounts}
         kept, delete_ids = plan_cleanup(list(rows.values()), inventory, args.max_bytes, reserve_bytes,
                                        account_budgets=account_budgets if len(accounts) > 1 else None)
-        manifest = policy.public_manifest(kept)
+        # Images that would show a later lead before an earlier one still in progress wait,
+        # briefly, outside the public manifest. The final snapshot releases everything.
+        held = set() if final or local else publish_order.held(rows, publication_metrics.keys(), queue.unfinished_leads(),
+                                                                uploading_keys)
+        manifest = policy.public_manifest([row for row in kept if policy.row_key(row) not in held] if held else kept)
         previous = read_json(args.manifest, {})
         if previous.get("charts") == manifest["charts"] and previous.get("models") == manifest["models"]:
             manifest = previous
@@ -433,9 +439,14 @@ def run(args, store=None):
                 if item.get(source):
                     event[label] = round(max(0, (now - datetime.fromisoformat(item[source])).total_seconds()), 3)
             event["observed_ready_over_15m"] = event.get("ready_to_publish_seconds", 0) > 900
+            order_wait = publish_order.held_seconds(item["target"])
+            if order_wait is not None:
+                event["order_wait_seconds"] = order_wait
             print(json.dumps(event), flush=True)
         for entry_key in retained_keys:
             publication_metrics.pop(entry_key,None)
+        # Check held images again at the next interval, even if nothing new arrives.
+        order_recheck = bool(held)
         return kept, delete_ids
 
     class BudgetReached(Exception):
@@ -513,7 +524,7 @@ def run(args, store=None):
         resolve_aliases()
         if kma_gate and kma_gate.poll(rows):
             publication_dirty=True
-        if not local and publication_dirty and time.monotonic() - last_publication >= publication_interval:
+        if not local and (publication_dirty or order_recheck) and time.monotonic() - last_publication >= publication_interval:
             snapshot()
         elif r2 and r2.due():
             r2_publication.safe_publish(r2, r2.latest)
