@@ -23,7 +23,7 @@ class SnowRegionTests(unittest.TestCase):
                 self.assertEqual(winter_season(cycle),winter)
                 for model in ("aifs","gfs","ecmwf","cmc","icon","ukmo"):
                     self.assertEqual(policy.winter(model,cycle),winter)
-                self.assertFalse(policy.winter("aigfs",cycle))
+                self.assertEqual(policy.winter("aigfs",cycle),winter and cycle>=policy.AIGFS_WINTER_CUTOVER)
                 self.assertEqual(SNOW_THRESHOLD,.25)
 
     def test_revision_refreshes_only_supported_winter_snow_composites_and_aliases(self):

@@ -335,7 +335,39 @@ def snow_checkpoint_name(extra,name):
     return policy.gfs_snow_checkpoint_prefix(extra.cycle)+name if extra.model=="gfs" and policy.hourly_gfs_snow(extra.cycle) else name
 
 
+AIGFS_PROXY_LEVELS=(1000,925,850)
+
+
+def aigfs_surface_fields(extra,end):
+    """AIGFS has no 2 m humidity: carry RH down from 1000/925/850 hPa to a surface pressure
+    estimated from MSLP and the GFS terrain (linear in ln p; at or above 1000 hPa use 1000 hPa)."""
+    keys=("temperature_2m","pressure_msl")+tuple(f"{name}_{level}" for level in AIGFS_PROXY_LEVELS
+                                                  for name in ("temperature","specific_humidity"))
+    extra.prefetch(end,keys)
+    surface=regional(extra.get(end,"temperature_2m"))
+    lat,lon=surface.latitude,surface.longitude
+    t=surface.values.astype(np.float64)
+    def at(field):
+        return interpolate(field,lat,lon)
+    mslp=at(extra.get(end,"pressure_msl"))
+    terrain=at(extra.reference_terrain)
+    pressure=mslp*np.exp(-9.80665*terrain/(287.04*(t+0.0065*np.maximum(terrain,0)/2)))
+    def level_rh(level):
+        q=at(extra.get(end,f"specific_humidity_{level}"))
+        temperature=at(extra.get(end,f"temperature_{level}"))
+        return np.clip(mpcalc.relative_humidity_from_specific_humidity(np.full_like(t,level*100.)*units.Pa,
+                       temperature*units.K,np.maximum(q,1e-9)*units("kg/kg")).to("percent").m,0,100)
+    r1000,r925,r850=(level_rh(level) for level in AIGFS_PROXY_LEVELS)
+    lp=np.log(pressure/100.);a,b,c=np.log(1000.),np.log(925.),np.log(850.)
+    rh=np.where(lp>=a,r1000,np.where(lp>=b,r925+(r1000-r925)*(lp-b)/(a-b),
+                np.where(lp>=c,r850+(r925-r850)*(lp-c)/(b-c),r850)))
+    return {"latitude":lat,"longitude":lon,"temperature_2m":t,
+            "relative_humidity_2m":np.clip(rh,0,100),"surface_pressure":pressure}
+
+
 def near_surface_fields(extra,end):
+    if extra.model=="aigfs":
+        return aigfs_surface_fields(extra,end)
     keys=("temperature_2m","specific_humidity_2m","surface_pressure") if extra.model=="gfs" else (
         "temperature_2m","dewpoint_2m" if extra.model in {"aifs","ecmwf"} else "relative_humidity_2m","surface_pressure")
     extra.prefetch(end,keys,sflux=extra.model=="gfs")
@@ -383,6 +415,9 @@ def snow_step(extra,end,cadence):
     diagnostic=False
     if extra.model=="gfs":
         extra.prefetch(end,("temperature_850","categorical_snow"))
+    elif extra.model=="aigfs":
+        extra.prefetch(end,("temperature_850",))
+        diagnostic=True
     else:
         try:
             extra.prefetch(end,("temperature_850","snowfall_water_equivalent"))
@@ -404,6 +439,9 @@ def snow_step(extra,end,cadence):
         else:
             snow_flag=interpolate(extra.get(end,"categorical_snow"),lat,lon,nearest=True)>=.5
             snow=rain*snow_flag
+    elif extra.model=="aigfs":
+        # No native snowfall or precipitation type: interval rain where the KMA surface rule allows snow.
+        snow=rain*surface_snow_possible(rain,t-273.15,rh)
     else:
         if not diagnostic:
             try:
@@ -440,8 +478,10 @@ def cached_snow_step(extra,end,cadence):
 
 def winter_fields(extra,base,hour,interval,*,cumulative=True):
     if extra.model=="aigfs":
-        raise NotReady("AIGFS has no near-surface humidity or native snowfall in its open product")
-    version=(("v4-gapfill" if policy.gfs_snow_gapfill(extra.cycle) else "v3-hourly")
+        if not policy.winter("aigfs",extra.cycle):
+            raise NotReady("AIGFS winter charts start at policy.AIGFS_WINTER_CUTOVER")
+        extra.reference_terrain=Decoded(base["terrain_height"],base["latitude"],base["longitude"],{})
+    version="v1-rhproxy" if extra.model=="aigfs" else (("v4-gapfill" if policy.gfs_snow_gapfill(extra.cycle) else "v3-hourly")
              if extra.model=="gfs" and policy.hourly_gfs_snow(extra.cycle) else "v2")
     target=extra.root/f"{hour:03}"/(f"winter-{version}.npz" if cumulative else f"winter-window-{version}.npz")
     metadata_path=target.with_suffix(".json")
@@ -530,6 +570,7 @@ def winter_fields(extra,base,hour,interval,*,cumulative=True):
                                   "3h thereafter; not native snowfall mass" if policy.gfs_snow_gapfill(extra.cycle) else
                                   "native endpoint GFS CSNOW: hourly through f120, 3h thereafter; not native snowfall mass"
                                   if policy.hourly_gfs_snow(extra.cycle) else "endpoint GFS CSNOW categorical diagnostic, not native snowfall mass") if extra.model=="gfs" else
+                                 "interval tp x KMA surface rule; 2 m RH carried down from 1000/925/850 hPa" if extra.model=="aigfs" else
                                  "interval tp x endpoint ptype solid fraction; native sf not disseminated" if diagnostic else
                                  "native accumulated snowfall water equivalent"),
               "ratio_convention":"KMA 2024 manual p88; natural logarithm; rain normalized to 3h-equivalent intensity; cm=mm*ratio/10",
