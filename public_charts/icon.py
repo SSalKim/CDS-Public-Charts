@@ -1,5 +1,6 @@
 """DWD ICON native triangular fields; isolated from the active production roster."""
 import bz2
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
@@ -14,7 +15,7 @@ import numpy as np
 import requests
 
 from .dates import parse_cycle
-from .sources import BOUNDS, Decoded, GRAVITY, Provider, SourceDeferred
+from .sources import BOUNDS, Decoded, GRAVITY, NotReady, Provider, SourceDeferred
 from . import npz
 
 
@@ -29,6 +30,10 @@ _GRID_LOCK = threading.Lock()
 FIELD_ATTEMPTS = 3
 FIELD_TIMEOUT = (5, 15)
 FIELD_SECONDS = 60
+# DWD limits each connection rather than the client: on 2026-12-03/04 a file arrived at 0.4-1 MB/s
+# whether one or four were downloading at once, so one lead's ~31 fields (~100 MB) took minutes
+# when read one after another. A lead now reads its fields on a few connections.
+FIELD_CONNECTIONS = 4
 SURFACE = {"pressure_msl": "PMSL", "surface_pressure": "PS", "terrain_height": "HSURF",
            "temperature_2m": "T_2M", "dewpoint_2m": "TD_2M", "relative_humidity_2m": "RELHUM_2M",
            "wind_u_10m": "U_10M", "wind_v_10m": "V_10M", "precipitation": "TOT_PREC"}
@@ -183,11 +188,50 @@ class IconRemapper:
         return np.asarray(result, dtype=np.float32)
 
 
+def field_tokens(wanted):
+    """The native (parameter, level) pairs that ``IconProvider.fetch`` reads for ``wanted``."""
+    tokens = []
+    for key in sorted(wanted):
+        if key in SURFACE:
+            tokens.append((SURFACE[key], None))
+        elif key == "snowfall_water_equivalent":
+            tokens += [("SNOW_GSP", None), ("SNOW_CON", None)]
+        else:
+            family, _, raw_level = key.rpartition("_")
+            if raw_level.isdigit() and family == "specific_humidity":
+                tokens += [("T", int(raw_level)), ("RELHUM", int(raw_level))]
+            elif raw_level.isdigit() and family in PRESSURE:
+                tokens.append((PRESSURE[family], int(raw_level)))
+    return list(dict.fromkeys(tokens))
+
+
 class IconProvider:
     def __init__(self, client, grid_root=None):
         self.client = client
         self.grid_root = Path(grid_root or os.environ.get("PUBLIC_CHARTS_ICON_GRID_DIR", client.root.parent / "icon-grid"))
         self.field_cache_root = os.environ.get("PUBLIC_CHARTS_FIELD_CACHE_DIR")
+
+    def fields(self, cycle, hour, tokens):
+        """Read ``tokens`` on up to FIELD_CONNECTIONS threads and return them by token.
+
+        Every field is attempted, so the ones that arrived are cached for the retry. A failure is
+        raised once all have finished, preferring a real data error, then a field DWD has not posted
+        (NotReady), then a transfer that ran out of time (SourceDeferred).
+        """
+        if len(tokens) < 2:
+            return {}
+        fields, failures = {}, []
+        with ThreadPoolExecutor(min(FIELD_CONNECTIONS, len(tokens))) as pool:
+            futures = {token: pool.submit(self.field, cycle, hour, *token) for token in tokens}
+            for token, future in futures.items():
+                try:
+                    fields[token] = future.result()
+                except Exception as error:
+                    failures.append(error)
+        if failures:
+            raise next((error for error in failures if not isinstance(error, NotReady)),
+                       next((error for error in failures if not isinstance(error, SourceDeferred)), failures[0]))
+        return fields
 
     def field(self, cycle, hour, parameter, level=None):
         from . import field_cache
@@ -233,11 +277,14 @@ class IconProvider:
                         "gridType": "regular_ll", "grid_degrees": .125, "packing_error": float(meta["packingError"] or 0),
                         "remapping": "pyresample four-neighbour inverse-distance; not area-conservative"})
         if self.field_cache_root:
-            field_cache.save(self.field_cache_root,signature,result,self.client.records[record_start:])
+            # Fields of one lead are read in parallel, so keep only this field's own source records.
+            url = source_url(cycle, hour, parameter, level, constant=constant)
+            own = [record for record in self.client.records[record_start:] if record.get("url") == url]
+            field_cache.save(self.field_cache_root,signature,result,own)
         return result
 
     def fetch(self, cycle, hour, wanted):
-        fields = {}
+        fields = self.fields(cycle, hour, field_tokens(wanted))
         def get(parameter, level=None):
             token = parameter, level
             if token not in fields:
