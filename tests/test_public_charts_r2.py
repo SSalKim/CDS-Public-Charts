@@ -2,6 +2,7 @@ from datetime import datetime, timezone
 import json
 from pathlib import Path
 import tempfile
+import threading
 import unittest
 
 from public_charts import r2
@@ -245,6 +246,39 @@ class PublisherTests(unittest.TestCase):
         self.assertEqual(events[0]["event"], "r2_publish_failed")
         self.assertEqual(events[0]["http_status"], 503)
         self.assertTrue(publisher.dirty)
+
+    def test_fragments_upload_concurrently_and_a_failed_one_holds_back_the_index(self):
+        rows = [row("gfs", f"202611{day}{hour:02d}", 0, "gph500", "asia", f"{day}{hour}")
+                for day in (18, 19) for hour in (0, 6, 12, 18)]
+        barrier, lock, started = threading.Barrier(3, timeout=5), threading.Lock(), []
+
+        class Client(FakeClient):
+            broken = "manifest/runs/gfs/2026111812."
+
+            def put(self, key, body, **kwargs):
+                with lock:
+                    started.append(key)
+                    first = len(started) <= 3
+                if first:
+                    try:
+                        barrier.wait()
+                    except threading.BrokenBarrierError:
+                        pass
+                if self.broken and key.startswith(self.broken):
+                    raise r2.R2Error("boom", operation="put", http_status=503)
+                super().put(key, body, **kwargs)
+
+        client = Client()
+        publisher = r2.R2Publisher(client, clock=self.clock, emit=self.events.append)
+        with self.assertRaises(r2.R2Error):
+            publisher.publish(manifest(*rows))
+        self.assertFalse(barrier.broken, "three fragment uploads overlapped")
+        self.assertNotIn(r2.INDEX_KEY, client.objects)
+        self.assertEqual(len(client.puts), len(rows) - 1)
+        client.broken = None
+        client.puts.clear()
+        self.assertEqual(publisher.publish(manifest(*rows), force=True), "published")
+        self.assertEqual([key.startswith("manifest/runs/gfs/2026111812.") for key, _ in client.puts], [True, False])
 
 
 class ModeTests(unittest.TestCase):
