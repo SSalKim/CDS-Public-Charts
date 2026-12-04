@@ -292,6 +292,24 @@ class UkmoDiagnosticsTests(unittest.TestCase):
             self.assertFalse(total.any())
             self.assertFalse(fields["total_snowfall_water_equivalent"].any())
 
+    def test_subfreezing_snowfall_is_precipitation_minus_large_scale_rain(self):
+        from public_charts.ukmo import snowfall_amount
+        precip = np.array([1.0, 1.0, 1.0, 0.3])
+        large_scale_rain = np.array([0.1, 0.1, 0.0, 0.5])
+        rate_based = np.array([0.6, 0.6, 2.0, 0.0])
+        tmax = np.array([272.0, 275.0, 270.0, 271.0])
+        np.testing.assert_allclose(snowfall_amount(rate_based, precip, large_scale_rain, tmax),
+                                   [0.9, 0.6, 1.0, 0.0])
+
+    def test_rain_split_starts_at_its_cutover_with_its_own_checkpoints(self):
+        from public_charts import ukmo
+        base = {"pressure_msl": np.zeros((2, 2)), "latitude": np.array([35., 36.]), "longitude": np.array([127., 128.])}
+        with tempfile.TemporaryDirectory() as root:
+            new = ukmo.WinterDiagnostics(root, policy.UKMO_SNOW_RAIN_SPLIT_CUTOVER, base, 3)
+            old = ukmo.WinterDiagnostics(root, "2026120406", base, 3)
+        self.assertEqual(new.version, ukmo.RAIN_SPLIT_DIAGNOSTIC_VERSION)
+        self.assertEqual(old.version, ukmo.BELOW_GROUND_DIAGNOSTIC_VERSION)
+
     def test_invalid_amounts_are_not_silently_clipped(self):
         with self.assertRaises(ValueError): bounded_swe(np.array([-1.]),np.array([2.]))
         with self.assertRaises(ValueError): bounded_swe(np.array([1.]),np.array([np.nan]))

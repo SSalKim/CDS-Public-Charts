@@ -25,6 +25,22 @@ DIAGNOSTIC_VERSION="ukmo-winter-v3-native-swe"
 # From policy.UKMO_BELOW_GROUND_CUTOVER, sr_valid keeps cells where 850 hPa is below ground. The new
 # name stops steps cached under the old rule (and restored from the Actions cache) from being reused.
 BELOW_GROUND_DIAGNOSTIC_VERSION="ukmo-winter-v4-below-ground"
+# From policy.UKMO_SNOW_RAIN_SPLIT_CUTOVER sub-freezing snowfall is precipitation minus rainfall.
+RAIN_SPLIT_DIAGNOSTIC_VERSION="ukmo-winter-v5-rain-split"
+FREEZING_K=273.15
+
+
+def snowfall_amount(rate_mm,precipitation,large_scale_rain,interval_max_temperature):
+    """Snowfall (mm) for one native interval, never above total precipitation.
+
+    rainfall_accumulation and snowfall_rate are large-scale only; convective rain has no
+    accumulation field. Where the screen temperature never rises above 0 C during the interval
+    convective rain is negligible, so precipitation minus large-scale rain is the snowfall.
+    Elsewhere the rate-based amount is kept.
+    """
+    frozen=interval_max_temperature<=FREEZING_K
+    split=np.clip(precipitation-large_scale_rain,0,None)
+    return bounded_swe(np.where(frozen,split,rate_mm),precipitation)
 
 
 def source_open_error(error):
@@ -378,7 +394,9 @@ class WinterDiagnostics(ExtraFields):
         self.native.grid=base["latitude"],base["longitude"]
         self.base,self.hour=base,hour
         self.below_ground=policy.ukmo_below_ground(cycle)
-        self.version=BELOW_GROUND_DIAGNOSTIC_VERSION if self.below_ground else DIAGNOSTIC_VERSION
+        self.rain_split=policy.ukmo_snow_rain_split(cycle)
+        self.version=(RAIN_SPLIT_DIAGNOSTIC_VERSION if self.rain_split else
+                      BELOW_GROUND_DIAGNOSTIC_VERSION if self.below_ground else DIAGNOSTIC_VERSION)
 
     def step(self,end):
         name=f"{self.version}/steps/{end:03}.npz"
@@ -395,7 +413,12 @@ class WinterDiagnostics(ExtraFields):
             q=source.value(hour,f"precipitation_accumulation-PT{duration:02}H","m",duration=duration)*1000
             s=((before+now)/2+conv)*duration*3600000
             rain+=q
-            snow+=bounded_swe(s,q)
+            if self.rain_split:
+                large_scale=source.value(hour,f"rainfall_accumulation-PT{duration:02}H","m",duration=duration)*1000
+                tmax=source.value(hour,f"temperature_at_screen_level_max-PT{duration:02}H","K",duration=duration)
+                snow+=snowfall_amount(s,q,large_scale,tmax)
+            else:
+                snow+=bounded_swe(s,q)
             raw+=s
         t=source.value(end,"temperature_at_screen_level","K")
         rh=source.value(end,"relative_humidity_at_screen_level","1")*100
