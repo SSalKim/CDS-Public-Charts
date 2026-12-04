@@ -126,13 +126,26 @@ jobs:
       # installation token has its own 5,000 requests per hour; the default Actions token has
       # 1,000 per repository, shared with the helper. The token expires after an hour, which
       # covers the 60-minute job.
+      # A missing installation or a bad key must never stop production: the run continues, and a
+      # laptop helper falls back to the default token as before.
       - name: Mint the helper transport token
         id: app-token
         if: env.HELPER_AVAILABLE == 'true' && vars.PUBLIC_CHARTS_HELPER_APP_ID != '' && env.DRY_RUN != 'true'
+        continue-on-error: true
         uses: actions/create-github-app-token@v1
         with:
           app-id: ${{ vars.PUBLIC_CHARTS_HELPER_APP_ID }}
           private-key: ${{ secrets.PUBLIC_CHARTS_HELPER_APP_PRIVATE_KEY }}
+      # Without the App token a hosted helper would exhaust the default token's hourly allowance,
+      # so this run produces alone instead.
+      - name: Produce without the hosted helper when its token is unavailable
+        if: env.HELPER_RUNNER == 'github-hosted' && steps.app-token.outcome != 'success'
+        shell: bash
+        env:
+          MINT_OUTCOME: ${{ steps.app-token.outcome }}
+        run: |
+          echo "::warning title=Hosted helper skipped::GitHub App token unavailable (${MINT_OUTCOME:-not run}); producing without a helper."
+          printf '%s\n' HELPER_AVAILABLE=false HELPER_RUNNER=none >> "$GITHUB_ENV"
       - name: Configure isolated runtime paths
         shell: bash
         run: |
