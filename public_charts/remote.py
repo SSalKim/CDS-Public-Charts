@@ -25,6 +25,31 @@ LEASE_SECONDS = 600
 PROGRESS_GRACE_SECONDS = 360
 MAX_LEASE_SECONDS = 1200
 POLL_SECONDS = 5
+# A model the helper fails this often in one run goes back to the GitHub runner for the rest of
+# the run; a trial model is held to one lead at a time and goes back after its first failure.
+HELPER_MODEL_FAILURES = 2
+# Final helper errors that mean the helper itself could not do the work, as opposed to a
+# source that is simply not posted yet.
+HELPER_FAULT_REASONS = frozenset({"source_transfer_budget","helper_incomplete_output"})
+
+
+# Models a GitHub-hosted helper may take unless the repository variable says otherwise. AIFS and
+# UKMO worked there in run 1499; CMC (slow first mirror) and GFS (no accumulation prefix cache) did not.
+HOSTED_HELPER_MODELS = "aifs,ukmo"
+
+
+def model_list(text):
+    return frozenset(name for name in (part.strip().lower() for part in (text or "").split(","))
+                     if name in policy.RETENTION)
+
+
+def helper_model_config(runner, env):
+    """(models, trial_models) for the helper; a laptop keeps every model as before."""
+    if runner != "github-hosted":
+        return None, frozenset()
+    configured = env.get("HOSTED_HELPER_MODELS","").strip()
+    return (model_list(configured if configured else HOSTED_HELPER_MODELS),
+            model_list(env.get("HOSTED_HELPER_TRIAL_MODELS","")))
 
 
 def identity(target):
@@ -136,7 +161,8 @@ def import_bundle(message, files, lease, work):
 
 class RemoteCoordinator:
     def __init__(self, transport, session, code_sha, queue, work, consume, *, minutes=20, clock=time.time,
-                 emit=None, can_assign=None, smoke=False, smoke_runner="github-hosted", runner="laptop"):
+                 emit=None, can_assign=None, smoke=False, smoke_runner="github-hosted", runner="laptop",
+                 models=None, trial_models=()):
         self.transport, self.session, self.code_sha = transport, validate_session(session), code_sha
         self.queue, self.work, self.consume = queue, work, consume
         self.clock, self.emit = clock, emit or (lambda item: print(json.dumps(item),flush=True))
@@ -151,13 +177,38 @@ class RemoteCoordinator:
         self.next_poll, self.last_control, self.sequence, self.errors = 0, 0, 0, 0
         self.disabled, self.polling, self.smoke = False, False, smoke
         self.smoke_runner, self.runner = smoke_runner, runner
+        # None leaves every model open to the helper.
+        self.models = None if models is None else frozenset(models)
+        self.trial_models = frozenset(trial_models)-(self.models or frozenset())
+        self.model_failures = {}
+
+    def helper_models(self):
+        if self.models is None:
+            return None
+        leased = {lease["target"]["model"] for lease in self.leases.values()}
+        return frozenset(model for model in self.models | self.trial_models
+                         if self.model_failures.get(model,0) < (1 if model in self.trial_models else HELPER_MODEL_FAILURES)
+                         and not (model in self.trial_models and model in leased))
+
+    def helper_failed(self, lease, reason):
+        target = lease["target"]
+        self.queue.exclude_remote(target)
+        model = target["model"]
+        self.model_failures[model] = self.model_failures.get(model,0)+1
+        limit = 1 if model in self.trial_models else HELPER_MODEL_FAILURES
+        self.emit({"event":"helper_lead_failed",**target,"lease":lease["id"],"reason":reason,
+                   "trial":model in self.trial_models,"model_failures":self.model_failures[model]})
+        if self.models is not None and self.model_failures[model] == limit:
+            self.emit({"event":"helper_model_withdrawn","model":model,"failures":self.model_failures[model],
+                       "trial":model in self.trial_models})
 
     def publish_control(self, stop=False):
         now = self.clock()
         message = {"schema":SCHEMA,"session":self.session,"code_sha":self.code_sha,"kind":"control",
                    "generated_at":now,"valid_until":now+120,"deadline":self.deadline+480,
                    "stop":stop,"leases":list(self.leases.values()),
-                   "candidates":self.queue.helper_candidates() if not stop and self.can_assign() else []}
+                   "candidates":self.queue.helper_candidates(models=self.helper_models())
+                   if not stop and self.can_assign() else []}
         self.transport.upload(f"chart-control-{self.session}-{self.sequence:06}",message)
         self.sequence += 1
         self.last_control = now
@@ -291,6 +342,9 @@ class RemoteCoordinator:
                                     self.emit({"event":"helper_memory_lease_returned",**lease["target"]})
                                     changed = True
                                 else:
+                                    if not staged["artifacts"] and (error and (not error.get("pending")
+                                                                               or error.get("reason") in HELPER_FAULT_REASONS)):
+                                        self.helper_failed(lease,error.get("reason") or error.get("type"))
                                     self.queue.finished(lease["target"],staged["error"])
                                     self.leases.pop(lease["id"])
                     else:
@@ -313,6 +367,7 @@ class RemoteCoordinator:
                     self.queue.reclaim(lease["target"])
                     self.leases.pop(token)
                     self.emit({"event":"helper_lease_expired",**lease["target"]})
+                    self.helper_failed(lease,"lease_expired")
                     changed = True
             # Reassign only after the helper has atomically acknowledged that work never started.
             releasing = sum(bool(lease.get("revoke_requested")) and token not in self.reported_active
@@ -331,7 +386,8 @@ class RemoteCoordinator:
             while (self.last_heartbeat is not None and self.can_assign() and now < self.deadline
                    and (len(self.leases)+orphaned < self.capacity or use_trial)):
                 active = {identity(lease["target"]) for lease in self.leases.values()}
-                target = self.queue.next(active,preparing=True,remote=True,only=self.trial_target if use_trial else None)
+                target = self.queue.next(active,preparing=True,remote=True,only=self.trial_target if use_trial else None,
+                                         models=self.helper_models(),shared=self.queue.local_models(active))
                 if use_trial:
                     self.trial_target = None
                     use_trial = False

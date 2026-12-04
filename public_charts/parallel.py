@@ -350,6 +350,8 @@ class LeadQueue:
         self.attempts = 0
         self.retry_after = {}
         self.local_retry_until = {}
+        # Leads the helper already failed or let expire stay with the GitHub runner for this run.
+        self.remote_excluded = set()
         self.model_parallel_limit = 1
         self.retry_seconds = 600
         self.readiness_gate = False
@@ -382,7 +384,7 @@ class LeadQueue:
             for target in self.queues[model]:
                 cycle, hour = target["cycle"], target["hour"]
                 identity = model, cycle, hour
-                if remote and self.local_retry_until.get(identity,0)>now:
+                if remote and (self.local_retry_until.get(identity,0)>now or identity in self.remote_excluded):
                     continue
                 if identity in self.issued:
                     continue
@@ -401,10 +403,16 @@ class LeadQueue:
                 yield self.priority(target),index,model,target
 
     @_queue_locked
-    def next(self, active, *, preparing=False,remote=False,only=None,yield_models=()):
+    def next(self, active, *, preparing=False,remote=False,only=None,yield_models=(),models=None,shared=()):
         """yield_models step aside while another model has a lead of the same or higher priority,
-        unless one of their operational leads has already waited YIELD_LIMIT_SECONDS since discovery."""
+        unless one of their operational leads has already waited YIELD_LIMIT_SECONDS since discovery.
+
+        models limits the choice to those models. Within a priority, models outside shared come
+        first; a shared model gives its latest ready lead, so two pools working on one model meet
+        in the middle and its earliest leads stay in order."""
         candidates = self._candidates(active,preparing,remote)
+        if models is not None:
+            candidates = (item for item in candidates if item[2] in models)
         if only is not None:
             candidates = (item for item in candidates if item[0][0] == 0 and item[-1] == only)
         if yield_models:
@@ -418,7 +426,9 @@ class LeadQueue:
             yielding = [item[0][0] for item in candidates if item[2] in yield_models]
             if others and yielding and min(others) <= min(yielding):
                 candidates = [item for item in candidates if item[2] not in yield_models]
-        chosen = min(candidates,key=lambda item:(item[0],item[1]),default=None)
+        shared = frozenset(shared)
+        chosen = min(candidates,key=lambda item:(item[0],item[2] in shared,item[1],
+                                                 -item[3]["hour"] if item[2] in shared else 0),default=None)
         if chosen is None:
             return None
         _,index,model,target = chosen
@@ -443,8 +453,9 @@ class LeadQueue:
                    for priority,_,model,target in self._candidates(active,True))
 
     @_queue_locked
-    def helper_candidates(self, limit=6):
-        candidates = (item for item in self._candidates((),True,True) if item[0][0] == 0)
+    def helper_candidates(self, limit=6, models=None):
+        candidates = (item for item in self._candidates((),True,True)
+                      if item[0][0] == 0 and (models is None or item[2] in models))
         return [dict(item[-1]) for item in sorted(candidates,key=lambda item:(item[0],item[1]))[:limit]]
 
     @_queue_locked
@@ -482,6 +493,15 @@ class LeadQueue:
     def prefer_local_retry(self,target,*,seconds=None):
         if seconds is not None or target["model"]=="icon":
             self.local_retry_until[target["model"],target["cycle"],target["hour"]]=time.monotonic()+(seconds or 180)
+
+    @_queue_locked
+    def exclude_remote(self,target):
+        self.remote_excluded.add((target["model"],target["cycle"],target["hour"]))
+
+    @_queue_locked
+    def local_models(self,remote_identities=()):
+        """Models the GitHub runner itself is working on."""
+        return {item[0] for item in self.issued if item not in remote_identities}
 
     @_queue_locked
     def monitor_targets(self, lookahead=4):

@@ -286,6 +286,107 @@ class RemoteCoordinatorTests(unittest.TestCase):
         self.assertFalse(self.queue.issued)
 
 
+class HelperModelTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.clock = 100.
+        self.transport, self.received, self.events = FakeArtifacts(), [], []
+
+    def broker(self, targets, **options):
+        self.queue = LeadQueue(targets,set(),100)
+        self.queue.model_parallel_limit = 4
+        broker = RemoteCoordinator(self.transport,SESSION,SHA,self.queue,self.temp.name,
+                                   lambda target,staged:self.received.append((target,staged)),
+                                   clock=lambda:self.clock,emit=self.events.append,runner="github-hosted",**options)
+        broker.start()
+        return broker
+
+    def heartbeat(self, broker, capacity=2, active=None):
+        self.transport.push(message("heartbeat",generated_at=self.clock,capacity=capacity,heavy_capacity=capacity,
+                                    active=list(broker.leases) if active is None else active))
+        broker.tick()
+        self.clock += 6
+
+    def deferred(self, broker, token):
+        lease = broker.leases[token]
+        self.transport.push(message("bundle",lease=token,target=lease["target"],artifacts=[],partial=False,
+                                    error={"type":"SourceDeferred","pending":True,"reason":"source_transfer_budget"},
+                                    result={}))
+        broker.tick()
+        self.clock += 6
+
+    def test_hosted_helper_takes_and_previews_only_its_models(self):
+        broker = self.broker([target("cmc"),target("gfs"),target("aifs"),target("aifs",6)],models={"aifs"})
+        self.assertEqual({item["model"] for item in self.transport.controls[-1]["candidates"]},{"aifs"})
+        self.heartbeat(broker)
+        self.assertEqual({lease["target"]["model"] for lease in broker.leases.values()},{"aifs"})
+        self.assertEqual(self.queue.next(set())["model"],"cmc")
+
+    def test_trial_model_gets_one_lead_and_returns_to_github_after_a_helper_failure(self):
+        broker = self.broker([target("cmc",h) for h in (3,6,9)],models={"aifs"},trial_models={"cmc"})
+        self.heartbeat(broker,capacity=3)
+        self.assertEqual([lease["target"] for lease in broker.leases.values()],[target("cmc",3)])
+        self.deferred(broker,next(iter(broker.leases)))
+        self.assertFalse(broker.leases)
+        self.assertEqual(broker.helper_models(),frozenset({"aifs"}))
+        self.heartbeat(broker,capacity=3)
+        self.assertFalse(broker.leases)
+        self.assertIn({"event":"helper_model_withdrawn","model":"cmc","failures":1,"trial":True},self.events)
+        self.assertEqual(self.queue.next(set()),target("cmc",6))
+
+    def test_a_lead_the_helper_let_expire_is_not_leased_to_it_again(self):
+        broker = self.broker([target("aifs"),target("aifs",6)],models={"aifs"})
+        self.heartbeat(broker,capacity=1)
+        token = next(iter(broker.leases))
+        failed = broker.leases[token]["target"]
+        self.clock += 601
+        self.heartbeat(broker,capacity=1,active=[])
+        self.assertNotIn(failed,[lease["target"] for lease in broker.leases.values()])
+        self.assertTrue(broker.leases)
+        self.assertEqual(broker.helper_models(),frozenset({"aifs"}),"one failure keeps a proven model")
+        self.assertEqual(self.queue.next(set()),failed)
+
+    def test_two_failures_withdraw_a_proven_model_for_the_rest_of_the_run(self):
+        broker = self.broker([target("aifs",h) for h in (0,6,12)],models={"aifs"})
+        self.heartbeat(broker,capacity=2)
+        for token in list(broker.leases):
+            self.deferred(broker,token)
+        self.assertEqual(broker.helper_models(),frozenset())
+        self.heartbeat(broker,capacity=2)
+        self.assertFalse(broker.leases)
+
+    def test_not_yet_posted_source_is_not_a_helper_failure(self):
+        broker = self.broker([target("aifs")],models={"aifs"})
+        self.heartbeat(broker,capacity=1)
+        token = next(iter(broker.leases))
+        self.transport.push(message("bundle",lease=token,target=target("aifs"),artifacts=[],partial=False,
+                                    error={"type":"NotReady","pending":True},result={}))
+        broker.tick()
+        self.assertFalse(self.queue.remote_excluded)
+        self.assertEqual(broker.model_failures,{})
+
+    def test_helper_prefers_a_model_github_is_not_working_on(self):
+        broker = self.broker([target("aifs",h) for h in (0,6,12,18)]+[target("ukmo",0)],models={"aifs","ukmo"})
+        self.assertEqual(self.queue.next(set()),target("aifs"))
+        self.heartbeat(broker,capacity=1)
+        self.assertEqual([lease["target"] for lease in broker.leases.values()],[target("ukmo")])
+
+    def test_on_a_shared_model_the_helper_takes_the_latest_lead(self):
+        broker = self.broker([target("aifs",h) for h in (0,6,12,18)],models={"aifs"})
+        self.assertEqual(self.queue.next(set()),target("aifs"))
+        self.heartbeat(broker,capacity=1)
+        self.assertEqual([lease["target"] for lease in broker.leases.values()],[target("aifs",18)])
+        self.assertEqual(self.queue.next(set()),target("aifs",6))
+
+    def test_hosted_helper_model_configuration(self):
+        from public_charts.remote import helper_model_config
+        self.assertEqual(helper_model_config("laptop",{"HOSTED_HELPER_MODELS":"aifs"}),(None,frozenset()))
+        self.assertEqual(helper_model_config("github-hosted",{}),(frozenset({"aifs","ukmo"}),frozenset()))
+        self.assertEqual(helper_model_config("github-hosted",{"HOSTED_HELPER_MODELS":" AIFS, icon ,bogus",
+                                                              "HOSTED_HELPER_TRIAL_MODELS":"cmc,gfs"}),
+                         (frozenset({"aifs","icon"}),frozenset({"cmc","gfs"})))
+
 class BundleTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
