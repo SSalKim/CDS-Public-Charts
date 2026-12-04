@@ -53,6 +53,21 @@ class ResourceTests(unittest.TestCase):
         self.assertIsNone(helper_runner("auto", False, {"HELPER_APP_CONFIGURED": "true"}))
         self.assertIsNone(helper_runner("github-hosted", True, {**env, "DUAL_COMPUTE_ENABLED": "true"}))
 
+    def test_a_failed_app_token_drops_the_hosted_helper_and_never_stops_production(self):
+        from pathlib import Path
+        workflow = (Path(__file__).resolve().parents[1]/".github/workflows/public_charts.yml").read_text(encoding="utf-8")
+        steps = workflow.split("\n      - ")
+        mint = next(step for step in steps if step.startswith("name: Mint the helper transport token"))
+        self.assertIn("continue-on-error: true", mint)
+        fallback_index, fallback = next((index, step) for index, step in enumerate(steps)
+                                        if step.startswith("name: Produce without the hosted helper"))
+        self.assertIn("env.HELPER_RUNNER == 'github-hosted' && steps.app-token.outcome != 'success'", fallback)
+        self.assertIn("printf '%s\\n' HELPER_AVAILABLE=false HELPER_RUNNER=none >> \"$GITHUB_ENV\"", fallback)
+        mint_index = steps.index(mint)
+        produce_index = next(index for index, step in enumerate(steps) if "GH_TOKEN: ${{ steps.app-token.outputs.token" in step)
+        self.assertLess(mint_index, fallback_index)
+        self.assertLess(fallback_index, produce_index)
+
     @patch.dict("os.environ", {}, clear=True)
     def test_github_hosted_needs_no_laptop_lock(self):
         lease = LaptopLease()
