@@ -428,6 +428,31 @@ def decode(message, cycle, hour, key):
         ec.codes_release(handle)
 
 
+# A mirror that cannot even be connected to (every attempt failed to connect) is tried last for
+# a while, so each later file does not wait about 33 s for it first. In run 1499 dd.weather.gc.ca
+# was unreachable from the hosted helper for every CMC file while hpfx answered in 0.1 s.
+MIRROR_DEMOTE_SECONDS = 600
+_mirror_lock = threading.Lock()
+_demoted_mirrors = {}
+
+
+def mirror_order(urls):
+    now = time.monotonic()
+    with _mirror_lock:
+        demoted = {host for host, until in _demoted_mirrors.items() if until > now}
+    return sorted(urls, key=lambda url: urlsplit(url).hostname in demoted)
+
+
+def demote_mirror(url, error):
+    host = urlsplit(url).hostname
+    with _mirror_lock:
+        fresh = _demoted_mirrors.get(host, 0) <= time.monotonic()
+        _demoted_mirrors[host] = time.monotonic()+MIRROR_DEMOTE_SECONDS
+    if fresh:
+        print(json.dumps({"event":"source_mirror_demoted","source_host":host,"error":type(error).__name__,
+                          "seconds":MIRROR_DEMOTE_SECONDS}),flush=True)
+
+
 class Provider:
     def __init__(self, model, client):
         self.model, self.client = model, client
@@ -448,11 +473,13 @@ class Provider:
     @staticmethod
     def _mirrors(urls, retrieve):
         failures = []
-        for url in urls:
+        for url in mirror_order(urls) if len(urls) > 1 else urls:
             try:
                 return retrieve(url)
             except (NotReady, requests.RequestException, ValueError, ec.CodesInternalError) as error:
                 failures.append(error)
+                if len(urls) > 1 and isinstance(error, requests.ConnectionError):
+                    demote_mirror(url, error)
         transient = lambda error: isinstance(error, (requests.ConnectionError, requests.Timeout)) or (
             isinstance(error, requests.HTTPError) and error.response is not None and
             error.response.status_code in {429, 500, 502, 503, 504})

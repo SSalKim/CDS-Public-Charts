@@ -64,7 +64,11 @@ jobs:
       - name: Configure isolated compute paths
         shell: bash
         run: |
-          cache_work="$RUNNER_TEMP/cds-chart-helper"
+          # A hosted helper keeps its caches at the coordinator's path. actions/cache matches a
+          # restore only when the cached path is the same, so any other path misses the
+          # coordinator's checkpoint and input caches, and a long GFS lead rebuilds its whole
+          # accumulation prefix (run 1499: ~1,600 requests for GFS 360).
+          cache_work="$RUNNER_TEMP/cds-public-charts"
           laptop_cache=false
           if [[ "$RUNNER_ENVIRONMENT" == self-hosted && -f public_charts/laptop.py ]]; then
             cache_work="$RUNNER_TOOL_CACHE/cds-public-charts/laptop-cache-v1"
