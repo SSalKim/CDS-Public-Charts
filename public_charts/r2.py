@@ -7,6 +7,7 @@ the index is the single switch that makes a new revision visible.
 This module only ever runs on the GitHub-hosted coordinator.  The compute helper must
 never receive R2 credentials (see ``public_charts_helper.main``).
 """
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import hashlib
 import hmac
@@ -26,6 +27,10 @@ INDEX_KEY = "manifest/index.json"
 INDEX_CACHE = "public, max-age=15"
 IMMUTABLE_CACHE = "public, max-age=31536000, immutable"
 MIN_INDEX_SECONDS = 30
+# A fresh process re-uploads every run fragment (about 55 small PUTs). One at a time that took
+# about 25 s at the start of each run and again in the final publication step, so fragments go up
+# on a few connections; the index is still written only after all of them succeeded.
+FRAGMENT_UPLOAD_WORKERS = 8
 # Rewrite an unchanged index periodically so readers can trust generated_at as a clock.
 INDEX_REFRESH_SECONDS = 300
 MAX_OBJECT_BYTES = 8 * 1024 * 1024
@@ -103,6 +108,7 @@ class R2Client:
         self.attempts, self.sleep = attempts, sleep
         self.writes = 0
         self.reads = 0
+        self.counter_lock = threading.Lock()
 
     def _request(self, method, key, body=b"", headers=None):
         if not KEY_PATTERN.fullmatch(key):
@@ -119,10 +125,11 @@ class R2Client:
             except requests.RequestException as error:
                 last = R2Error(f"R2 transport failed: {type(error).__name__}", operation=method.lower())
             else:
-                if method == "PUT":
-                    self.writes += 1
-                else:
-                    self.reads += 1
+                with self.counter_lock:
+                    if method == "PUT":
+                        self.writes += 1
+                    else:
+                        self.reads += 1
                 if response.status_code in (200, 204) or method == "GET" and response.status_code == 404:
                     return response
                 last = R2Error(f"R2 request failed: {response.status_code}", operation=method.lower(),
@@ -460,14 +467,10 @@ class R2Publisher:
                 and now - self.last_write < self.refresh_seconds):
             self.dirty = False
             return "unchanged"
-        uploads = 0
-        for run, fragment in fragments.items():
-            key = fragment_key(run, revisions[run])
-            if key in self.uploaded:
-                continue
-            self.client.put(key, encode(fragment), cache_control=IMMUTABLE_CACHE)
-            self.uploaded.add(key)
-            uploads += 1
+        pending = [(fragment_key(run, revisions[run]), fragment) for run, fragment in fragments.items()
+                   if fragment_key(run, revisions[run]) not in self.uploaded]
+        self._upload_fragments(pending)
+        uploads = len(pending)
         candidate["generated_at"] = self.wall().isoformat()
         body = encode(candidate)
         self.client.put(INDEX_KEY, body, cache_control=INDEX_CACHE)
@@ -475,6 +478,26 @@ class R2Publisher:
         self.emit({"event": "r2_index_published", "runs": len(revisions), "fragments_uploaded": uploads,
                    "index_bytes": len(body), "r2_writes": self.client.writes, "r2_reads": self.client.reads})
         return "published"
+
+    def _upload_fragments(self, pending):
+        """Upload fragments concurrently; raise the first failure once every upload has finished."""
+        def upload(item):
+            key, fragment = item
+            self.client.put(key, encode(fragment), cache_control=IMMUTABLE_CACHE)
+            return key
+        if len(pending) < 2:
+            for item in pending:
+                self.uploaded.add(upload(item))
+            return
+        failure = None
+        with ThreadPoolExecutor(min(FRAGMENT_UPLOAD_WORKERS, len(pending))) as pool:
+            for future in [pool.submit(upload, item) for item in pending]:
+                try:
+                    self.uploaded.add(future.result())
+                except Exception as error:
+                    failure = failure or error
+        if failure is not None:
+            raise failure
 
 
 def publisher_from_env(env=None, **kwargs):
