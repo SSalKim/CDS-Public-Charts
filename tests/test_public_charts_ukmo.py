@@ -329,5 +329,37 @@ class GfsHourlyTests(unittest.TestCase):
             extra.cycle="2026111718"
             self.assertEqual(snow_checkpoint_name(extra,"snow/003.npz"),"snow/003.npz")
 
+    def test_gapfill_keeps_gfs_types_and_fills_only_hours_without_a_type(self):
+        from public_charts.extended_sources import gfs_snow_phase
+        cold, warm = 272.15, 279.15
+        q_cold = 0.003   # about 85 % at -1 C, 1000 hPa
+        args = lambda csnow, crain, t: ([csnow], [crain], [0.], [0.], [t], [q_cold], [100000.])
+        self.assertTrue(gfs_snow_phase(*args(1., 0., warm))[0], "a GFS snow type is kept")
+        self.assertFalse(gfs_snow_phase(*args(0., 1., cold))[0], "a GFS rain type is kept")
+        self.assertTrue(gfs_snow_phase(*args(0., 0., cold))[0], "no type at the instant: KMA rule, cold and moist")
+        self.assertFalse(gfs_snow_phase(*args(0., 0., warm))[0], "no type at the instant: KMA rule, warm")
+
+    def test_gapfill_starts_at_its_cutover_with_its_own_checkpoints(self):
+        from public_charts.extended_sources import gfs_endpoint_phase
+        grid=np.array([35.,36.]);lon=np.array([127.,128.])
+        zero=np.zeros((2,2)); fields={"categorical_snow":zero,"categorical_rain":zero,"categorical_freezing_rain":zero,
+                                     "categorical_ice_pellets":zero,"temperature_2m":np.full((2,2),272.15),
+                                     "specific_humidity_2m":np.full((2,2),.003),"surface_pressure":np.full((2,2),1e5)}
+        with tempfile.TemporaryDirectory() as root:
+            extra=ExtraFields(root,"gfs",policy.GFS_SNOW_GAPFILL_CUTOVER)
+            calls=[]
+            def get(end,key,sflux=False):
+                calls.append((key,sflux)); return Decoded(fields[key],grid,lon,{})
+            with patch.object(extra,"get",side_effect=get),patch.object(extra,"prefetch") as prefetch:
+                self.assertTrue(gfs_endpoint_phase(extra,7,grid,lon).all())
+            self.assertIn(("surface_pressure",True),calls)
+            self.assertEqual(prefetch.call_count,2)
+            self.assertEqual(snow_checkpoint_name(extra,"snow/003.npz"),"gfs-hourly-v2/snow/003.npz")
+            extra.cycle="2026120418"
+            calls.clear()
+            with patch.object(extra,"get",side_effect=get):
+                self.assertFalse(gfs_endpoint_phase(extra,7,grid,lon).any(),"earlier cycles keep CSNOW alone")
+            self.assertEqual(calls,[("categorical_snow",False)])
+            self.assertEqual(snow_checkpoint_name(extra,"snow/003.npz"),"gfs-hourly-v1/snow/003.npz")
 
 if __name__=="__main__": unittest.main()

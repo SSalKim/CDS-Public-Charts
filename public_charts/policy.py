@@ -187,6 +187,22 @@ def hourly_gfs_snow(cycle):
     return cycle >= WINTER_DIAGNOSTIC_CUTOVER
 
 
+# From this cycle an hour whose endpoint has no GFS precipitation type takes its phase from the
+# KMA surface rule instead of counting as rain. CSNOW is only set where precipitation falls at the
+# instant, so snow that stopped before the hour's end was dropped: against ASOS phase on 15 snow
+# days of winter 2025-26 (6 h leads) CSI rose from 0.88 to 0.95 and the snow share of observed-snow
+# precipitation from 0.82 to 0.97.
+GFS_SNOW_GAPFILL_CUTOVER = "2026120500"
+
+
+def gfs_snow_gapfill(cycle):
+    return cycle >= GFS_SNOW_GAPFILL_CUTOVER
+
+
+def gfs_snow_checkpoint_prefix(cycle):
+    return "gfs-hourly-v2/" if gfs_snow_gapfill(cycle) else "gfs-hourly-v1/"
+
+
 # UKMO and ECMWF charts (ECMWF 06/18Z and 00/12Z 252-360 h) are shown for 48 h after the cycle, then removed;
 # the viewer falls back to KMA's own images (UKMO to 144 h, ECMWF 00/12Z to 240 h).
 PUBLIC_WINDOW_MODELS = frozenset({"ukmo", "ecmwf"})

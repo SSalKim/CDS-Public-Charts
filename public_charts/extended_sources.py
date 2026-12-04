@@ -12,7 +12,7 @@ import metpy.calc as mpcalc
 from metpy.units import units
 
 from .sources import Decoded,HttpCache,Provider,NotReady,SnowfallUnavailable,MODELS,atomic_json,collect_rainfall,native_steps,rainfall_interval
-from .diagnostics import interpolate,snow_ratio,wet_bulb_psychrometric
+from .diagnostics import interpolate,snow_ratio,surface_snow_possible,wet_bulb_psychrometric
 from .chart_style import precipitation_threshold,SNOW_THRESHOLD
 from . import policy
 from . import npz
@@ -262,6 +262,33 @@ def current_snowfall(extra,base,hour,interval):
     return Decoded(values,current.latitude,current.longitude,{"source":"native snowfall water equivalent","units":"kg/m2"})
 
 
+GFS_PHASE_TYPES=("categorical_snow","categorical_rain","categorical_freezing_rain","categorical_ice_pellets")
+GFS_SURFACE_KEYS=("temperature_2m","specific_humidity_2m","surface_pressure")
+
+
+def gfs_snow_phase(csnow,crain,cfrzr,cicep,temperature_k,specific_humidity,pressure_pa):
+    """CSNOW, or the KMA surface rule where GFS sets no precipitation type at the instant."""
+    snow=np.asarray(csnow)>=.5
+    dry=~snow&(np.asarray(crain)<.5)&(np.asarray(cfrzr)<.5)&(np.asarray(cicep)<.5)
+    t=np.asarray(temperature_k,dtype=float)
+    rh=np.clip(mpcalc.relative_humidity_from_specific_humidity(np.asarray(pressure_pa,dtype=float)*units.Pa,t*units.K,
+               np.maximum(np.asarray(specific_humidity,dtype=float),1e-9)*units("kg/kg")).to("percent").m,0,100)
+    return snow|(dry&surface_snow_possible(np.ones_like(t),t-273.15,rh))
+
+
+def gfs_endpoint_phase(extra,end,latitude,longitude):
+    if not policy.gfs_snow_gapfill(extra.cycle):
+        return interpolate(extra.get(end,"categorical_snow"),latitude,longitude,nearest=True)>=.5
+    extra.prefetch(end,GFS_PHASE_TYPES)
+    extra.prefetch(end,GFS_SURFACE_KEYS,sflux=True)
+    def at(key,*,sflux=False,nearest=False):
+        field=extra.get(end,key,sflux=sflux)
+        return interpolate(field,np.clip(latitude,field.latitude.min(),field.latitude.max()),
+                           np.clip(longitude,field.longitude.min(),field.longitude.max()),nearest=nearest)
+    return gfs_snow_phase(*(at(key,nearest=True) for key in GFS_PHASE_TYPES),
+                          *(at(key,sflux=True) for key in GFS_SURFACE_KEYS))
+
+
 def gfs_sampled_snow(extra,hour,interval,latitude,longitude):
     """Hourly endpoint phase through f120, native 3h endpoints thereafter."""
     start=hour-interval
@@ -278,14 +305,14 @@ def gfs_sampled_snow(extra,hour,interval,latitude,longitude):
         end+=duration
         if end>hour:
             raise ValueError("GFS phase interval cannot exactly cover the requested window")
-        name=f"gfs-hourly-v1/phase-{region}/{end:03}.npz"
+        name=policy.gfs_snow_checkpoint_prefix(extra.cycle)+f"phase-{region}/{end:03}.npz"
         cached=extra.checkpoint(name)
         if cached is None:
             rain,reference,_=collect_rainfall(extra.provider,extra.cycle,end,duration)
             # A phase checkpoint has one deterministic regional Gaussian grid.
             native_rain=Decoded(rain,reference.latitude,reference.longitude,{})
             regional_rain=regional(native_rain) if korea else native_rain
-            flag=interpolate(extra.get(end,"categorical_snow"),regional_rain.latitude,regional_rain.longitude,nearest=True)>=.5
+            flag=gfs_endpoint_phase(extra,end,regional_rain.latitude,regional_rain.longitude)
             cached={"latitude":regional_rain.latitude,"longitude":regional_rain.longitude,
                     "swe":regional_rain.values.astype(np.float64)*flag,
                     "duration":np.array(duration)}
@@ -298,12 +325,14 @@ def gfs_sampled_snow(extra,hour,interval,latitude,longitude):
                            np.clip(longitude,field.longitude.min(),field.longitude.max()))
         steps.append(duration)
     return Decoded(total.astype(np.float32),latitude,longitude,
-                   {"source":"GFS interval rain x native endpoint CSNOW; hourly through f120, 3h thereafter",
+                   {"source":("GFS interval rain x endpoint CSNOW, KMA surface rule where no type is set; "
+                              if policy.gfs_snow_gapfill(extra.cycle) else "GFS interval rain x native endpoint CSNOW; ")
+                             +"hourly through f120, 3h thereafter",
                     "startStep":start,"endStep":hour,"phase_intervals_hours":sorted(set(steps)),"units":"kg/m2"})
 
 
 def snow_checkpoint_name(extra,name):
-    return "gfs-hourly-v1/"+name if extra.model=="gfs" and policy.hourly_gfs_snow(extra.cycle) else name
+    return policy.gfs_snow_checkpoint_prefix(extra.cycle)+name if extra.model=="gfs" and policy.hourly_gfs_snow(extra.cycle) else name
 
 
 def near_surface_fields(extra,end):
@@ -412,7 +441,8 @@ def cached_snow_step(extra,end,cadence):
 def winter_fields(extra,base,hour,interval,*,cumulative=True):
     if extra.model=="aigfs":
         raise NotReady("AIGFS has no near-surface humidity or native snowfall in its open product")
-    version="v3-hourly" if extra.model=="gfs" and policy.hourly_gfs_snow(extra.cycle) else "v2"
+    version=(("v4-gapfill" if policy.gfs_snow_gapfill(extra.cycle) else "v3-hourly")
+             if extra.model=="gfs" and policy.hourly_gfs_snow(extra.cycle) else "v2")
     target=extra.root/f"{hour:03}"/(f"winter-{version}.npz" if cumulative else f"winter-window-{version}.npz")
     metadata_path=target.with_suffix(".json")
     if target.exists() and metadata_path.exists():
@@ -496,7 +526,9 @@ def winter_fields(extra,base,hour,interval,*,cumulative=True):
     last["wet_bulb_2m"]=wet_bulb_psychrometric(last["temperature_2m"],dew,last["surface_pressure"])
     metadata={"model":extra.model,"cycle":extra.cycle,"hour":hour,"interval":interval,"native_interval":steps[-1]-steps[-2] if len(steps)>1 else MODELS[extra.model]["rain"],
               "snowfall_source":("zero-length display window; no accumulation queried" if hour==0 else
-                                 ("native endpoint GFS CSNOW: hourly through f120, 3h thereafter; not native snowfall mass"
+                                 ("endpoint GFS CSNOW, KMA surface rule where GFS sets no type: hourly through f120, "
+                                  "3h thereafter; not native snowfall mass" if policy.gfs_snow_gapfill(extra.cycle) else
+                                  "native endpoint GFS CSNOW: hourly through f120, 3h thereafter; not native snowfall mass"
                                   if policy.hourly_gfs_snow(extra.cycle) else "endpoint GFS CSNOW categorical diagnostic, not native snowfall mass") if extra.model=="gfs" else
                                  "interval tp x endpoint ptype solid fraction; native sf not disseminated" if diagnostic else
                                  "native accumulated snowfall water equivalent"),
