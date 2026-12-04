@@ -21,6 +21,22 @@ def choose(payload, vtg_payload=None):
     return "ubuntu-24.04"
 
 
+def helper_runner(mode, laptop, env):
+    """Pick the compute helper that joins this coordinator, or None.
+
+    An idle laptop is used while dual compute is on. Otherwise a GitHub-hosted helper joins when it
+    is enabled and a GitHub App token is configured: the default Actions token allows 1,000 API
+    requests per hour per repository, too few for a helper that is polled for a whole run.
+    """
+    if mode != "auto":
+        return None
+    if laptop and env.get("DUAL_COMPUTE_ENABLED") == "true":
+        return "laptop"
+    if env.get("HOSTED_HELPER_ENABLED") == "true" and env.get("HELPER_APP_CONFIGURED") == "true":
+        return "github-hosted"
+    return None
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mode", choices=("auto", "github-hosted"), default="auto")
@@ -41,15 +57,18 @@ def main():
             except Exception as exception:
                 print("Runner status unavailable; using GitHub-hosted.", type(exception).__name__, getattr(exception, "code", None))
     helper = isinstance(result,list) and "cds-public-charts" in result
-    print("GitHub coordinator; optional compute helper:", json.dumps(result) if helper else "unavailable")
+    runner = helper_runner(args.mode, helper, os.environ)
+    print("GitHub coordinator; laptop helper:", json.dumps(result) if helper else "unavailable",
+          "; selected helper:", runner or "none")
     output = os.environ.get("GITHUB_OUTPUT")
     if output:
         with open(output, "a", encoding="utf-8") as stream:
             stream.write('labels="ubuntu-24.04"\n')
             stream.write("helper="+str(helper).lower()+"\n")
-    if os.environ.get("GITHUB_ENV") and "DUAL_COMPUTE_ENABLED" in os.environ:
+    if os.environ.get("GITHUB_ENV"):
         with open(os.environ["GITHUB_ENV"],"a",encoding="utf-8") as stream:
-            stream.write("HELPER_AVAILABLE="+str(helper and os.environ["DUAL_COMPUTE_ENABLED"]=="true").lower()+"\n")
+            stream.write("HELPER_AVAILABLE="+str(runner is not None).lower()+"\n")
+            stream.write("HELPER_RUNNER="+(runner or "none")+"\n")
 
 
 if __name__ == "__main__":

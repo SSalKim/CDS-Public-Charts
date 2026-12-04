@@ -15,6 +15,10 @@ from public_charts.remote import (HEARTBEAT_SECONDS, POLL_SECONDS, SCHEMA, ident
                                   image_size, pack_bundle, target_keys, validate_message)
 from public_charts.resources import LaptopLease, ResourceSampler, WorkerMemoryBudget, worker_count
 
+# Each control check is a GitHub API listing on the helper's default Actions token, which allows
+# 1,000 requests per hour per repository; every 10 s keeps a full-length session well inside it.
+CONTROL_POLL_SECONDS = 10
+
 
 def smoke_renderer(model, cycle, hour, root, existing, publish, **kwargs):
     """Transport verification only; never used for real forecast publication."""
@@ -67,6 +71,7 @@ class ComputeHelper:
         self.progress_records = {}
         self.queue = HelperQueue(self)
         self.sequence, self.next_poll, self.last_heartbeat = 0, 0, 0
+        self.next_control = 0
         self.started, self.latest_control = time.time(), ""
         use_laptop = (not smoke and os.environ.get("RUNNER_ENVIRONMENT")=="self-hosted"
                       and os.environ.get("CHART_CACHE_WORK")
@@ -200,7 +205,10 @@ class ComputeHelper:
             return
         self.next_poll = now+POLL_SECONDS
         try:
-            self.poll_control()
+            polled = now >= self.next_control
+            if polled:
+                self.next_control = now+CONTROL_POLL_SECONDS
+                self.poll_control()
             if not self.control:
                 return
             if self.reclaim and self.can_schedule():
@@ -213,8 +221,10 @@ class ComputeHelper:
                     self.flush(key)
             if now-self.last_heartbeat >= HEARTBEAT_SECONDS:
                 self.heartbeat()
-            self.transport_failures = 0
+            if polled:
+                self.transport_failures = 0
         except (ArtifactError,ValueError,KeyError,TypeError,OSError) as error:
+            self.next_control = 0  # a failed exchange is retried on the next 5-second tick
             self.transport_failures += 1
             print(json.dumps({"event":"helper_transport_retry","error":type(error).__name__,"attempt":self.transport_failures,
                               **(error.details if isinstance(error,ArtifactError) else {})}),flush=True)

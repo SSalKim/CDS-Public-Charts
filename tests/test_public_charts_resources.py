@@ -3,7 +3,7 @@ from unittest.mock import patch
 
 from public_charts.resources import (worker_count, WorkerMemoryBudget, LaptopLease, ResourceSampler,
                                      cpu_identity, cpu_times, cpu_share)
-from public_charts_runner import choose
+from public_charts_runner import choose, helper_runner
 
 
 class ResourceTests(unittest.TestCase):
@@ -43,6 +43,15 @@ class ResourceTests(unittest.TestCase):
         self.assertEqual(choose(chart, vtg), "ubuntu-24.04")
         vtg["runners"][0]["busy"] = False
         self.assertEqual(choose(chart, vtg), ["self-hosted", "linux", "cds-public-charts"])
+
+    def test_hosted_helper_needs_its_switch_and_an_app_token_and_yields_to_the_laptop(self):
+        env = {"HOSTED_HELPER_ENABLED": "true", "HELPER_APP_CONFIGURED": "true"}
+        self.assertEqual(helper_runner("auto", False, env), "github-hosted")
+        self.assertEqual(helper_runner("auto", True, {**env, "DUAL_COMPUTE_ENABLED": "true"}), "laptop")
+        self.assertEqual(helper_runner("auto", True, env), "github-hosted", "laptop is off while dual compute is off")
+        self.assertIsNone(helper_runner("auto", False, {**env, "HELPER_APP_CONFIGURED": "false"}))
+        self.assertIsNone(helper_runner("auto", False, {"HELPER_APP_CONFIGURED": "true"}))
+        self.assertIsNone(helper_runner("github-hosted", True, {**env, "DUAL_COMPUTE_ENABLED": "true"}))
 
     @patch.dict("os.environ", {}, clear=True)
     def test_github_hosted_needs_no_laptop_lock(self):

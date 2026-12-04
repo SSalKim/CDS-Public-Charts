@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import subprocess
 import tempfile
+import time
 from urllib.parse import urlsplit
 import zipfile
 import zlib
@@ -16,6 +17,9 @@ import requests
 MAX_ARCHIVE_BYTES = 64 * 1024 * 1024
 MAX_METADATA_BYTES = 1024 * 1024
 SESSION_PATTERN = re.compile(r"[1-9][0-9]*-[1-9][0-9]*\Z")
+BUDGET_LOG_SECONDS = 300
+BUDGET_LOW_LOG_SECONDS = 60
+BUDGET_LOW_REMAINING = 200
 
 
 class ArtifactError(RuntimeError):
@@ -68,6 +72,7 @@ class GitHubArtifacts:
         self.http.headers.update({"Authorization": "Bearer " + self.token,
                                   "Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"})
         self.created = 0
+        self.budget_logged = None
 
     def api(self, method, endpoint, **kwargs):
         if not endpoint.startswith(f"repos/{self.repository}/actions/"):
@@ -78,11 +83,28 @@ class GitHubArtifacts:
         try:
             response = self.http.request(method, "https://api.github.com/" + endpoint,
                                          timeout=(10, 30), allow_redirects=False, **kwargs)
+            self.log_budget(response, operation)
             if response.status_code not in (200, 201, 202, 204, 302):
                 raise ArtifactError(f"Actions request failed: {response.status_code}",operation=operation,http_status=response.status_code)
             return response
         except requests.RequestException as error:
             raise ArtifactError(f"Actions transport failed: {type(error).__name__}",operation=operation) from None
+
+    def log_budget(self, response, operation):
+        """Report the GitHub API allowance every five minutes, or every minute once it runs low."""
+        headers = getattr(response, "headers", None) or {}
+        remaining = headers.get("X-RateLimit-Remaining")
+        if remaining is None or not str(remaining).isdigit():
+            return
+        now = time.monotonic()
+        interval = BUDGET_LOW_LOG_SECONDS if int(remaining) < BUDGET_LOW_REMAINING else BUDGET_LOG_SECONDS
+        if self.budget_logged is not None and now-self.budget_logged < interval:
+            return
+        self.budget_logged = now
+        limit = headers.get("X-RateLimit-Limit")
+        print(json.dumps({"event":"github_api_budget","remaining":int(remaining),
+                          "limit":int(limit) if str(limit).isdigit() else None,
+                          "resource":headers.get("X-RateLimit-Resource"),"operation":operation}),flush=True)
 
     def list(self, run_id, prefix):
         result = []
@@ -160,13 +182,14 @@ class GitHubArtifacts:
     def delete(self, artifact_id):
         self.api("DELETE", f"repos/{self.repository}/actions/artifacts/{int(artifact_id)}")
 
-    def dispatch_helper(self, session, code_sha, smoke=False, smoke_runner="github-hosted"):
+    def dispatch_helper(self, session, code_sha, smoke=False, smoke_runner="github-hosted", runner="laptop"):
         validate_session(session)
-        if not re.fullmatch(r"[a-f0-9]{40}", code_sha) or smoke_runner not in {"github-hosted","laptop"}:
+        if (not re.fullmatch(r"[a-f0-9]{40}", code_sha) or smoke_runner not in {"github-hosted","laptop"}
+                or runner not in {"github-hosted","laptop"}):
             raise ValueError("Invalid helper code revision")
         self.api("POST", f"repos/{self.repository}/actions/workflows/public_charts_helper.yml/dispatches",
                  json={"ref": "main", "inputs": {"session": session, "code_sha": code_sha,
-                       "smoke": str(smoke).lower(),"smoke_runner":smoke_runner}})
+                       "smoke": str(smoke).lower(),"smoke_runner":smoke_runner,"runner":runner}})
 
     def helper_run(self, session):
         payload = self.api("GET", f"repos/{self.repository}/actions/workflows/public_charts_helper.yml/runs",

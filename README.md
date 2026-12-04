@@ -257,6 +257,19 @@ Drive writes; select `helper_runner=laptop` to test the real self-hosted workspa
 The helper declares its complete required checkout list and checks its entry
 points before installation, so a reused sparse checkout cannot omit new scripts.
 
+When the laptop is not used, a second GitHub-hosted `ubuntu-24.04` machine can
+run the same compute-only helper (`runner: github-hosted`). It is added only
+when `PUBLIC_CHARTS_HOSTED_HELPER_ENABLED=true` and a GitHub App is configured:
+variable `PUBLIC_CHARTS_HELPER_APP_ID` and secret
+`PUBLIC_CHARTS_HELPER_APP_PRIVATE_KEY`. The App needs only the repository
+permission Actions: Read and write. It is installed on this repository alone.
+The coordinator mints a one-hour App token for the artifact transport, because
+polling a helper for a whole run does not fit the default token's 1,000
+requests per hour. The helper itself keeps its default read-only job token, so
+it checks for control messages every 10 s.
+`github_api_budget` events report the remaining allowance. Hosted helpers
+restore, but do not save, the coordinator's input and checkpoint caches.
+
 After a laptop/WSL restart, run `~/actions-runner-cds-public-charts/start-charts.sh`
 in a separate WSL terminal and keep it running. This is not an OS autostart
 service. Start the original VTG listener as before. Both repositories must be

@@ -119,7 +119,20 @@ jobs:
           GH_TOKEN: ${{ secrets.RUNNER_STATUS_TOKEN || github.token }}
           RUNNER_MODE: ${{ inputs.runner_mode || 'auto' }}
           DUAL_COMPUTE_ENABLED: ${{ vars.PUBLIC_CHARTS_DUAL_COMPUTE_ENABLED }}
+          HOSTED_HELPER_ENABLED: ${{ vars.PUBLIC_CHARTS_HOSTED_HELPER_ENABLED }}
+          HELPER_APP_CONFIGURED: ${{ vars.PUBLIC_CHARTS_HELPER_APP_ID != '' }}
         run: python public_charts_runner.py --mode "$RUNNER_MODE"
+      # The coordinator polls the helper's artifacts every 5 s for the whole run. A GitHub App
+      # installation token has its own 5,000 requests per hour; the default Actions token has
+      # 1,000 per repository, shared with the helper. The token expires after an hour, which
+      # covers the 60-minute job.
+      - name: Mint the helper transport token
+        id: app-token
+        if: env.HELPER_AVAILABLE == 'true' && vars.PUBLIC_CHARTS_HELPER_APP_ID != '' && env.DRY_RUN != 'true'
+        uses: actions/create-github-app-token@v1
+        with:
+          app-id: ${{ vars.PUBLIC_CHARTS_HELPER_APP_ID }}
+          private-key: ${{ secrets.PUBLIC_CHARTS_HELPER_APP_PRIVATE_KEY }}
       - name: Configure isolated runtime paths
         shell: bash
         run: |
@@ -218,6 +231,8 @@ jobs:
       - name: Produce available forecast leads
         id: generate
         continue-on-error: true
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
         uses: actions/github-script@v8
         with:
           script: |

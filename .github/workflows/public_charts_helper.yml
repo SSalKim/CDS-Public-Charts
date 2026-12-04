@@ -16,6 +16,11 @@ on:
         type: choice
         options: [github-hosted, laptop]
         default: github-hosted
+      runner:
+        description: Production helper machine
+        type: choice
+        options: [laptop, github-hosted]
+        default: laptop
 permissions:
   contents: read
   actions: read
@@ -24,8 +29,9 @@ concurrency:
   cancel-in-progress: true
 jobs:
   compute:
-    runs-on: ${{ fromJSON(inputs.smoke && inputs.smoke_runner != 'laptop' && '"ubuntu-24.04"' || '["self-hosted","linux","cds-public-charts"]') }}
-    timeout-minutes: 35
+    runs-on: ${{ fromJSON((inputs.smoke && inputs.smoke_runner != 'laptop' || !inputs.smoke && inputs.runner == 'github-hosted') && '"ubuntu-24.04"' || '["self-hosted","linux","cds-public-charts"]') }}
+    # Matches the coordinator's 60-minute job, whose production can run up to 45 minutes.
+    timeout-minutes: 60
     env:
       GH_TOKEN: ${{ github.token }}
       HELPER_SESSION: ${{ inputs.session }}
@@ -167,6 +173,9 @@ jobs:
               child.on('error', reject);
               child.on('close', code => code === 0 ? resolve() : reject(new Error(`Compute helper exited (${code})`)));
             });
+      # Hosted helpers only restore the coordinator's input and checkpoint caches. Saving their own
+      # copies (about 0.5 GB and 2 GB per session) would evict the coordinator's from the
+      # repository's 10 GB Actions cache, which was 8.9 GB full on 2026-12-04.
       - name: Limit reusable regional inputs
         id: input-prune
         if: ${{ !cancelled() }}
@@ -177,15 +186,6 @@ jobs:
             args+=(--prune-without-rehashing)
           fi
           python public_charts_runtime.py "${args[@]}"
-      - uses: actions/cache/save@v4
-        timeout-minutes: 2
-        continue-on-error: true
-        if: ${{ !cancelled() && env.LAPTOP_CACHE_ENABLED != 'true' && steps.input-prune.outcome == 'success' && steps.input-cache.outputs.cache-primary-key != '' }}
-        with:
-          path: |
-            ${{ env.CHART_CACHE_WORK }}/raw-cache/prepared
-            ${{ env.CHART_CACHE_WORK }}/raw-cache/partial-fields
-          key: ${{ steps.input-cache.outputs.cache-primary-key }}
       - name: Prune verified calculation checkpoints
         id: prune
         if: ${{ !cancelled() }}
@@ -196,13 +196,6 @@ jobs:
             args+=(--checkpoint-max-mib 2048)
           fi
           python public_charts_runtime.py "${args[@]}"
-      - uses: actions/cache/save@v4
-        timeout-minutes: 2
-        continue-on-error: true
-        if: ${{ !cancelled() && env.LAPTOP_CACHE_ENABLED != 'true' && steps.prune.outcome == 'success' && steps.prefix-cache.outputs.cache-primary-key != '' }}
-        with:
-          path: ${{ env.CHART_CACHE_WORK }}/raw-cache/checkpoints
-          key: ${{ steps.prefix-cache.outputs.cache-primary-key }}
       - name: Save initialized maps without holding the next batch
         uses: actions/cache/save@v4
         timeout-minutes: 1
