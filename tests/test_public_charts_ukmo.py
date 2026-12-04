@@ -433,6 +433,27 @@ class GfsHourlyTests(unittest.TestCase):
         self.assertGreater(run(ramp, strong), run(before, strong))
         self.assertEqual(snow_checkpoint_name(ExtraFields(".", "aigfs", ramp), "snow/006.npz"), "aigfs-sea-v2/snow/006.npz")
 
+    def test_aigfs_sea_correction_reaches_coastal_land_but_not_inland(self):
+        from public_charts.extended_sources import aigfs_surface_fields
+        lat = np.array([35., 35.25, 35.5]); lon = np.array([125., 125.25, 125.5, 125.75])
+        fields = {"temperature_2m": np.full((3, 4), 277.15), "pressure_msl": np.full((3, 4), 102000.)}
+        for level, t in ((1000, 275.), (925, 270.15), (850, 263.15)):
+            fields[f"temperature_{level}"] = np.full((3, 4), t)
+            fields[f"specific_humidity_{level}"] = np.full((3, 4), .002)
+        land = np.array([[0., 1., 1., 1.]]*3)          # sea in the first column
+        def run(cycle):
+            with tempfile.TemporaryDirectory() as root:
+                extra = ExtraFields(root, "aigfs", cycle)
+                extra.reference_terrain = Decoded(np.zeros((3, 4)), lat, lon, {})
+                extra.reference_land = Decoded(land, lat, lon, {})
+                with patch.object(extra, "prefetch"), patch.object(extra, "get",
+                        side_effect=lambda hour, key, sflux=False: Decoded(fields[key], lat, lon, {})):
+                    return aigfs_surface_fields(extra, 6)["relative_humidity_2m"]
+        plain, ramp = run("2026120406"), run(policy.AIGFS_SEA_RAMP_CUTOVER)
+        self.assertTrue((ramp[:, 0] > plain[:, 0]).all(), "sea")
+        self.assertTrue((ramp[:, 1] > plain[:, 1]).all(), "coastal land touching the sea")
+        np.testing.assert_allclose(ramp[:, 2:], plain[:, 2:], err_msg="inland unchanged")
+
     def test_aigfs_2m_humidity_is_carried_down_from_the_lowest_levels(self):
         from public_charts.extended_sources import aigfs_surface_fields
         lat = np.array([36., 37.]); lon = np.array([127., 128.])

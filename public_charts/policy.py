@@ -218,7 +218,10 @@ def aigfs_sea_rh(cycle):
     return cycle >= AIGFS_SEA_RH_CUTOVER
 
 
-# From this cycle the sea correction is phased in with the air-sea contrast (T2m - T850 from 8 to 12 K).
+# From this cycle the sea correction is phased in with the air-sea contrast (T2m - T850 from 8 to 12 K)
+# and also covers land cells touching the sea, where onshore sea-effect air is as moist near the ground:
+# coastal land at 13 K and above had the same dry bias (GFS -7.7 %, CSI 0.847 -> 0.941 when corrected),
+# while inland cells at that contrast are rare and the correction made them too moist.
 # Below 10 K it made the snow rule slightly worse (GFS CSI 0.981 -> 0.962, UKMO 0.953 -> 0.932);
 # the lake-effect gain at 13 K and above is unchanged (GFS 0.880 -> 0.957, UKMO 0.544 -> 0.792).
 AIGFS_SEA_RAMP_CUTOVER = "2026120418"

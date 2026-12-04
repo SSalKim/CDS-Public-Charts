@@ -383,8 +383,10 @@ def aigfs_surface_fields(extra,end):
         t925=at(extra.get(end,"temperature_925")); t850=at(extra.get(end,"temperature_850"))
         correction=aigfs_sea_rh_correction(np.clip(rh,0,100),t,t925,t850)
         if policy.aigfs_sea_ramp(extra.cycle):
+            from scipy.ndimage import binary_dilation
             low,high=AIGFS_SEA_RAMP_K
             correction=correction*np.clip((t-t850-low)/(high-low),0,1)
+            sea=binary_dilation(sea,iterations=1)   # plus land cells touching the sea
         rh=np.where(sea,np.clip(rh+correction,0,100),rh)
     return {"latitude":lat,"longitude":lon,"temperature_2m":t,
             "relative_humidity_2m":np.clip(rh,0,100),"surface_pressure":pressure}
