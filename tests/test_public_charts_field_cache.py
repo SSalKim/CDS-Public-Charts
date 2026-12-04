@@ -76,7 +76,7 @@ class FieldCacheTests(unittest.TestCase):
                 first.fetch("2026111800",3,{"pressure_msl","temperature_850"})
             second=IconProvider(HttpCache(self.work/"second"))
             fields=second.fetch("2026111800",3,{"pressure_msl","temperature_850"})
-            self.assertEqual(reads,["PMSL","T","T"])
+            self.assertEqual(sorted(reads),["PMSL","T","T"],"the cached PMSL is not read again")
             self.assertEqual(second.client.field_cache_hits,1)
             np.testing.assert_array_equal(fields["pressure_msl"].values,self.field.values)
 

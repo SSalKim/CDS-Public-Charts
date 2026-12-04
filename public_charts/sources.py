@@ -5,6 +5,7 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import threading
 import time
 import uuid
 from urllib.parse import urlsplit
@@ -118,8 +119,17 @@ class HttpCache:
         self.field_cache_hits = 0
         self.records = []
         self.deadline = deadline
-        self.context = {}
+        self._local = threading.local()
         self.observed_sources = set()
+
+    @property
+    def context(self):
+        """Event labels for the calling thread, so fields read in parallel keep their own labels."""
+        return getattr(self._local, "context", {})
+
+    @context.setter
+    def context(self, value):
+        self._local.context = value
 
     def file_size(self, url):
         # A compressed NOMADS HEAD can report 20 bytes for a multi-MB GRIB.

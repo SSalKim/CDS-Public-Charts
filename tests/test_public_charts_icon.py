@@ -1,6 +1,7 @@
 import bz2
 from pathlib import Path
 import tempfile
+import threading
 import unittest
 from unittest.mock import Mock, patch
 
@@ -8,7 +9,7 @@ import numpy as np
 import requests
 
 from public_charts import policy
-from public_charts.icon import IconProvider, IconRemapper, native, read_native, source_url
+from public_charts.icon import FIELD_CONNECTIONS, IconProvider, IconRemapper, field_tokens, native, read_native, source_url
 from public_charts.sources import Decoded, HttpCache, NotReady, Provider, SourceDeferred
 
 
@@ -90,6 +91,57 @@ class IconProviderTests(unittest.TestCase):
         self.assertTrue(np.all((result.values > .003) & (result.values < .004)))
         self.assertEqual({call.args[3] for call in fetch.call_args_list}, {850})
         self.assertIn("water reference", result.metadata["derived_from"])
+
+    def test_a_leads_fields_are_read_on_several_connections(self):
+        wanted = {"pressure_msl", "temperature_850", "temperature_500", "geopotential_500", "wind_u_850"}
+        barrier = threading.Barrier(FIELD_CONNECTIONS, timeout=5)
+        seen, lock = [], threading.Lock()
+        def field(cycle, hour, parameter, level=None):
+            with lock:
+                seen.append((parameter, level))
+                first = len(seen) <= FIELD_CONNECTIONS
+            if first:
+                barrier.wait()
+            return self.field(parameter, level)
+        source = IconProvider(Mock(root=Path("unused")))
+        with patch.object(source, "field", side_effect=field):
+            result = source.fetch("2026111612", 24, wanted)
+        self.assertEqual(set(result), wanted)
+        self.assertEqual(sorted(seen), sorted(field_tokens(wanted)), "each native field is read once")
+        self.assertFalse(barrier.broken)
+
+    def test_parallel_failures_keep_sequential_meaning_after_every_field_was_tried(self):
+        wanted = {"pressure_msl", "temperature_850", "geopotential_500"}
+        cases = [({"T": NotReady("posting"), "FI": SourceDeferred("source_transfer_budget")}, NotReady, False),
+                 ({"FI": SourceDeferred("source_transfer_budget")}, SourceDeferred, True),
+                 ({"T": NotReady("posting"), "PMSL": ValueError("bad units")}, ValueError, False)]
+        for failures, expected, deferred in cases:
+            with self.subTest(failures=failures):
+                calls = []
+                def field(cycle, hour, parameter, level=None):
+                    calls.append(parameter)
+                    if parameter in failures:
+                        raise failures[parameter]
+                    return self.field(parameter, level)
+                source = IconProvider(Mock(root=Path("unused")))
+                with patch.object(source, "field", side_effect=field), self.assertRaises(expected) as raised:
+                    source.fetch("2026111612", 24, wanted)
+                self.assertEqual(isinstance(raised.exception, SourceDeferred), deferred)
+                self.assertEqual(sorted(calls), ["FI", "PMSL", "T"])
+
+    def test_source_event_labels_are_kept_per_thread(self):
+        with tempfile.TemporaryDirectory() as root:
+            client = HttpCache(root)
+            client.context = {"parameter": "PMSL"}
+            other = []
+            def label():
+                client.context = {"parameter": "T"}
+                other.append(client.context)
+            thread = threading.Thread(target=label)
+            thread.start()
+            thread.join()
+            self.assertEqual(client.context, {"parameter": "PMSL"})
+            self.assertEqual(other, [{"parameter": "T"}])
 
     def test_malformed_or_truncated_messages_are_rejected(self):
         for data in (b"", b"<html>missing</html>", bz2.compress(b"not GRIB"), b"BZhinvalid"):
