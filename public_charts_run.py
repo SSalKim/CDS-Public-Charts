@@ -622,14 +622,19 @@ def run(args, store=None):
 
     if getattr(args,"remote_helper",False) and not local:
         from public_charts.artifacts import ArtifactError, GitHubArtifacts
-        from public_charts.remote import RemoteCoordinator
+        from public_charts.remote import RemoteCoordinator, helper_model_config
         try:
             session = os.environ["GITHUB_RUN_ID"]+"-"+os.environ.get("GITHUB_RUN_ATTEMPT","1")
             code_sha = subprocess.check_output(["git","-c",f"safe.directory={ROOT.as_posix()}","rev-parse","HEAD"],
                                                cwd=ROOT,text=True).strip()
             runner = os.environ.get("HELPER_RUNNER") or "laptop"
+            runner = runner if runner in {"laptop","github-hosted"} else "laptop"
+            helper_models, trial_models = helper_model_config(runner,os.environ)
+            if helper_models is not None:
+                print(json.dumps({"event":"helper_models","models":sorted(helper_models),
+                                  "trial_models":sorted(trial_models-helper_models)}),flush=True)
             remote = RemoteCoordinator(GitHubArtifacts(),session,code_sha,queue,work,consume,minutes=minutes,
-                                       runner=runner if runner in {"laptop","github-hosted"} else "laptop",
+                                       runner=runner,models=helper_models,trial_models=trial_models,
                                        can_assign=lambda:not budget_blocked and acquired and
                                        (batch_window.deadline is None or time.monotonic()<batch_window.deadline))
             remote.start()

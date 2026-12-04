@@ -270,6 +270,17 @@ it checks for control messages every 10 s.
 `github_api_budget` events report the remaining allowance. Hosted helpers
 restore, but do not save, the coordinator's input and checkpoint caches.
 
+A hosted helper takes only the models in `PUBLIC_CHARTS_HOSTED_HELPER_MODELS`
+(comma-separated; default `aifs,ukmo`). Models in
+`PUBLIC_CHARTS_HOSTED_HELPER_TRIAL_MODELS` are tried one lead at a time and
+return to the GitHub runner for the rest of the run after one helper failure;
+other models return after two. A failure is an expired lease, a source transfer
+that ran out of time, or incomplete output. A source that is not posted yet does
+not count. A lead the helper failed is never leased to it again in that run. The
+helper prefers a model the GitHub runner is not working on; on a shared model
+it takes the latest ready lead, so the earliest leads keep arriving in order.
+Look for `helper_lead_failed` and `helper_model_withdrawn` events.
+
 After a laptop/WSL restart, run `~/actions-runner-cds-public-charts/start-charts.sh`
 in a separate WSL terminal and keep it running. This is not an OS autostart
 service. Start the original VTG listener as before. Both repositories must be

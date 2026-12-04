@@ -246,6 +246,10 @@ jobs:
         continue-on-error: true
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
+          # Comma-separated models; empty keeps the code default (aifs,ukmo). Trial models get
+          # one helper lead at a time and return to the GitHub runner after a failure.
+          HOSTED_HELPER_MODELS: ${{ vars.PUBLIC_CHARTS_HOSTED_HELPER_MODELS }}
+          HOSTED_HELPER_TRIAL_MODELS: ${{ vars.PUBLIC_CHARTS_HOSTED_HELPER_TRIAL_MODELS }}
         uses: actions/github-script@v8
         with:
           script: |
