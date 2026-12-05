@@ -9,25 +9,26 @@ from cartopy.mpl.geoaxes import GeoAxes
 from matplotlib.colors import to_hex
 
 from public_charts import plotter, producer
-from public_charts.chart_style import (BARB_LENGTH, BARB_SPACING, ISOBAR_THIN_ASIA, KMA_BLACK, KMA_BLUE, KMA_RED,
+from public_charts.chart_style import (BARB_LENGTH, BARB_SPACING, LABEL_MIN_LENGTH, ISOBAR_THIN_ASIA, KMA_BLACK, KMA_BLUE, KMA_RED,
                                        LINE_THICK, LINE_THIN, PUBLIC_PROFILE, VORT_COLORS, VORT_LABEL_SPACING,
                                        VORT_LEVELS, surface_steps)
 
 
-def render(product, domain):
+def render(product, domain, **options):
     latitude, longitude = np.linspace(10, 60, 101), np.linspace(95, 160, 131)
     x, y = np.meshgrid(longitude, latitude)
     level = int(product[-3:])
     arrays = {"latitude": latitude, "longitude": longitude,
               f"geopotential_{level}": (5500+9*y)*9.80665,
               f"temperature_{level}": 273.15-30+.5*y+np.sin(x/3),
-              f"wind_u_{level}": 20*np.sin(y/4)+0*x, f"wind_v_{level}": 15*np.cos(x/5)+0*y}
+              f"wind_u_{level}": 20*np.sin(y/4)+0*x, f"wind_v_{level}": 15*np.cos(x/5)+0*y,
+              f"specific_humidity_{level}": .003+0*x}
     figures = []
     close = plotter.plt.close
     with patch.object(GeoAxes, "add_feature"), \
          patch.object(plotter, "korean_admin_boundaries", return_value=[]), \
          patch.object(plotter.plt, "close", new=figures.append):
-        plotter.render(arrays, "2026120500", 12, product, domain, None, profile=PUBLIC_PROFILE, return_frame=True)
+        plotter.render(arrays, "2026120500", 12, product, domain, None, profile=PUBLIC_PROFILE, return_frame=True, **options)
     try:
         return figures[0].axes[0]
     finally:
@@ -58,13 +59,31 @@ class KmaLineTests(unittest.TestCase):
             for other in points[number+1:]:
                 self.assertGreaterEqual(np.hypot(*(point-other)), VORT_LABEL_SPACING["asia"])
 
-    def test_barbs_are_thirty_percent_longer_and_spaced_in_degrees(self):
-        self.assertAlmostEqual(BARB_LENGTH, 4.4*1.3, delta=.05)
-        self.assertEqual(BARB_SPACING["hkor"], (.5, .5))
+    def test_barbs_are_ten_and_twenty_percent_larger_and_spaced_apart(self):
+        self.assertAlmostEqual(BARB_LENGTH["hkor"], 4.4*1.1)
+        self.assertAlmostEqual(BARB_LENGTH["asia"], 4.4*1.2)
+        self.assertEqual(BARB_SPACING["hkor"], (.35, .7))
+        self.assertEqual(BARB_SPACING["asia"], (2.4, 2.4))
+
+    def test_barbs_sit_on_a_degree_lattice_whatever_the_grid(self):
+        ax = render("gph700", "hkor", physical_barb_spacing=True)
+        barbs = next(artist for artist in ax.collections if artist.get_gid() == "wind-barbs")
+        latitudes = np.unique(np.round(barbs.get_offsets()[:, 1], 6))
+        self.assertTrue(np.allclose(np.diff(latitudes), BARB_SPACING["hkor"][0]))
 
     def test_asia_thin_isobars_sit_between_the_old_and_kma_weights(self):
         self.assertLess(.42, ISOBAR_THIN_ASIA)
         self.assertLess(ISOBAR_THIN_ASIA, LINE_THIN)
+
+    def test_labels_sit_only_on_lines_long_enough_to_carry_them(self):
+        ax = render("gph500", "hkor")
+        heights = self.contours(ax, "height-contours")
+        self.assertTrue(heights.labelTexts)
+        segments = [ax.transData.transform(segment) for level in heights.allsegs for segment in level if len(segment) > 1]
+        for text in heights.labelTexts:
+            point = ax.transData.transform(text.get_position())
+            host = min(segments, key=lambda segment: np.min(np.hypot(*(segment-point).T)))
+            self.assertGreaterEqual(np.sum(np.hypot(*np.diff(host, axis=0).T)), LABEL_MIN_LENGTH["hkor"]-30)
 
     def test_vorticity_palette_is_kmas_and_kept_through_palette_quantization(self):
         self.assertEqual(len(VORT_COLORS), len(VORT_LEVELS)-1)

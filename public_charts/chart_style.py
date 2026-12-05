@@ -89,12 +89,15 @@ def source_note_alpha(cycle, profile=None):
 GRID_BOUNDS = {"asia": (-5, 85, 20, 220), "hkor": (29, 45, 115, 138)}
 CENTER_MARKER_SIZE = 2.2
 CENTER_MARKER_WIDTH = .25
-# Barbs 30% longer than the original 4.4 with matplotlib's own feather proportions.
-BARB_LENGTH = 5.7
+# Barbs are the original 4.4 length scaled per map, with matplotlib's own feather proportions.
+# Spacing is in degrees (latitude, longitude); the Korea map was 0.25 x 0.5 and Asia 2 x 2.
+BARB_SCALE = {"hkor": 1.1, "asia": 1.2}
+BARB_LENGTH = {domain: 4.4*scale for domain, scale in BARB_SCALE.items()}
 BARB_WIDTH = .4
 BARB_SIZES = {"emptybarb": .15, "spacing": .14, "height": .4}
-# Spacing between barbs in degrees (latitude, longitude), on any grid.
-BARB_SPACING = {"hkor": (.5, .5), "asia": (2., 2.)}
+BARB_SPACING = {"hkor": (.35, .7), "asia": (2.4, 2.4)}
+# Contour labels are left off lines shorter than this on screen (pixels), e.g. small closed loops.
+LABEL_MIN_LENGTH = {"hkor": 150, "asia": 100}
 UPPER_CENTER_COLORS = {"H": "black", "L": "#b00000", "W": "red", "C": "blue"}
 # Line colours and weights read from KMA's own KIM/UM PNGs (2026120500 +12 h, both maps): the
 # core pixel of every contour is one of these, thin lines about 1 px and bold ones about 2 px.
@@ -108,7 +111,7 @@ KMA_SNOW_HATCH = "#ff00ff"
 LINE_THIN = .65
 LINE_THICK = 1.
 # Thin isobars on the Asia map, between the old .42 and LINE_THIN.
-ISOBAR_THIN_ASIA = .53
+ISOBAR_THIN_ASIA = .49
 # 500 hPa relative vorticity (E-5/s) shading, 0-20 by 2 and above, from KIM/UM's colourbar.
 VORT_LEVELS = tuple(range(0, 21, 2))
 VORT_COLORS = ("#ffff9b", "#fff18f", "#ffe181", "#ffd166", "#ffb34c",

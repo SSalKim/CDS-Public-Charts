@@ -39,7 +39,7 @@ from .chart_style import (map_spec, heading_style, source_note_alpha, STYLE_VERS
                          stream_isotach_levels,stream_isotach_bold_levels,stream_shading,WIND_EXTREMA_COLORS,STREAM_DENSITY,
                          KMA_RED,KMA_BLUE,KMA_BLACK,KMA_GRAY,KMA_WET_BULB,KMA_SNOW_HATCH,LINE_THIN,LINE_THICK,
                          VORT_LEVELS,VORT_COLORS,VORT_OVER,VORT_LINE_COLOR,VORT_SMOOTH_KM,VORT_LABEL_SPACING,
-                         BARB_SPACING,ISOBAR_THIN_ASIA,
+                         BARB_SPACING,ISOBAR_THIN_ASIA,LABEL_MIN_LENGTH,
                          PUBLIC_PROFILE, PUBLIC_IMAGE_SIZES, PUBLIC_IMAGE_TRIM, PUBLIC_RAIN_LEVELS, PUBLIC_RAIN_COLORS,
                          PUBLIC_MAP_AXES, precipitation_edge_levels,precipitation_threshold,
                          PUBLIC_SNOW_LEVELS,PUBLIC_SNOW_COLORS,PUBLIC_SNOW_OVER,SNOW_THRESHOLD,WINTER_HATCH_COLOR)
@@ -557,7 +557,7 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
                 if not manual:
                     labels=[]
             if len(labels):
-                ax.clabel(obj, levels=labels, fmt="%.0f", fontsize=fs(text_size), inline=not sparse_zero, inline_spacing=2,
+                ax.clabel(obj, levels=labels, fmt="%.0f", fontsize=fs(text_size), inline=False, inline_spacing=2,
                           colors=label_color,manual=False)
                 if sparse_zero:
                     retained=[]
@@ -570,16 +570,39 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
                         if text not in retained:
                             text.remove()
                     obj.labelTexts=retained
-                if label_spacing:
-                    retained=[]
-                    for text in obj.labelTexts:
-                        point=ax.transData.transform(text.get_position())
-                        if all(np.hypot(*(point-other))>=label_spacing for other in retained):
-                            retained.append(point)
-                        else:
-                            text.remove()
-                    obj.labelTexts=[text for text in obj.labelTexts if text.axes is not None]
+                else:
+                    thin_labels(obj,label_spacing,LABEL_MIN_LENGTH[domain] if public else 0)
             return obj
+
+        def thin_labels(obj,spacing,min_length):
+            """Keep labels on long enough lines and apart from each other, then cut the line only
+            under the labels that stay: labels are first placed without cutting, chosen, and re-added."""
+            if not obj.labelTexts:
+                return
+            points=[np.asarray(text.get_position()) for text in obj.labelTexts]
+            while obj.labelTexts:
+                obj.pop_label()
+            obj.labelXYs=[]
+            segments=[ax.transData.transform(segment) for segments in obj.allsegs for segment in segments if len(segment)>1]
+            lengths=np.array([np.sum(np.hypot(*np.diff(segment,axis=0).T)) for segment in segments])
+            owner=np.concatenate([np.full(len(segment),number) for number,segment in enumerate(segments)])
+            tree=cKDTree(np.concatenate(segments))
+            kept=[]
+            for point in points:
+                screen=ax.transData.transform(point)
+                if lengths[owner[tree.query(screen)[1]]]<min_length:
+                    continue
+                if spacing and any(np.hypot(*(screen-other))<spacing for other in kept):
+                    continue
+                kept.append(screen)
+                # ContourSet.add_label_near (matplotlib 3.10) looks the level up by contour index
+                # instead of label index, so do its three steps here.
+                index,vertex,projected_point=obj._find_nearest_contour(screen,obj.labelIndiceList)
+                nth=obj.labelIndiceList.index(index)
+                rotation,path=obj._split_path_and_get_label_rotation(obj._paths[index],vertex,projected_point,
+                                                                     obj._get_nth_label_width(nth),2)
+                obj.add_label(*projected_point,rotation,obj.labelLevelList[nth],obj.labelCValueList[nth])
+                obj._paths[index]=path
 
         def height_contour(value, level, color=None, major_every=None):
             steps = contour_steps(domain, level,profile,kma=kma_drawing)
@@ -623,19 +646,33 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
             return fill
 
         def barbs(level, minimum):
-            row_stride, column_stride = barb_stride(domain)
-            if physical_barb_spacing:
-                row_degrees, column_degrees = BARB_SPACING[domain]
-                row_stride = max(1, round(row_degrees/abs(np.median(np.diff(arrays["latitude"])))))
-                column_stride = max(1, round(column_degrees/abs(np.median(np.diff(arrays["longitude"])))))
-            cut = (slice(None, None, row_stride), slice(None, None, column_stride))
             factor = units("m/s").to("knots").m
-            u, v = arrays[f"wind_u_{level}"][cut] * factor, arrays[f"wind_v_{level}"][cut] * factor
-            chosen = visible[cut] & (np.hypot(u, v) >= minimum) & np.isfinite(u) & np.isfinite(v)
-            if level in field_masks:
-                chosen &= field_masks[level][cut]
-            artist = ax.barbs(xx[cut][chosen], yy[cut][chosen], u[chosen], v[chosen],
-                             transform=plate, length=BARB_LENGTH, linewidth=BARB_WIDTH, color=KMA_BLACK, zorder=6,
+            u_all, v_all = arrays[f"wind_u_{level}"], arrays[f"wind_v_{level}"]
+            allowed = visible & field_masks[level] if level in field_masks else visible
+            if physical_barb_spacing:
+                # Sample the wind on a lattice spaced in degrees, so spacing is the same on every
+                # model grid and need not be a whole number of grid cells.
+                latitude, longitude = np.asarray(arrays["latitude"]), np.asarray(arrays["longitude"])
+                row_degrees, column_degrees = BARB_SPACING[domain]
+                lats = np.arange(np.ceil(latitude.min()/row_degrees)*row_degrees, latitude.max(), row_degrees)
+                lons = np.arange(np.ceil(longitude.min()/column_degrees)*column_degrees, longitude.max(), column_degrees)
+                bx, by = np.meshgrid(lons, lats)
+                points = np.column_stack((by.ravel(), bx.ravel()))
+                grid = (latitude, longitude)
+                u = RegularGridInterpolator(grid, u_all, bounds_error=False, fill_value=np.nan)(points)*factor
+                v = RegularGridInterpolator(grid, v_all, bounds_error=False, fill_value=np.nan)(points)*factor
+                rows = np.abs(latitude[:, None]-lats[None, :]).argmin(axis=0)
+                columns = np.abs(longitude[:, None]-lons[None, :]).argmin(axis=0)
+                inside = allowed[np.ix_(rows, columns)].ravel()
+                bx, by = bx.ravel(), by.ravel()
+            else:
+                row_stride, column_stride = barb_stride(domain)
+                cut = (slice(None, None, row_stride), slice(None, None, column_stride))
+                u, v = u_all[cut]*factor, v_all[cut]*factor
+                inside, bx, by = allowed[cut], xx[cut], yy[cut]
+            chosen = inside & (np.hypot(u, v) >= minimum) & np.isfinite(u) & np.isfinite(v)
+            artist = ax.barbs(bx[chosen], by[chosen], u[chosen], v[chosen],
+                             transform=plate, length=BARB_LENGTH[domain], linewidth=BARB_WIDTH, color=KMA_BLACK, zorder=6,
                              sizes=BARB_SIZES)
             artist.set_gid("wind-barbs")
 
