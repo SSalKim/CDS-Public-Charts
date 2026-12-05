@@ -4,6 +4,8 @@ import io
 import json
 from pathlib import Path
 import tempfile
+import threading
+import time
 import unittest
 from unittest.mock import Mock, patch
 import zipfile
@@ -315,6 +317,35 @@ class HelperModelTests(unittest.TestCase):
                                     result={}))
         broker.tick()
         self.clock += 6
+
+    def test_background_transport_keeps_slow_artifact_calls_off_the_publisher(self):
+        gate, read = threading.Event(), self.transport.read
+
+        def slow_read(item):
+            gate.wait(10)
+            return read(item)
+        self.transport.read = slow_read
+        self.transport.push(message("heartbeat",generated_at=self.clock,capacity=1,heavy_capacity=1,active=[]))
+        broker = self.broker([target("aifs",h) for h in (0,6)],models={"aifs"},background=True)
+        self.addCleanup(broker.close)
+        started = time.monotonic()
+        broker.tick()
+        self.assertLess(time.monotonic()-started,1)
+        self.assertFalse(broker.leases)
+
+        def settle(done):
+            deadline = time.monotonic()+10
+            while not done():
+                self.assertLess(time.monotonic(),deadline)
+                broker.tick()
+                time.sleep(.05)
+        gate.set()
+        settle(lambda: broker.leases)
+        self.assertEqual([lease["target"] for lease in broker.leases.values()],[target("aifs")])
+        settle(lambda: self.transport.controls[-1]["leases"] and not self.transport.entries)
+        broker.close()
+        self.assertIsNone(broker.io_thread)
+        self.assertTrue(self.transport.controls[-1]["stop"])
 
     def test_hosted_helper_takes_and_previews_only_its_models(self):
         broker = self.broker([target("cmc"),target("gfs"),target("aifs"),target("aifs",6)],models={"aifs"})
