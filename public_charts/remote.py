@@ -202,6 +202,12 @@ class RemoteCoordinator:
                          if self.model_failures.get(model,0) < (1 if model in self.trial_models else HELPER_MODEL_FAILURES)
                          and not (model in self.trial_models and model in leased))
 
+    def proven_models(self):
+        """Configured (not trial) models the helper still takes; None configures none."""
+        if self.models is None:
+            return frozenset()
+        return frozenset(model for model in self.models if self.model_failures.get(model,0) < HELPER_MODEL_FAILURES)
+
     def helper_failed(self, lease, reason):
         target = lease["target"]
         self.queue.exclude_remote(target)
@@ -323,6 +329,7 @@ class RemoteCoordinator:
         if self.disabled:
             return
         self.disabled = True
+        self.queue.tail_models = frozenset()
         self.stop_transport()
         for lease in self.leases.values():
             self.queue.reclaim(lease["target"])
@@ -511,6 +518,7 @@ class RemoteCoordinator:
                            "work_class":"refresh" if self.queue.priority(target)[0] else "operational",
                            **self.queue.discovery_status(target)})
                 changed = True
+            self.queue.tail_models = self.proven_models() if self.capacity and not self.disabled else frozenset()
             if changed or now-self.last_control >= HEARTBEAT_SECONDS:
                 self.publish_control()
             self.errors = 0
@@ -531,6 +539,7 @@ class RemoteCoordinator:
 
     def close(self):
         self.disabled = True
+        self.queue.tail_models = frozenset()
         self.stop_transport()
         try:
             self.publish_control(stop=True)

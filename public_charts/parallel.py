@@ -358,6 +358,9 @@ class LeadQueue:
         self.ready_cycles = {(key.split("/")[0], key.split("/")[1]) for key in existing}
         # Model cycles this run has started work on.
         self.run_cycles = set()
+        # Models a faster helper is working on: the GitHub runner takes their latest ready lead,
+        # so the helper fills the front in order and the runner's slower leads are the late ones.
+        self.tail_models = frozenset()
 
     def expected(self, target):
         identity = target["model"],target["cycle"],target["hour"]
@@ -408,8 +411,8 @@ class LeadQueue:
         unless one of their operational leads has already waited YIELD_LIMIT_SECONDS since discovery.
 
         models limits the choice to those models. Within a priority, models outside shared come
-        first. Every pool takes a model's earliest ready lead, so two pools on one model finish
-        neighbouring leads and the publication order gate waits only briefly."""
+        first. A pool takes a model's earliest ready lead, except that the GitHub runner takes the
+        latest one of a tail_models model, which the faster helper works through from the front."""
         candidates = self._candidates(active,preparing,remote)
         if models is not None:
             candidates = (item for item in candidates if item[2] in models)
@@ -427,7 +430,9 @@ class LeadQueue:
             if others and yielding and min(others) <= min(yielding):
                 candidates = [item for item in candidates if item[2] not in yield_models]
         shared = frozenset(shared)
-        chosen = min(candidates,key=lambda item:(item[0],item[2] in shared,item[1]),default=None)
+        tail = frozenset() if remote else self.tail_models
+        chosen = min(candidates,key=lambda item:(item[0],item[2] in shared,item[1],
+                                                 -item[3]["hour"] if item[2] in tail else item[3]["hour"]),default=None)
         if chosen is None:
             return None
         _,index,model,target = chosen
