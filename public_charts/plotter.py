@@ -34,9 +34,11 @@ from scipy.ndimage import gaussian_filter, maximum_filter, minimum_filter, label
 
 from .chart_style import (map_spec, heading_style, source_note_alpha, STYLE_VERSION, CENTER_MARKER_SIZE, CENTER_MARKER_WIDTH, UPPER_CENTER_COLORS, BARB_LENGTH,
                          ISOTACH_LEVELS, ISOTACH_COLORS, THETA_LEVELS, THETA_COLORS, barb_stride,
-                         center_parameters, numeric_extrema_parameters, contour_steps, surface_steps, upper_level,
+                         center_parameters, numeric_extrema_parameters, BARB_WIDTH, BARB_SIZES, contour_steps, surface_steps, upper_level,
                          kma_center_rule, kma_numeric_rule,
                          stream_isotach_levels,stream_isotach_bold_levels,stream_shading,WIND_EXTREMA_COLORS,STREAM_DENSITY,
+                         KMA_RED,KMA_BLUE,KMA_BLACK,KMA_GRAY,KMA_WET_BULB,KMA_SNOW_HATCH,LINE_THIN,LINE_THICK,
+                         VORT_LEVELS,VORT_COLORS,VORT_OVER,
                          PUBLIC_PROFILE, PUBLIC_IMAGE_SIZES, PUBLIC_IMAGE_TRIM, PUBLIC_RAIN_LEVELS, PUBLIC_RAIN_COLORS,
                          PUBLIC_MAP_AXES, precipitation_edge_levels,precipitation_threshold,
                          PUBLIC_SNOW_LEVELS,PUBLIC_SNOW_COLORS,PUBLIC_SNOW_OVER,SNOW_THRESHOLD,WINTER_HATCH_COLOR)
@@ -52,7 +54,6 @@ plt.rcParams.update({"font.family": "DejaVu Sans", "font.size": 8, "axes.linewid
 RAIN_LEVELS = [.25, 1, 2, 5, 10, 15, 20, 25, 30, 35, 40, 50, 60, 70, 80, 90, 100]
 RAIN_COLORS = ["#c5c0ff", "#aaaaff", "#8ca7ef", "#75b5d9", "#79cfb3", "#8bdf94", "#a5ed75", "#c2f45f",
                "#29d835", "#ffff79", "#ffdf48", "#ffbd41", "#ff9842", "#ff7536", "#ff4d21", "#ff1515"]
-VORT_COLORS = ["#ffffc1", "#fff59b", "#ffeb78", "#ffda58", "#ffc64a", "#ffac3b", "#ff902e", "#ff6e24", "#ff481c", "#f92314"]
 
 
 def strict_display_values(value,cutoff):
@@ -128,6 +129,14 @@ def korean_admin_boundaries():
 FAST_STREAMLINES = True
 # Streamline arrowhead size (FancyArrowPatch mutation scale); the head's span along the line follows it.
 STREAM_ARROW_SCALE = 10
+# Streamlines are integrated on a wind grid this many times finer than matplotlib's density grid,
+# with steps this fraction of matplotlib's longest, so curves are smooth arcs, not polygons.
+# The wind itself is not smoothed.
+STREAM_REGRID_FACTOR = 2
+STREAM_STEP_SCALE = .25
+# Thin pure-blue lines antialias to pale blue; a darker blue reads like KMA's at this width.
+STREAM_LINE_WIDTH = .35
+STREAM_COLOR = KMA_BLUE
 # Delaunay triangulations of the streamline source grids, one per domain and map extent, kept for
 # the life of the render process: the grid never changes between charts.
 _STREAM_TRIANGULATIONS = {}
@@ -161,7 +170,7 @@ def regrid_vectors(x, y, u, v, shape, target_extent):
     return (x_grid * xr + x0, y_grid * yr + y0) + regridded
 
 
-def stream_direction_arrows(ax,segments,*,color="#0000ff",spacing=150,clearance=16,bundle_radius=5,
+def stream_direction_arrows(ax,segments,*,color=None,spacing=150,clearance=16,bundle_radius=5,
                             bundle_lines=3):
     """Stagger small open heads along arc length, without changing integrated stream paths.
 
@@ -169,6 +178,7 @@ def stream_direction_arrows(ax,segments,*,color="#0000ff",spacing=150,clearance=
     or more other lines pass within bundle_radius pixels, nor closer than clearance pixels to a
     head already placed.
     """
+    color=STREAM_COLOR if color is None else color
     arrows=[]
     placed={}
     screens=[ax.transData.transform(segment) for segment in segments
@@ -200,7 +210,7 @@ def stream_direction_arrows(ax,segments,*,color="#0000ff",spacing=150,clearance=
             placed.setdefault(cell,[]).append(centre)
             tail,head=ax.transData.inverted().transform(positions)
             arrow=FancyArrowPatch(tail,head,transform=ax.transData,arrowstyle="->",mutation_scale=STREAM_ARROW_SCALE,
-                                 color=color,linewidth=.35,fill=False,shrinkA=0,shrinkB=0,zorder=6,
+                                 color=color,linewidth=STREAM_LINE_WIDTH+.05,fill=False,shrinkA=0,shrinkB=0,zorder=6,
                                  clip_on=True,gid="stream-direction-arrow")
             ax.add_patch(arrow)
             arrows.append(arrow)
@@ -438,13 +448,16 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
         ax = figure.add_axes(PUBLIC_MAP_AXES.get(domain,spec["axes"]) if public else spec["axes"], projection=projection)
         ax.set_xlim(*spec["xlim"])
         ax.set_ylim(*spec["ylim"])
-        coast = "#303030" if public else ("#252525" if korea else "#666666")
+        # KMA: 1 px black coasts and borders on the Korea map, 2 px gray ones on the Asia map.
+        coast = (KMA_BLACK if korea else KMA_GRAY) if public else ("#252525" if korea else "#666666")
+        coast_width = (.5 if korea else .9) if public else .5
         ax.add_feature(cfeature.NaturalEarthFeature("physical", "coastline" if korea else "land", "10m" if korea else "50m",
-                                                  edgecolor=coast, facecolor="none"), linewidth=.7 if public else .5, zorder=4)
+                                                  edgecolor=coast, facecolor="none"), linewidth=coast_width, zorder=4)
         ax.add_feature(cfeature.NaturalEarthFeature("cultural", "admin_0_boundary_lines_land", "50m", edgecolor=coast, facecolor="none"), linewidth=.5 if public else .3, zorder=4)
         if korea:
-            boundaries=ax.add_geometries(korean_admin_boundaries(),crs=plate,edgecolor="#666666",facecolor="none",
-                                         linewidth=.35,zorder=4.2)
+            boundaries=ax.add_geometries(korean_admin_boundaries(),crs=plate,
+                                         edgecolor=KMA_BLACK if public else "#666666",facecolor="none",
+                                         linewidth=.45 if public else .35,zorder=4.2)
             boundaries.set_gid("korean-admin-boundaries")
         grid = ax.gridlines(crs=plate, draw_labels=True, linewidth=.35, color="#777777",
                            linestyle=(0, (2, 4)), x_inline=False, y_inline=False)
@@ -566,19 +579,19 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
             levels = np.arange(0, 15001 if level in (200, 300, 500) else 4501, steps["height"])
             major = (levels-steps["height_anchor"]) % steps["height_major"] == 0
             labelled = (levels-steps["height_anchor"]) % steps["height_label"] == 0
-            obj = contour(value, levels, color or steps["height_color"], np.where(major, .95, .4), label_levels=levels[labelled],valid_mask=field_masks.get(level),quality_kind=level)
+            obj = contour(value, levels, color or steps["height_color"], np.where(major, LINE_THICK, LINE_THIN), label_levels=levels[labelled],valid_mask=field_masks.get(level),quality_kind=level)
             obj.set_gid("height-contours")
 
         def temperature_contour(value, level, major_every=None):
             steps = contour_steps(domain, level,profile,kma=kma_drawing)
             levels = np.arange(-99 if level < 700 else -60, 51, steps["temperature"])
             major = steps["temperature"]*major_every if major_every is not None else steps["temperature_major"]
-            widths = np.where((levels-steps.get("temperature_anchor",0)) % major == 0, .85, .35) if major else .5
+            widths = np.where((levels-steps.get("temperature_anchor",0)) % major == 0, LINE_THICK, LINE_THIN) if major else LINE_THIN
             labels = levels[levels%steps["temperature_label"]==0] if product=="gph500" and "temperature_label" in steps else None
             if kma_drawing and korea and steps["temperature"] == 1:
                 labels = levels[levels % 2 == 0]  # KIM Korea charts: 1 C isotherms, numbers every 2 C
             # KMA style: isotherms sit under the height contours.
-            obj = contour(value, levels, "red", widths, 7 if level >= 700 else 7.7,
+            obj = contour(value, levels, KMA_RED, widths, 7 if level >= 700 else 7.7,
                           label_levels=labels,valid_mask=field_masks.get(level),zorder=4.8 if kma_drawing else 5)
             obj.set_gid("temperature-contours")
 
@@ -611,8 +624,8 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
             if level in field_masks:
                 chosen &= field_masks[level][cut]
             artist = ax.barbs(xx[cut][chosen], yy[cut][chosen], u[chosen], v[chosen],
-                             transform=plate, length=BARB_LENGTH, linewidth=.35, color="black", zorder=6,
-                             sizes={"emptybarb": .07})
+                             transform=plate, length=BARB_LENGTH, linewidth=BARB_WIDTH, color=KMA_BLACK, zorder=6,
+                             sizes=BARB_SIZES)
             artist.set_gid("wind-barbs")
 
         def hatch(value,low,high,color,*,clip_to=None,gid="hatched-field",pattern="|||",valid_mask=None):
@@ -644,17 +657,18 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
             if FAST_STREAMLINES:
                 # Same trajectories as cartopy's GeoAxes.streamplot: regrid to the density grid over
                 # the map extent exactly as cartopy does, then integrate every seed at once.
-                gx,gy,gu,gv=regrid_vectors(x,y,ru,rv,[int(30*density)]*2,ax.get_extent(projection))
+                gx,gy,gu,gv=regrid_vectors(x,y,ru,rv,[int(30*density)*STREAM_REGRID_FACTOR]*2,ax.get_extent(projection))
                 paths=fast_streamlines(gx,gy,np.ma.filled(np.ma.masked_invalid(gu),np.nan),
                                        np.ma.filled(np.ma.masked_invalid(gv),np.nan),
-                                       density=density,minlength=.08,maxlength=8)
-                lines=LineCollection(paths,colors="#0000ff",linewidths=.28,zorder=6,transform=ax.transData)
+                                       density=density,minlength=.08,maxlength=8,step_scale=STREAM_STEP_SCALE)
+                lines=LineCollection(paths,colors=STREAM_COLOR,linewidths=STREAM_LINE_WIDTH,zorder=6,transform=ax.transData,
+                                    joinstyle="round",capstyle="round")
                 ax.add_collection(lines,autolim=False)
                 lines.set_gid("streamlines")
                 stream_direction_arrows(ax,paths)
                 return
             existing={id(patch) for patch in ax.patches}
-            stream=ax.streamplot(x,y,ru,rv,density=density,color="#0000ff",linewidth=.28,arrowsize=.65,zorder=6,
+            stream=ax.streamplot(x,y,ru,rv,density=density,color=STREAM_COLOR,linewidth=STREAM_LINE_WIDTH,arrowsize=.65,zorder=6,
                                  broken_streamlines=False,minlength=.08,maxlength=8)
             stream.lines.set_gid("streamlines")
             for patch in list(ax.patches):
@@ -924,7 +938,7 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
                 pressure = arrays["pressure_msl"] / 100
                 steps = surface_steps(domain,profile)
                 levels = np.arange(880, 1083, steps["minor"])
-                obj = contour(pressure, levels, width=np.where((levels-steps.get("anchor",0)) % steps["major"] == 0, .9, .42),
+                obj = contour(pressure, levels, KMA_BLACK, width=np.where((levels-steps.get("anchor",0)) % steps["major"] == 0, LINE_THICK, LINE_THIN),
                               label_levels=levels[levels % steps["label"] == 0],valid_mask=field_masks.get("pressure_msl"),quality_kind="pressure")
                 obj.set_gid("pressure-contours")
                 if not pressure_only:
@@ -947,20 +961,20 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
                     snow_key="snowfall_water_equivalent"
                     if snow_key in arrays:
                         snow=snow_display_values(arrays[snow_key])
-                        hatch(snow,SNOW_THRESHOLD,max(float(np.max(snow))+1,1),"#ff00ff",
+                        hatch(snow,SNOW_THRESHOLD,max(float(np.max(snow))+1,1),KMA_SNOW_HATCH,
                               gid="snow-area-hatch",valid_mask=field_masks.get(snow_key),
                               clip_to=precipitation_region() if shared_rain_boundary else None)
                 elif not public and product=="acptot" and "snow_expected" in arrays:
-                    hatch(arrays["snow_expected"],.5,1.5,"#ff00ff",gid="snow-area-hatch")
+                    hatch(arrays["snow_expected"],.5,1.5,KMA_SNOW_HATCH,gid="snow-area-hatch")
             elif product=="acptot_snow":
                 numeric_extrema(np.maximum(precip, 0), "precipitation", threshold, grid=rain_grid,valid_mask=numeric_valid)
                 heights=np.arange(0,4501,30)
-                obj=contour(arrays["geopotential_925"]/9.80665,heights,"black",np.where((heights-810)%60==0,.9,.42),quality_kind=925)
+                obj=contour(arrays["geopotential_925"]/9.80665,heights,KMA_BLACK,np.where((heights-810)%60==0,LINE_THICK,LINE_THIN),quality_kind=925)
                 obj.set_gid("snow-height-contours")
                 temperatures=np.arange(-60,4,3)
-                obj=contour(arrays["temperature_925"]-273.15,temperatures,"red",np.where(temperatures%6==0,.85,.35))
+                obj=contour(arrays["temperature_925"]-273.15,temperatures,KMA_RED,np.where(temperatures%6==0,LINE_THICK,LINE_THIN))
                 obj.set_gid("snow-temperature-contours")
-                obj=contour(arrays["wet_bulb_2m"],[1.2],"#f28c00",1.2,label_levels=[],valid_mask=field_masks.get("wet_bulb_2m"))
+                obj=contour(arrays["wet_bulb_2m"],[1.2],KMA_WET_BULB,1.2,label_levels=[],valid_mask=field_masks.get("wet_bulb_2m"))
                 obj.set_gid("wet-bulb-contour")
                 thickness=(arrays["geopotential_850"]-arrays["geopotential_1000"])/9.80665
                 hatch(thickness,1281,1297,WINTER_HATCH_COLOR,gid="thickness-hatch")
@@ -1003,8 +1017,12 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
             filled(speed,levels,colors,colors[-1],visible)
             isotachs=stream_isotach_levels(domain,level)
             bold=stream_isotach_bold_levels(isotachs,level)
-            obj=contour(speed,isotachs,"red",[1. if value in bold else .45 for value in isotachs],smooth=False)
+            obj=contour(speed,isotachs,KMA_RED,[LINE_THICK if value in bold else LINE_THIN for value in isotachs],smooth=False)
             obj.set_gid("stream-isotach-contours")
+            # As on KMA's charts the streamlines (zorder 6) pass over the isotach labels, which
+            # matplotlib would otherwise put two levels above their contours.
+            for label in obj.labelTexts:
+                label.set_zorder(5.5)
             streamlines(level)
             if korea:
                 # KMA: wind maxima in red, minima in blue.
@@ -1054,7 +1072,7 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
                 centers(temperature,(("W",True,"red"),("C",False,"blue")),"temperature",strict=True)
                 if "snowfall_water_equivalent" in arrays:
                     snow=snow_display_values(arrays["snowfall_water_equivalent"]) if public else arrays["snowfall_water_equivalent"]
-                    hatch(snow,SNOW_THRESHOLD,max(float(np.max(snow))+1,1),"#ff00ff",gid="thickness-snow-hatch",pattern="---")
+                    hatch(snow,SNOW_THRESHOLD,max(float(np.max(snow))+1,1),KMA_SNOW_HATCH,gid="thickness-snow-hatch",pattern="---")
                     footer=f"Snow > {SNOW_THRESHOLD:g} kg/m2"
                 else:
                     footer="Snow unavailable"
@@ -1111,9 +1129,11 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
             if level == 500:
                 vort_valid=binary_erosion(valid_mask) if valid_mask is not None else None
                 vort = smooth_valid(relative_vorticity(arrays),sigma,vort_valid)
-                filled(vort, np.arange(0, 22, 2), VORT_COLORS, "#d60000",vort_valid)
-                obj=contour(vort,np.arange(-20,61,4),"#666666",.28,7,smooth=False,label_color="black",
-                            label_levels=[0] if public else None,valid_mask=vort_valid,sparse_zero=public)
+                filled(vort, VORT_LEVELS, VORT_COLORS, VORT_OVER,vort_valid)
+                # KMA draws only positive vorticity: thin black lines every 4, numbered every 8.
+                vort_levels=np.arange(0,61,4)
+                obj=contour(vort,vort_levels,KMA_BLACK,.3,7,smooth=False,label_color=KMA_BLACK,
+                            label_levels=vort_levels[vort_levels%8==0],valid_mask=vort_valid)
                 obj.set_gid("vorticity-contours")
                 numeric_extrema(vort, "vorticity",valid_mask=vort_valid)
                 title = "500hPa GPH(m), Temp(C), Relative Vorticity(E-5/s)"
@@ -1123,7 +1143,7 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
                 if korea:
                     colors[0] = "#7ef3f3"
                 filled(speed, ISOTACH_LEVELS, colors, colors[-1],visible if valid_mask is None else valid_mask)
-                speed_contours=contour(speed, np.arange(50 if public else 25, 251, 25), "black", .3, 7,valid_mask=valid_mask,smooth=False)
+                speed_contours=contour(speed, np.arange(50 if public else 25, 251, 25), KMA_BLACK, .3, 7,valid_mask=valid_mask,smooth=False)
                 speed_contours.set_gid("isotach-contours")
                 title = f"{level}hPa GPH(m), Temp(C), Isotach(>50kt)" if public else f"{level}hPa GPH(m), Temp(C), Wind Speed(kt)"
             height_contour(height, level)

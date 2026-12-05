@@ -34,7 +34,7 @@ PUBLIC_SNOW_COLORS = ("#b3b4de","#ffea6e","#ffdc1f","#e0b900","#ccaa00",
                       "#7f00bf","#fa8585","#f63e3e","#d50000","#bf0000")
 PUBLIC_SNOW_OVER = "#0c6615"
 SNOW_THRESHOLD = .25
-WINTER_HATCH_COLOR = "#66cc55"
+WINTER_HATCH_COLOR = "#00cd00"
 
 MAPS = {
     "asia": {"figsize": (10, 7.3), "center": (127.5, 38), "parallels": (40, 40),
@@ -89,21 +89,40 @@ def source_note_alpha(cycle, profile=None):
 GRID_BOUNDS = {"asia": (-5, 85, 20, 220), "hkor": (29, 45, 115, 138)}
 CENTER_MARKER_SIZE = 2.2
 CENTER_MARKER_WIDTH = .25
-BARB_LENGTH = 4.4
+# KMA's barbs: about 17 px shafts with long, well spaced thin feathers (ours were 11 px blobs).
+BARB_LENGTH = 5.2
+BARB_WIDTH = .4
+BARB_SIZES = {"emptybarb": .07, "spacing": .15, "height": .4}
 UPPER_CENTER_COLORS = {"H": "black", "L": "#b00000", "W": "red", "C": "blue"}
+# Line colours and weights read from KMA's own KIM/UM PNGs (2026120500 +12 h, both maps): the
+# core pixel of every contour is one of these, thin lines about 1 px and bold ones about 2 px.
+# Kept in this module so the palette quantizer reserves them exactly.
+KMA_RED = "#ff0000"
+KMA_BLUE = "#0000cd"
+KMA_BLACK = "#000000"
+KMA_GRAY = "#666666"
+KMA_WET_BULB = "#ffa300"
+KMA_SNOW_HATCH = "#ff00ff"
+LINE_THIN = .65
+LINE_THICK = 1.
+# 500 hPa relative vorticity (E-5/s) shading, 0-20 by 2 and above, from KIM/UM's colourbar.
+VORT_LEVELS = tuple(range(0, 21, 2))
+VORT_COLORS = ("#ffff9b", "#fff18f", "#ffe181", "#ffd166", "#ffb34c",
+               "#ff994c", "#ff814c", "#f36634", "#e9321a", "#cd0000")
+VORT_OVER = "#cd0000"
 # Wind-speed extrema on stream charts: maxima red, minima blue, as on KMA charts.
-WIND_EXTREMA_COLORS = ("red", "blue")
+WIND_EXTREMA_COLORS = (KMA_RED, "#0000ff")
 # Streamline density (matplotlib streamplot units) per map.
 STREAM_DENSITY = {"hkor": 1.35, "asia": 1.8}
 ISOTACH_LEVELS = tuple(range(50, 151, 10))
 # Flat colorbar pixels from the KIM operational 200/300hPa charts.
-ISOTACH_COLORS = ("#7ef1f1", "#66e5fb", "#4ccdff", "#32b5ff", "#189bff",
+ISOTACH_COLORS = ("#7ef3f3", "#66e5fb", "#4ccdff", "#32b5ff", "#189bff",
                   "#cdffb5", "#81ff81", "#68f34e", "#34cd1a", "#18b300")
 # Streamline colorbars sampled from the user's original KIM PNGs, separately
 # from the geopotential/isotach palette above.
 STREAM_UPPER_COLORS = ("#7ef3f3", "#66e5fb", "#4ccdff", "#32b5ff", "#189bff",
-                       "#cdffb5", "#81ff81", "#67f24e", "#34cd1a", "#18b300")
-STREAM_LOWER_COLORS = ("#cdffb5", "#81ff81", "#68f34e", "#34cb1a", "#18b300",
+                       "#cdffb5", "#81ff81", "#68f34e", "#34cd1a", "#18b300")
+STREAM_LOWER_COLORS = ("#cdffb5", "#81ff81", "#68f34e", "#34cd1a", "#18b300",
                        "#ffffc1", "#fbfb91", "#f3eb68", "#e5d934", "#d9b300")
 THETA_LEVELS = tuple(range(282, 370, 3))
 THETA_COLORS = {
@@ -122,7 +141,8 @@ def surface_steps(domain, profile=None):
     minor = 1 if domain == "hkor" else 2
     steps={"minor":minor,"major":4,"label":2}
     if profile==PUBLIC_PROFILE:
-        steps.update(major=minor*4,anchor=1000)
+        # KMA numbers every other isobar: 4 hPa on the Asia map, 2 hPa on the Korea map.
+        steps.update(major=minor*4,anchor=1000,label=minor*2)
     return steps
 
 
@@ -248,7 +268,7 @@ def contour_steps(domain, level, profile=None, kma=False):
             "height_anchor": 60 if not korea and level == 500 else 0,
             "temperature_major": 6 if level == 500 else (4 if korea and level in (700, 850, 925) else None),
             "temperature": 1 if korea else 3, "theta_e": 3 if korea else 6,
-            "height_color": "#0000ff" if korea else "black"}
+            "height_color": KMA_BLUE if korea else KMA_BLACK}
     if profile == PUBLIC_PROFILE and level in (200, 300, 500):
         steps.update(height_major=240, height_anchor=5580 if level == 500 else 9120,
                      temperature_major=12, temperature_anchor=0 if level == 500 else -48)

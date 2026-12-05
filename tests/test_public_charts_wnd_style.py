@@ -52,6 +52,10 @@ class WndStyleTests(unittest.TestCase):
         self.assertGreater(widths[25], widths[20])
         self.assertGreater(widths[50], widths[45])
         self.assertEqual(widths[30], widths[45])
+        streams = next(artist for artist in ax.collections if artist.get_gid() == "streamlines")
+        self.assertTrue(contours.labelTexts)
+        for label in contours.labelTexts:
+            self.assertLess(label.get_zorder(), streams.get_zorder())
         extremes = [text for text in ax.texts if text.get_gid() == "wind-extreme"]
         colors = {to_hex(text.get_color()) for text in extremes}
         self.assertIn("#ff0000", colors)
