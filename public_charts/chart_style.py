@@ -90,12 +90,13 @@ GRID_BOUNDS = {"asia": (-5, 85, 20, 220), "hkor": (29, 45, 115, 138)}
 CENTER_MARKER_SIZE = 2.2
 CENTER_MARKER_WIDTH = .25
 # Barbs are the original 4.4 length scaled per map, with matplotlib's own feather proportions.
-# Spacing is in degrees (latitude, longitude); the Korea map was 0.25 x 0.5 and Asia 2 x 2.
+# Spacing (rows, columns) in degrees at the map's centre latitude; barbs sit in straight image rows
+# and columns like KMA's. The Korea map was 0.25 x 0.5 on the lat/lon grid and Asia 2 x 2.
 BARB_SCALE = {"hkor": 1.1, "asia": 1.2}
 BARB_LENGTH = {domain: 4.4*scale for domain, scale in BARB_SCALE.items()}
 BARB_WIDTH = .4
 BARB_SIZES = {"emptybarb": .15, "spacing": .14, "height": .4}
-BARB_SPACING = {"hkor": (.35, .7), "asia": (2.4, 2.4)}
+BARB_SPACING = {"hkor": (.3, .7), "asia": (2.4, 2.4)}
 # Contour labels are left off lines shorter than this on screen (pixels), e.g. small closed loops.
 LABEL_MIN_LENGTH = {"hkor": 150, "asia": 100}
 UPPER_CENTER_COLORS = {"H": "black", "L": "#b00000", "W": "red", "C": "blue"}

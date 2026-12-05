@@ -650,21 +650,28 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
             u_all, v_all = arrays[f"wind_u_{level}"], arrays[f"wind_v_{level}"]
             allowed = visible & field_masks[level] if level in field_masks else visible
             if physical_barb_spacing:
-                # Sample the wind on a lattice spaced in degrees, so spacing is the same on every
-                # model grid and need not be a whole number of grid cells.
+                # Like KMA, barbs sit in straight image rows and columns: a lattice in map (projection)
+                # coordinates, spaced by BARB_SPACING degrees measured at the map's centre latitude.
+                # The wind is interpolated there, so spacing is the same on every model grid.
                 latitude, longitude = np.asarray(arrays["latitude"]), np.asarray(arrays["longitude"])
                 row_degrees, column_degrees = BARB_SPACING[domain]
-                lats = np.arange(np.ceil(latitude.min()/row_degrees)*row_degrees, latitude.max(), row_degrees)
-                lons = np.arange(np.ceil(longitude.min()/column_degrees)*column_degrees, longitude.max(), column_degrees)
-                bx, by = np.meshgrid(lons, lats)
-                points = np.column_stack((by.ravel(), bx.ravel()))
+                metres = np.pi*spec.get("radius", 6371229)/180
+                row_step = row_degrees*metres
+                column_step = column_degrees*metres*np.cos(np.deg2rad(spec["center"][1]))
+                xs = np.arange(np.ceil(spec["xlim"][0]/column_step)*column_step, spec["xlim"][1], column_step)
+                ys = np.arange(np.ceil(spec["ylim"][0]/row_step)*row_step, spec["ylim"][1], row_step)
+                gx, gy = np.meshgrid(xs, ys)
+                geographic = plate.transform_points(projection, gx.ravel(), gy.ravel())
+                bx, by = geographic[:, 0], geographic[:, 1]
+                if longitude.max() > 180:
+                    bx = np.where(bx < longitude.min(), bx+360, bx)
+                points = np.column_stack((by, bx))
                 grid = (latitude, longitude)
                 u = RegularGridInterpolator(grid, u_all, bounds_error=False, fill_value=np.nan)(points)*factor
                 v = RegularGridInterpolator(grid, v_all, bounds_error=False, fill_value=np.nan)(points)*factor
-                rows = np.abs(latitude[:, None]-lats[None, :]).argmin(axis=0)
-                columns = np.abs(longitude[:, None]-lons[None, :]).argmin(axis=0)
-                inside = allowed[np.ix_(rows, columns)].ravel()
-                bx, by = bx.ravel(), by.ravel()
+                rows = np.abs(latitude[:, None]-by[None, :]).argmin(axis=0)
+                columns = np.abs(longitude[:, None]-bx[None, :]).argmin(axis=0)
+                inside = allowed[rows, columns]
             else:
                 row_stride, column_stride = barb_stride(domain)
                 cut = (slice(None, None, row_stride), slice(None, None, column_stride))

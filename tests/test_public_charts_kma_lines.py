@@ -62,14 +62,17 @@ class KmaLineTests(unittest.TestCase):
     def test_barbs_are_ten_and_twenty_percent_larger_and_spaced_apart(self):
         self.assertAlmostEqual(BARB_LENGTH["hkor"], 4.4*1.1)
         self.assertAlmostEqual(BARB_LENGTH["asia"], 4.4*1.2)
-        self.assertEqual(BARB_SPACING["hkor"], (.35, .7))
+        self.assertEqual(BARB_SPACING["hkor"], (.3, .7))
         self.assertEqual(BARB_SPACING["asia"], (2.4, 2.4))
 
-    def test_barbs_sit_on_a_degree_lattice_whatever_the_grid(self):
+    def test_barbs_sit_in_straight_image_rows_whatever_the_grid(self):
         ax = render("gph700", "hkor", physical_barb_spacing=True)
         barbs = next(artist for artist in ax.collections if artist.get_gid() == "wind-barbs")
-        latitudes = np.unique(np.round(barbs.get_offsets()[:, 1], 6))
-        self.assertTrue(np.allclose(np.diff(latitudes), BARB_SPACING["hkor"][0]))
+        lonlat = barbs.get_offsets()
+        projected = ax.projection.transform_points(plotter.ccrs.PlateCarree(), lonlat[:, 0], lonlat[:, 1])
+        rows = np.unique(np.round(projected[:, 1]))
+        step = .3*np.pi*6371229/180
+        self.assertTrue(np.allclose(np.diff(rows), step, atol=2))
 
     def test_asia_thin_isobars_sit_between_the_old_and_kma_weights(self):
         self.assertLess(.42, ISOBAR_THIN_ASIA)
