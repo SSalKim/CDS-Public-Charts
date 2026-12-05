@@ -6,7 +6,10 @@ import json
 import math
 from pathlib import Path
 import re
+from collections import deque
+from queue import Empty, Queue
 import subprocess
+import threading
 import time
 import uuid
 
@@ -25,6 +28,9 @@ LEASE_SECONDS = 600
 PROGRESS_GRACE_SECONDS = 360
 MAX_LEASE_SECONDS = 1200
 POLL_SECONDS = 5
+# Per tick, the publisher spends at most this long applying helper messages that the transport
+# thread has already downloaded, so its own renderers' results keep flowing.
+INBOX_BUDGET_SECONDS = 0.5
 # A model the helper fails this often in one run goes back to the GitHub runner for the rest of
 # the run; a trial model is held to one lead at a time and goes back after its first failure.
 HELPER_MODEL_FAILURES = 2
@@ -162,7 +168,7 @@ def import_bundle(message, files, lease, work):
 class RemoteCoordinator:
     def __init__(self, transport, session, code_sha, queue, work, consume, *, minutes=20, clock=time.time,
                  emit=None, can_assign=None, smoke=False, smoke_runner="github-hosted", runner="laptop",
-                 models=None, trial_models=()):
+                 models=None, trial_models=(), background=False):
         self.transport, self.session, self.code_sha = transport, validate_session(session), code_sha
         self.queue, self.work, self.consume = queue, work, consume
         self.clock, self.emit = clock, emit or (lambda item: print(json.dumps(item),flush=True))
@@ -181,6 +187,12 @@ class RemoteCoordinator:
         self.models = None if models is None else frozenset(models)
         self.trial_models = frozenset(trial_models)-(self.models or frozenset())
         self.model_failures = {}
+        # background: a transport thread lists, downloads and deletes helper messages and uploads
+        # the control, so slow Actions artifact calls never block the publisher's own renderers.
+        self.background = background
+        self.inbox, self.deletions = Queue(), deque()
+        self.outbox, self.outbox_lock = None, threading.Lock()
+        self.fetched, self.io_stop, self.io_thread = set(), threading.Event(), None
 
     def helper_models(self):
         if self.models is None:
@@ -204,20 +216,106 @@ class RemoteCoordinator:
 
     def publish_control(self, stop=False):
         now = self.clock()
-        message = {"schema":SCHEMA,"session":self.session,"code_sha":self.code_sha,"kind":"control",
+        message = self.control_message(stop,now)
+        if self.io_thread is not None and self.io_thread.is_alive() and not stop:
+            # The transport thread uploads the latest control; an older unsent one is dropped.
+            with self.outbox_lock:
+                self.outbox = message
+        else:
+            self.upload_control(message)
+        self.last_control = now
+
+    def upload_control(self, message):
+        self.transport.upload(f"chart-control-{self.session}-{self.sequence:06}",message)
+        self.sequence += 1
+
+    def control_message(self, stop, now):
+        return {"schema":SCHEMA,"session":self.session,"code_sha":self.code_sha,"kind":"control",
                    "generated_at":now,"valid_until":now+120,"deadline":self.deadline+480,
                    "stop":stop,"leases":list(self.leases.values()),
                    "candidates":self.queue.helper_candidates(models=self.helper_models())
                    if not stop and self.can_assign() else []}
-        self.transport.upload(f"chart-control-{self.session}-{self.sequence:06}",message)
-        self.sequence += 1
-        self.last_control = now
+
+    def start_transport(self):
+        if self.background and not self.disabled and self.io_thread is None:
+            self.io_thread = threading.Thread(target=self.transport_loop,name="helper-transport",daemon=True)
+            self.io_thread.start()
+
+    def stop_transport(self):
+        self.io_stop.set()
+        thread, self.io_thread = self.io_thread, None
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=10)
+
+    def transport_loop(self):
+        next_list = 0.
+        while not self.io_stop.is_set():
+            busy = False
+            try:
+                with self.outbox_lock:
+                    control, self.outbox = self.outbox, None
+                if control is not None:
+                    self.upload_control(control)
+                    busy = True
+                while self.deletions and not self.io_stop.is_set():
+                    try:
+                        self.transport.delete(self.deletions.popleft())
+                    except ArtifactError:
+                        pass
+                if time.monotonic() >= next_list:
+                    next_list = time.monotonic()+POLL_SECONDS
+                    if self.helper_id is None:
+                        run = self.transport.helper_run(self.session)
+                        if run:
+                            self.helper_id = int(run["id"])
+                    if self.helper_id:
+                        entries = self.transport.list(self.helper_id,f"chart-result-{self.session}-")
+                        for item in sorted(entries,key=lambda item:item["name"]):
+                            if self.io_stop.is_set():
+                                break
+                            if item["id"] in self.fetched:
+                                continue
+                            message, files = self.transport.read(item)
+                            self.fetched.add(item["id"])
+                            self.inbox.put(("message",item,message,files))
+                            busy = True
+                            if self.outbox is not None:
+                                # Send the newer control first, then list again at once.
+                                next_list = 0.
+                                break
+            except (ArtifactError,OSError,ValueError,subprocess.SubprocessError) as error:
+                self.inbox.put(("error",error))
+                next_list = time.monotonic()+POLL_SECONDS
+            except Exception as error:  # pragma: no cover - reported to the publisher, which disables the helper
+                self.inbox.put(("error",ValueError(f"Helper transport stopped: {type(error).__name__}")))
+                return
+            if not busy:
+                self.io_stop.wait(.2)
+
+    def _drain_inbox(self, now):
+        changed = False
+        deadline = time.monotonic()+INBOX_BUDGET_SECONDS
+        while time.monotonic() < deadline:
+            try:
+                entry = self.inbox.get_nowait()
+            except Empty:
+                break
+            if entry[0] == "error":
+                raise entry[1]
+            _, item, message, files = entry
+            try:
+                changed = self._handle(message, files, now) or changed
+            finally:
+                self.seen.add(item["id"])
+                self.deletions.append(item["id"])
+        return changed
 
     def start(self):
         try:
             self.publish_control()
             self.transport.dispatch_helper(self.session,self.code_sha,self.smoke,self.smoke_runner,self.runner)
             self.emit({"event":"helper_requested","session":self.session,"runner":self.runner})
+            self.start_transport()
         except (ArtifactError,ValueError,OSError,subprocess.SubprocessError) as error:
             self.disable(type(error).__name__)
 
@@ -225,6 +323,7 @@ class RemoteCoordinator:
         if self.disabled:
             return
         self.disabled = True
+        self.stop_transport()
         for lease in self.leases.values():
             self.queue.reclaim(lease["target"])
         self.leases.clear()
@@ -236,124 +335,133 @@ class RemoteCoordinator:
         except (ArtifactError,OSError,ValueError,subprocess.SubprocessError):
             pass
 
+    def _handle(self, message, files, now):
+        """Apply one helper message; True when the control should be republished."""
+        changed = False
+        validate_message(message,self.session,self.code_sha)
+        if message.get("kind") == "heartbeat":
+            if files or type(message.get("capacity")) is not int or not 0 <= message["capacity"] <= 6:
+                raise ValueError("Invalid helper capacity")
+            at = float(message.get("generated_at",0))
+            active, heavy_capacity = message.get("active",[]), message.get("heavy_capacity",message["capacity"])
+            if (not math.isfinite(at) or at > now+30 or at < self.started-30
+                    or type(heavy_capacity) is not int or not 0 <= heavy_capacity <= message["capacity"]
+                    or not isinstance(active,list) or len(active) > 6
+                    or any(not isinstance(token,str) or not re.fullmatch(r"[a-f0-9]{32}",token) for token in active)):
+                raise ValueError("Invalid helper heartbeat time")
+            self.last_heartbeat = max(self.last_heartbeat or 0,min(now,at))
+            self.capacity = message["capacity"]
+            self.heavy_capacity = heavy_capacity
+            self.reported_active = set(active)
+            trial = message.get("trial_target")
+            if trial is not None:
+                target_keys(trial)
+            self.trial_target = trial if not self.capacity and not active and now-at <= 45 else None
+            waiting, released = message.get("waiting",[]), message.get("released",[])
+            for tokens in (waiting,released):
+                if (not isinstance(tokens,list) or len(tokens) > 6 or len(tokens) != len(set(tokens))
+                        or any(not isinstance(token,str) or not re.fullmatch(r"[a-f0-9]{32}",token) for token in tokens)
+                        or set(tokens) & self.reported_active):
+                    raise ValueError("Invalid helper waiting acknowledgement")
+            self.reported_waiting = set(waiting)
+            for token in released:
+                lease = self.leases.get(token)
+                if lease is not None and lease.get("revoke_requested"):
+                    self.queue.reclaim(lease["target"],unstarted=True)
+                    self.leases.pop(token)
+                    self.emit({"event":"helper_unstarted_reclaimed",**lease["target"],"lease":token})
+                    changed = True
+            progress = message.get("progress",{})
+            if not isinstance(progress,dict) or not set(progress) <= set(active):
+                raise ValueError("Invalid helper progress")
+            for token, progress_item in progress.items():
+                if (not isinstance(progress_item,dict) or type(progress_item.get("sequence")) is not int
+                        or progress_item["sequence"] < 1 or type(progress_item.get("at")) not in (int,float)
+                        or not math.isfinite(progress_item["at"]) or not self.started-30 <= progress_item["at"] <= now+30):
+                    raise ValueError("Invalid helper progress time")
+                lease = self.leases.get(token)
+                if lease is not None and progress_item["sequence"] > self.progress_sequences.get(token,0):
+                    self.progress_sequences[token] = progress_item["sequence"]
+                    if now <= lease["expires_at"] and now-progress_item["at"] <= LOST_HELPER_SECONDS:
+                        lease["expires_at"] = min(max(lease["expires_at"],progress_item["at"]+PROGRESS_GRACE_SECONDS),
+                                                  lease["hard_expires_at"])
+                        changed = True
+            if message.get("stopped"):
+                self.capacity = 0
+                for lease in self.leases.values():
+                    self.queue.reclaim(lease["target"])
+                self.leases.clear()
+                self.disabled = True
+                self.emit({"event":"helper_stopped","session":self.session})
+        elif message.get("kind") == "bundle":
+            lease = self.leases.get(message.get("lease"))
+            if lease is not None:
+                staged = import_bundle(message,files,lease,self.work)
+                if staged["artifacts"] and now <= lease["expires_at"]:
+                    lease["expires_at"] = min(max(lease["expires_at"],now+PROGRESS_GRACE_SECONDS),lease["hard_expires_at"])
+                    changed = True
+                self.queue.rendered(lease["target"],staged)
+                if (not staged["partial"] and staged["error"] is None
+                        and not target_keys(lease["target"]) <= set(self.queue.known(lease["target"]))):
+                    staged["error"] = {"type":"NotReady","pending":True,"phase":"surface",
+                                       "reason":"helper_incomplete_output"}
+                self.consume(lease["target"],staged)
+                self.emit({"event":"helper_bundle_received",**lease["target"],"lease":lease["id"],
+                           "images":len(staged["artifacts"]),"partial":staged["partial"]})
+                if not staged["partial"]:
+                    error=staged["error"] or {}
+                    retry=(lease["target"]["model"]=="icon" and error.get("pending")
+                           and error.get("reason")=="source_transfer_budget"
+                           and not lease.get("source_retry") and now+180<lease["hard_expires_at"]
+                           and self.can_assign() and now<self.deadline)
+                    if retry:
+                        lease["source_retry"]=True
+                        lease["existing"]=self.queue.known(lease["target"])
+                        lease["expires_at"]=min(max(lease["expires_at"],now+360),lease["hard_expires_at"])
+                        changed=True
+                        self.emit({"event":"helper_source_retry",**lease["target"],"lease":lease["id"]})
+                    elif error.get("pending") and error.get("reason") == "helper_memory_pressure":
+                        self.queue.reclaim(lease["target"],unstarted=True)
+                        self.queue.prefer_local_retry(lease["target"],seconds=120)
+                        self.leases.pop(lease["id"])
+                        self.capacity = min(self.capacity,len(self.leases))
+                        self.emit({"event":"helper_memory_lease_returned",**lease["target"]})
+                        changed = True
+                    else:
+                        if not staged["artifacts"] and (error and (not error.get("pending")
+                                                                   or error.get("reason") in HELPER_FAULT_REASONS)):
+                            self.helper_failed(lease,error.get("reason") or error.get("type"))
+                        self.queue.finished(lease["target"],staged["error"])
+                        self.leases.pop(lease["id"])
+        else:
+            raise ValueError("Invalid helper message kind")
+        return changed
+
     def tick(self):
         now = self.clock()
-        if self.disabled or self.polling or now < self.next_poll:
+        if self.disabled or self.polling or (now < self.next_poll and not (self.background and self.inbox.qsize())):
             return
         self.next_poll, self.polling = now+POLL_SECONDS, True
         changed = False
         try:
-            run = self.transport.helper_run(self.session) if self.helper_id is None else None
-            if run:
-                self.helper_id = int(run["id"])
-            if self.helper_id:
-                entries = self.transport.list(self.helper_id,f"chart-result-{self.session}-")
-                for item in sorted(entries,key=lambda item:item["name"]):
-                    if item["id"] in self.seen:
-                        continue
-                    message, files = self.transport.read(item)
-                    validate_message(message,self.session,self.code_sha)
-                    if message.get("kind") == "heartbeat":
-                        if files or type(message.get("capacity")) is not int or not 0 <= message["capacity"] <= 6:
-                            raise ValueError("Invalid helper capacity")
-                        at = float(message.get("generated_at",0))
-                        active, heavy_capacity = message.get("active",[]), message.get("heavy_capacity",message["capacity"])
-                        if (not math.isfinite(at) or at > now+30 or at < self.started-30
-                                or type(heavy_capacity) is not int or not 0 <= heavy_capacity <= message["capacity"]
-                                or not isinstance(active,list) or len(active) > 6
-                                or any(not isinstance(token,str) or not re.fullmatch(r"[a-f0-9]{32}",token) for token in active)):
-                            raise ValueError("Invalid helper heartbeat time")
-                        self.last_heartbeat = max(self.last_heartbeat or 0,min(now,at))
-                        self.capacity = message["capacity"]
-                        self.heavy_capacity = heavy_capacity
-                        self.reported_active = set(active)
-                        trial = message.get("trial_target")
-                        if trial is not None:
-                            target_keys(trial)
-                        self.trial_target = trial if not self.capacity and not active and now-at <= 45 else None
-                        waiting, released = message.get("waiting",[]), message.get("released",[])
-                        for tokens in (waiting,released):
-                            if (not isinstance(tokens,list) or len(tokens) > 6 or len(tokens) != len(set(tokens))
-                                    or any(not isinstance(token,str) or not re.fullmatch(r"[a-f0-9]{32}",token) for token in tokens)
-                                    or set(tokens) & self.reported_active):
-                                raise ValueError("Invalid helper waiting acknowledgement")
-                        self.reported_waiting = set(waiting)
-                        for token in released:
-                            lease = self.leases.get(token)
-                            if lease is not None and lease.get("revoke_requested"):
-                                self.queue.reclaim(lease["target"],unstarted=True)
-                                self.leases.pop(token)
-                                self.emit({"event":"helper_unstarted_reclaimed",**lease["target"],"lease":token})
-                                changed = True
-                        progress = message.get("progress",{})
-                        if not isinstance(progress,dict) or not set(progress) <= set(active):
-                            raise ValueError("Invalid helper progress")
-                        for token, progress_item in progress.items():
-                            if (not isinstance(progress_item,dict) or type(progress_item.get("sequence")) is not int
-                                    or progress_item["sequence"] < 1 or type(progress_item.get("at")) not in (int,float)
-                                    or not math.isfinite(progress_item["at"]) or not self.started-30 <= progress_item["at"] <= now+30):
-                                raise ValueError("Invalid helper progress time")
-                            lease = self.leases.get(token)
-                            if lease is not None and progress_item["sequence"] > self.progress_sequences.get(token,0):
-                                self.progress_sequences[token] = progress_item["sequence"]
-                                if now <= lease["expires_at"] and now-progress_item["at"] <= LOST_HELPER_SECONDS:
-                                    lease["expires_at"] = min(max(lease["expires_at"],progress_item["at"]+PROGRESS_GRACE_SECONDS),
-                                                              lease["hard_expires_at"])
-                                    changed = True
-                        if message.get("stopped"):
-                            self.capacity = 0
-                            for lease in self.leases.values():
-                                self.queue.reclaim(lease["target"])
-                            self.leases.clear()
-                            self.disabled = True
-                            self.emit({"event":"helper_stopped","session":self.session})
-                    elif message.get("kind") == "bundle":
-                        lease = self.leases.get(message.get("lease"))
-                        if lease is not None:
-                            staged = import_bundle(message,files,lease,self.work)
-                            if staged["artifacts"] and now <= lease["expires_at"]:
-                                lease["expires_at"] = min(max(lease["expires_at"],now+PROGRESS_GRACE_SECONDS),lease["hard_expires_at"])
-                                changed = True
-                            self.queue.rendered(lease["target"],staged)
-                            if (not staged["partial"] and staged["error"] is None
-                                    and not target_keys(lease["target"]) <= set(self.queue.known(lease["target"]))):
-                                staged["error"] = {"type":"NotReady","pending":True,"phase":"surface",
-                                                   "reason":"helper_incomplete_output"}
-                            self.consume(lease["target"],staged)
-                            self.emit({"event":"helper_bundle_received",**lease["target"],"lease":lease["id"],
-                                       "images":len(staged["artifacts"]),"partial":staged["partial"]})
-                            if not staged["partial"]:
-                                error=staged["error"] or {}
-                                retry=(lease["target"]["model"]=="icon" and error.get("pending")
-                                       and error.get("reason")=="source_transfer_budget"
-                                       and not lease.get("source_retry") and now+180<lease["hard_expires_at"]
-                                       and self.can_assign() and now<self.deadline)
-                                if retry:
-                                    lease["source_retry"]=True
-                                    lease["existing"]=self.queue.known(lease["target"])
-                                    lease["expires_at"]=min(max(lease["expires_at"],now+360),lease["hard_expires_at"])
-                                    changed=True
-                                    self.emit({"event":"helper_source_retry",**lease["target"],"lease":lease["id"]})
-                                elif error.get("pending") and error.get("reason") == "helper_memory_pressure":
-                                    self.queue.reclaim(lease["target"],unstarted=True)
-                                    self.queue.prefer_local_retry(lease["target"],seconds=120)
-                                    self.leases.pop(lease["id"])
-                                    self.capacity = min(self.capacity,len(self.leases))
-                                    self.emit({"event":"helper_memory_lease_returned",**lease["target"]})
-                                    changed = True
-                                else:
-                                    if not staged["artifacts"] and (error and (not error.get("pending")
-                                                                               or error.get("reason") in HELPER_FAULT_REASONS)):
-                                        self.helper_failed(lease,error.get("reason") or error.get("type"))
-                                    self.queue.finished(lease["target"],staged["error"])
-                                    self.leases.pop(lease["id"])
-                    else:
-                        raise ValueError("Invalid helper message kind")
-                    self.seen.add(item["id"])
-                    try:
-                        self.transport.delete(item["id"])
-                    except ArtifactError:
-                        pass
+            if self.background:
+                changed = self._drain_inbox(now)
+            else:
+                run = self.transport.helper_run(self.session) if self.helper_id is None else None
+                if run:
+                    self.helper_id = int(run["id"])
+                if self.helper_id:
+                    entries = self.transport.list(self.helper_id,f"chart-result-{self.session}-")
+                    for item in sorted(entries,key=lambda item:item["name"]):
+                        if item["id"] in self.seen:
+                            continue
+                        message, files = self.transport.read(item)
+                        changed = self._handle(message, files, now) or changed
+                        self.seen.add(item["id"])
+                        try:
+                            self.transport.delete(item["id"])
+                        except ArtifactError:
+                            pass
             if self.disabled:
                 return
             if self.last_heartbeat is None and now-self.started > STARTUP_SECONDS:
@@ -423,6 +531,7 @@ class RemoteCoordinator:
 
     def close(self):
         self.disabled = True
+        self.stop_transport()
         try:
             self.publish_control(stop=True)
         except (ArtifactError,OSError,ValueError,subprocess.SubprocessError):

@@ -644,7 +644,7 @@ def run(args, store=None):
             if helper_models is not None:
                 print(json.dumps({"event":"helper_models","models":sorted(helper_models),
                                   "trial_models":sorted(trial_models-helper_models)}),flush=True)
-            remote = RemoteCoordinator(GitHubArtifacts(),session,code_sha,queue,work,consume,minutes=minutes,
+            remote = RemoteCoordinator(GitHubArtifacts(),session,code_sha,queue,work,consume,minutes=minutes,background=True,
                                        runner=runner,models=helper_models,trial_models=trial_models,
                                        can_assign=lambda:not budget_blocked and acquired and
                                        (batch_window.deadline is None or time.monotonic()<batch_window.deadline))
