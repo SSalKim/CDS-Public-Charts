@@ -96,7 +96,7 @@ BARB_SCALE = {"hkor": 1.1, "asia": 1.2}
 BARB_LENGTH = {domain: 4.4*scale for domain, scale in BARB_SCALE.items()}
 BARB_WIDTH = .4
 BARB_SIZES = {"emptybarb": .15, "spacing": .14, "height": .4}
-BARB_SPACING = {"hkor": (.3, .7), "asia": (2.4, 2.4)}
+BARB_SPACING = {"hkor": (.35, .6), "asia": (2.4, 2.4)}
 # Contour labels are left off lines shorter than this on screen (pixels), e.g. small closed loops.
 LABEL_MIN_LENGTH = {"hkor": 150, "asia": 100}
 UPPER_CENTER_COLORS = {"H": "black", "L": "#b00000", "W": "red", "C": "blue"}
