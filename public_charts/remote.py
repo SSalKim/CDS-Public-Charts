@@ -78,8 +78,8 @@ def validate_message(message, session, code_sha):
 def image_size(product, domain, model, cycle):
     if (product in {"acptot", "acrain", "acptot1", "acrain1"} and domain == "hkor"
             and policy.winter(model,cycle)):
-        return winter_composite_size(product.endswith("1"))
-    return public_image_size(domain, product)
+        return winter_composite_size(product.endswith("1"), cycle)
+    return public_image_size(domain, product, cycle)
 
 
 def pack_bundle(lease, target, staged):

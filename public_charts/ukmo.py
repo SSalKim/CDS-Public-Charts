@@ -495,7 +495,7 @@ def produce_ukmo(cycle,hour,root,existing,publish,*,force=False,checkpoint_root=
         if not force and identity in completed: return
         path=Path(root)/"images"/"ukmo"/f"{cycle}_{hour:03}_{product}_{domain}.webp"
         if frame is not None:
-            began=time.monotonic();encode(frame,path,palette=policy.palette_enabled(cycle))
+            began=time.monotonic();encode(frame,path,palette=policy.palette_enabled(cycle),cycle=cycle)
             timings["encode_seconds"]+=time.monotonic()-began
         publish(product,domain,path if frame is not None else None,**({"alias_of":alias_of} if alias_of else {}))
         completed.add(identity)
@@ -554,7 +554,7 @@ def produce_ukmo(cycle,hour,root,existing,publish,*,force=False,checkpoint_root=
             for suffix,vertical in (("",False),("1",True)):
                 product=name+suffix
                 if not force and policy.key("ukmo",cycle,hour,product,"hkor") in completed: continue
-                emit(product,"hkor",compose(frames,vertical))
+                emit(product,"hkor",compose(frames,vertical,cycle))
         if full: emit("surfce","hkor",alias_of=("acptot","hkor"))
     except NotReady as error:
         return {"complete":False,"pending":str(error),"pending_reason":getattr(error,"reason",None),**timings}

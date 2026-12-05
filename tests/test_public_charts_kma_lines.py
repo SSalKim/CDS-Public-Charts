@@ -28,7 +28,7 @@ def render(product, domain, **options):
     with patch.object(GeoAxes, "add_feature"), \
          patch.object(plotter, "korean_admin_boundaries", return_value=[]), \
          patch.object(plotter.plt, "close", new=figures.append):
-        plotter.render(arrays, "2026120500", 12, product, domain, None, profile=PUBLIC_PROFILE, return_frame=True, **options)
+        plotter.render(arrays, "2026120518", 12, product, domain, None, profile=PUBLIC_PROFILE, return_frame=True, **options)
     try:
         return figures[0].axes[0]
     finally:

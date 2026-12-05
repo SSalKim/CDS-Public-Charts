@@ -3,6 +3,9 @@ STYLE_VERSION = 17
 PUBLIC_PROFILE = "cds-public-v6"
 ASIA_LAYOUT_CUTOVER = "2026111606"
 KOREA_LAYOUT_CUTOVER = "2026111606"
+# KMA's KIM canvas, frame, extents, type, grid, hatching, L colour and barb spacing start with this cycle
+# (all at once); earlier cycles keep the layout they were first published with.
+KIM_LAYOUT_CUTOVER = "2026120518"
 # KMA KIM chart layout in canvas pixels, measured on KMA's own KIM PNGs (2026-12-03..05 cycles).
 # canvas: image (width, height); frame: map edges (left, top, right, bottom) at the centre of KMA's
 # frame line (pixel i spans [i, i+1)); bar: colour bar box (left, top, right, bottom); dpi: canvas
@@ -35,17 +38,34 @@ GRID_COLOR = "#4a4a4a"
 GRID_DASHES = (0, (4., 3.3))
 
 
+def kim_layout_enabled(cycle, profile=PUBLIC_PROFILE):
+    return profile == PUBLIC_PROFILE and cycle >= KIM_LAYOUT_CUTOVER
+
+
+# Before KIM_LAYOUT_CUTOVER: drawn on 10 x 7.282 / 6.4 x 7.35 in figures, resampled and trimmed.
+LEGACY_IMAGE_SIZES = {"asia": (910, 660), "hkor": (640, 730)}
+LEGACY_IMAGE_TRIM = {"hkor": (0, 2, 6, 3)}
+LEGACY_MAP_AXES = {"hkor": (.004, .052, .926, .896)}
+LEGACY_WINTER_COMPOSITE_SIZES = {False: (1750, 660), True: (600, 2000)}
+
+
 def kim_layout(domain, product, panel=False):
     if panel:
         return KIM_LAYOUT["panel"]
     return {**KIM_LAYOUT[domain], **KIM_PRODUCT_LAYOUT.get((domain, product), {})}
 
 
-def public_image_size(domain, product=None):
+def public_image_size(domain, product=None, cycle=KIM_LAYOUT_CUTOVER):
+    if not kim_layout_enabled(cycle):
+        width, height = LEGACY_IMAGE_SIZES[domain]
+        left, top, right, bottom = LEGACY_IMAGE_TRIM.get(domain, (0, 0, 0, 0))
+        return width-left-right, height-top-bottom
     return kim_layout(domain, product)["canvas"]
 
 
-def winter_composite_size(vertical):
+def winter_composite_size(vertical, cycle=KIM_LAYOUT_CUTOVER):
+    if not kim_layout_enabled(cycle):
+        return LEGACY_WINTER_COMPOSITE_SIZES[vertical]
     width, height = KIM_LAYOUT["panel"]["canvas"]
     return (width, height*WINTER_PANELS) if vertical else (width*WINTER_PANELS, height)
 
@@ -96,6 +116,8 @@ PUBLIC_SNOW_COLORS = ("#b3b4de","#ffea6e","#ffdc1f","#e0b900","#ccaa00",
 PUBLIC_SNOW_OVER = "#0c6615"
 SNOW_THRESHOLD = .25
 WINTER_HATCH_COLOR = "#00cd00"
+# Hatch line width (pt): KMA's 1 px hatching is about half as dark as matplotlib's default 1 pt.
+HATCH_WIDTH = .5
 
 MAPS = {
     "asia": {"figsize": (10, 7.3), "center": (127.5, 38), "parallels": (40, 40),
@@ -126,6 +148,10 @@ KOREA_KIM_MAP = {
     "kim": True,
 }
 
+# Extents before KIM_LAYOUT_CUTOVER (equal-aspect maps in the old frames).
+LEGACY_ASIA_KIM_MAP = {**ASIA_KIM_MAP, "xlim": (-5637502, 3965042), "ylim": (-2919176, 3803683), "kim": False}
+LEGACY_KOREA_KIM_MAP = {**KOREA_KIM_MAP, "xlim": (-619431, 583701), "ylim": (-721281, 601288), "kim": False}
+
 
 def revised_asia(domain, cycle, profile):
     return profile == PUBLIC_PROFILE and domain == "asia" and cycle >= ASIA_LAYOUT_CUTOVER
@@ -133,9 +159,9 @@ def revised_asia(domain, cycle, profile):
 
 def map_spec(domain, cycle, profile=None):
     if revised_asia(domain, cycle, profile):
-        return ASIA_KIM_MAP
+        return ASIA_KIM_MAP if kim_layout_enabled(cycle, profile) else LEGACY_ASIA_KIM_MAP
     if profile == PUBLIC_PROFILE and domain == "hkor" and cycle >= KOREA_LAYOUT_CUTOVER:
-        return KOREA_KIM_MAP
+        return KOREA_KIM_MAP if kim_layout_enabled(cycle, profile) else LEGACY_KOREA_KIM_MAP
     return MAPS[domain]
 
 
@@ -162,10 +188,23 @@ BARB_LENGTH = {domain: 4.4*scale for domain, scale in BARB_SCALE.items()}
 BARB_WIDTH = .4
 BARB_SIZES = {"emptybarb": .15, "spacing": .14, "height": .4}
 BARB_SPACING = {"hkor": (.35, .5), "asia": (2.4, 2.4)}
+LEGACY_BARB_SPACING = {"hkor": (.35, .6), "asia": (2.4, 2.4)}
+
+
+def barb_spacing(domain, cycle):
+    return (BARB_SPACING if kim_layout_enabled(cycle) else LEGACY_BARB_SPACING)[domain]
 # Contour labels are left off lines shorter than this on screen (pixels), e.g. small closed loops.
 LABEL_MIN_LENGTH = {"hkor": 150, "asia": 100}
 # KMA: L in dark red #8b0000, clearly darker than the pure red W.
 UPPER_CENTER_COLORS = {"H": "black", "L": "#8b0000", "W": "red", "C": "blue"}
+LEGACY_UPPER_CENTER_COLORS = {**UPPER_CENTER_COLORS, "L": "#b00000"}
+# Colours first used by the KIM layout; the palette quantizer does not reserve them before the cutover,
+# so earlier cycles keep their old palette.
+KIM_LAYOUT_COLORS = (GRID_COLOR, UPPER_CENTER_COLORS["L"])
+
+
+def upper_center_colors(cycle, profile=PUBLIC_PROFILE):
+    return UPPER_CENTER_COLORS if kim_layout_enabled(cycle, profile) else LEGACY_UPPER_CENTER_COLORS
 # Line colours and weights read from KMA's own KIM/UM PNGs (2026120500 +12 h, both maps): the
 # core pixel of every contour is one of these, thin lines about 1 px and bold ones about 2 px.
 # Kept in this module so the palette quantizer reserves them exactly.
