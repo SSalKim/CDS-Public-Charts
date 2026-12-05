@@ -9,8 +9,9 @@ from cartopy.mpl.geoaxes import GeoAxes
 from matplotlib.colors import to_hex
 
 from public_charts import plotter, producer
-from public_charts.chart_style import (KMA_BLACK, KMA_BLUE, KMA_RED, LINE_THICK, LINE_THIN, PUBLIC_PROFILE,
-                                       VORT_COLORS, VORT_LEVELS, surface_steps)
+from public_charts.chart_style import (BARB_LENGTH, BARB_SPACING, ISOBAR_THIN_ASIA, KMA_BLACK, KMA_BLUE, KMA_RED,
+                                       LINE_THICK, LINE_THIN, PUBLIC_PROFILE, VORT_COLORS, VORT_LABEL_SPACING,
+                                       VORT_LEVELS, surface_steps)
 
 
 def render(product, domain):
@@ -48,6 +49,22 @@ class KmaLineTests(unittest.TestCase):
         vorticity = self.contours(ax, "vorticity-contours")
         self.assertEqual({to_hex(color) for color in vorticity.get_edgecolor()}, {KMA_BLACK})
         self.assertGreaterEqual(min(vorticity.levels), 0)
+
+    def test_vorticity_labels_keep_their_distance(self):
+        ax = render("gph500", "asia")
+        vorticity = self.contours(ax, "vorticity-contours")
+        points = np.array([ax.transData.transform(text.get_position()) for text in vorticity.labelTexts])
+        for number, point in enumerate(points):
+            for other in points[number+1:]:
+                self.assertGreaterEqual(np.hypot(*(point-other)), VORT_LABEL_SPACING["asia"])
+
+    def test_barbs_are_thirty_percent_longer_and_spaced_in_degrees(self):
+        self.assertAlmostEqual(BARB_LENGTH, 4.4*1.3, delta=.05)
+        self.assertEqual(BARB_SPACING["hkor"], (.5, .5))
+
+    def test_asia_thin_isobars_sit_between_the_old_and_kma_weights(self):
+        self.assertLess(.42, ISOBAR_THIN_ASIA)
+        self.assertLess(ISOBAR_THIN_ASIA, LINE_THIN)
 
     def test_vorticity_palette_is_kmas_and_kept_through_palette_quantization(self):
         self.assertEqual(len(VORT_COLORS), len(VORT_LEVELS)-1)

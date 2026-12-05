@@ -38,7 +38,8 @@ from .chart_style import (map_spec, heading_style, source_note_alpha, STYLE_VERS
                          kma_center_rule, kma_numeric_rule,
                          stream_isotach_levels,stream_isotach_bold_levels,stream_shading,WIND_EXTREMA_COLORS,STREAM_DENSITY,
                          KMA_RED,KMA_BLUE,KMA_BLACK,KMA_GRAY,KMA_WET_BULB,KMA_SNOW_HATCH,LINE_THIN,LINE_THICK,
-                         VORT_LEVELS,VORT_COLORS,VORT_OVER,
+                         VORT_LEVELS,VORT_COLORS,VORT_OVER,VORT_LINE_COLOR,VORT_SMOOTH_KM,VORT_LABEL_SPACING,
+                         BARB_SPACING,ISOBAR_THIN_ASIA,
                          PUBLIC_PROFILE, PUBLIC_IMAGE_SIZES, PUBLIC_IMAGE_TRIM, PUBLIC_RAIN_LEVELS, PUBLIC_RAIN_COLORS,
                          PUBLIC_MAP_AXES, precipitation_edge_levels,precipitation_threshold,
                          PUBLIC_SNOW_LEVELS,PUBLIC_SNOW_COLORS,PUBLIC_SNOW_OVER,SNOW_THRESHOLD,WINTER_HATCH_COLOR)
@@ -522,7 +523,7 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
             ax.text(120, 70, "70N", transform=plate, fontsize=fs(5.4), color="#555555", ha="center", va="bottom",
                     bbox={"facecolor":"white", "edgecolor":"none", "alpha":.65, "pad":.3}, zorder=7)
 
-        def contour(value, levels, color="black", width=.55, text_size=7.7, smooth=True, label_levels=None, label_color=None,valid_mask=None,quality_kind=None,sparse_zero=False,zorder=5):
+        def contour(value, levels, color="black", width=.55, text_size=7.7, smooth=True, label_levels=None, label_color=None,valid_mask=None,quality_kind=None,sparse_zero=False,zorder=5,label_spacing=None):
             values = smooth_valid(value,sigma,valid_mask) if smooth else value
             allowed = visible if valid_mask is None else visible & valid_mask
             obj = ax.contour(projected[:, :, 0], projected[:, :, 1], np.ma.masked_where(~allowed, values),
@@ -569,6 +570,15 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
                         if text not in retained:
                             text.remove()
                     obj.labelTexts=retained
+                if label_spacing:
+                    retained=[]
+                    for text in obj.labelTexts:
+                        point=ax.transData.transform(text.get_position())
+                        if all(np.hypot(*(point-other))>=label_spacing for other in retained):
+                            retained.append(point)
+                        else:
+                            text.remove()
+                    obj.labelTexts=[text for text in obj.labelTexts if text.axes is not None]
             return obj
 
         def height_contour(value, level, color=None, major_every=None):
@@ -615,8 +625,9 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
         def barbs(level, minimum):
             row_stride, column_stride = barb_stride(domain)
             if physical_barb_spacing:
-                row_stride = max(1, round(row_stride*.25/np.median(np.diff(arrays["latitude"]))))
-                column_stride = max(1, round(column_stride*.25/np.median(np.diff(arrays["longitude"]))))
+                row_degrees, column_degrees = BARB_SPACING[domain]
+                row_stride = max(1, round(row_degrees/abs(np.median(np.diff(arrays["latitude"])))))
+                column_stride = max(1, round(column_degrees/abs(np.median(np.diff(arrays["longitude"])))))
             cut = (slice(None, None, row_stride), slice(None, None, column_stride))
             factor = units("m/s").to("knots").m
             u, v = arrays[f"wind_u_{level}"][cut] * factor, arrays[f"wind_v_{level}"][cut] * factor
@@ -938,7 +949,7 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
                 pressure = arrays["pressure_msl"] / 100
                 steps = surface_steps(domain,profile)
                 levels = np.arange(880, 1083, steps["minor"])
-                obj = contour(pressure, levels, KMA_BLACK, width=np.where((levels-steps.get("anchor",0)) % steps["major"] == 0, LINE_THICK, LINE_THIN),
+                obj = contour(pressure, levels, KMA_BLACK, width=np.where((levels-steps.get("anchor",0)) % steps["major"] == 0, LINE_THICK, LINE_THIN if korea else ISOBAR_THIN_ASIA),
                               label_levels=levels[levels % steps["label"] == 0],valid_mask=field_masks.get("pressure_msl"),quality_kind="pressure")
                 obj.set_gid("pressure-contours")
                 if not pressure_only:
@@ -1128,12 +1139,15 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
             valid_mask=field_masks.get(level)
             if level == 500:
                 vort_valid=binary_erosion(valid_mask) if valid_mask is not None else None
-                vort = smooth_valid(relative_vorticity(arrays),sigma,vort_valid)
+                vort_km = VORT_SMOOTH_KM[domain]
+                vort_sigma = sigma if vort_km is None else contour_sigma(arrays["latitude"], arrays["longitude"], vort_km, spec["center"][1])
+                vort = smooth_valid(relative_vorticity(arrays),vort_sigma,vort_valid)
                 filled(vort, VORT_LEVELS, VORT_COLORS, VORT_OVER,vort_valid)
                 # KMA draws only positive vorticity: thin black lines every 4, numbered every 8.
                 vort_levels=np.arange(0,61,4)
-                obj=contour(vort,vort_levels,KMA_BLACK,.3,7,smooth=False,label_color=KMA_BLACK,
-                            label_levels=vort_levels[vort_levels%8==0],valid_mask=vort_valid)
+                obj=contour(vort,vort_levels,VORT_LINE_COLOR,.3,7,smooth=False,label_color=VORT_LINE_COLOR,
+                            label_levels=vort_levels[vort_levels%8==0],valid_mask=vort_valid,
+                            label_spacing=VORT_LABEL_SPACING[domain])
                 obj.set_gid("vorticity-contours")
                 numeric_extrema(vort, "vorticity",valid_mask=vort_valid)
                 title = "500hPa GPH(m), Temp(C), Relative Vorticity(E-5/s)"

@@ -89,10 +89,12 @@ def source_note_alpha(cycle, profile=None):
 GRID_BOUNDS = {"asia": (-5, 85, 20, 220), "hkor": (29, 45, 115, 138)}
 CENTER_MARKER_SIZE = 2.2
 CENTER_MARKER_WIDTH = .25
-# KMA's barbs: about 17 px shafts with long, well spaced thin feathers (ours were 11 px blobs).
-BARB_LENGTH = 5.2
+# Barbs 30% longer than the original 4.4 with matplotlib's own feather proportions.
+BARB_LENGTH = 5.7
 BARB_WIDTH = .4
-BARB_SIZES = {"emptybarb": .07, "spacing": .15, "height": .4}
+BARB_SIZES = {"emptybarb": .15, "spacing": .14, "height": .4}
+# Spacing between barbs in degrees (latitude, longitude), on any grid.
+BARB_SPACING = {"hkor": (.5, .5), "asia": (2., 2.)}
 UPPER_CENTER_COLORS = {"H": "black", "L": "#b00000", "W": "red", "C": "blue"}
 # Line colours and weights read from KMA's own KIM/UM PNGs (2026120500 +12 h, both maps): the
 # core pixel of every contour is one of these, thin lines about 1 px and bold ones about 2 px.
@@ -105,11 +107,18 @@ KMA_WET_BULB = "#ffa300"
 KMA_SNOW_HATCH = "#ff00ff"
 LINE_THIN = .65
 LINE_THICK = 1.
+# Thin isobars on the Asia map, between the old .42 and LINE_THIN.
+ISOBAR_THIN_ASIA = .53
 # 500 hPa relative vorticity (E-5/s) shading, 0-20 by 2 and above, from KIM/UM's colourbar.
 VORT_LEVELS = tuple(range(0, 21, 2))
 VORT_COLORS = ("#ffff9b", "#fff18f", "#ffe181", "#ffd166", "#ffb34c",
                "#ff994c", "#ff814c", "#f36634", "#e9321a", "#cd0000")
 VORT_OVER = "#cd0000"
+VORT_LINE_COLOR = KMA_BLACK
+# Extra smoothing (km) of the vorticity field per map; None uses the contour smoothing.
+VORT_SMOOTH_KM = {"hkor": None, "asia": None}
+# Minimum distance in pixels between two vorticity line labels.
+VORT_LABEL_SPACING = {"hkor": 70, "asia": 120}
 # Wind-speed extrema on stream charts: maxima red, minima blue, as on KMA charts.
 WIND_EXTREMA_COLORS = (KMA_RED, "#0000ff")
 # Streamline density (matplotlib streamplot units) per map.
