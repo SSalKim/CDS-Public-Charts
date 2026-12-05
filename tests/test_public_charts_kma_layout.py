@@ -73,23 +73,47 @@ class KmaLayoutTests(unittest.TestCase):
     def test_header_and_footer_use_kmas_strings_and_positions(self):
         frame, figure, close = render("gph700", "asia", hour=12)
         try:
-            labels = {artist.get_gid(): artist.get_label() for artist in figure.artists}
-            self.assertEqual(labels["valid-prefix"], "VALID:")
-            self.assertEqual(labels["valid-utc"], "12UTC 05 DEC 2026(+ 012h)")
-            self.assertEqual(labels["valid-kst"], "21KST 05 DEC 2026(+ 012h)")
-            self.assertEqual(labels["init-utc"], "TIME: 00UTC 05 DEC 2026")
-            self.assertEqual(labels["init-kst"], "09KST 05 DEC 2026")
-            self.assertEqual(labels["model-title"], "NCEP GFS (C768 L127)")
+            labels = {}
+            for artist in figure.artists:
+                labels.setdefault(artist.get_gid(), []).append(artist.get_label())
+            self.assertEqual(labels["valid-prefix"], ["VALID:"])
+            self.assertEqual(labels["valid-utc"], ["12UTC", "05", "DEC", "2026", "(+ 012h)"])
+            self.assertEqual(labels["valid-kst"], ["21KST", "05", "DEC", "2026", "(+ 012h)"])
+            self.assertEqual(labels["init-prefix"], ["TIME:"])
+            self.assertEqual(labels["init-utc"], ["00UTC", "05", "DEC", "2026"])
+            self.assertEqual(labels["init-kst"], ["09KST", "05", "DEC", "2026"])
+            self.assertEqual(labels["model-title"], ["NCEP GFS (C768 L127)"])
             renderer = figure.canvas.get_renderer()
             scale = figure.bbox.width/frame.size[0]
-            boxes = {artist.get_gid(): artist.get_window_extent(renderer) for artist in figure.artists}
+            boxes = {}
+            for artist in figure.artists:
+                box = artist.get_window_extent(renderer)
+                boxes[artist.get_gid()] = box if artist.get_gid() not in boxes else boxes[artist.get_gid()].union(
+                    [boxes[artist.get_gid()], box])
             # Model name right-aligned at KMA's x=856, the init time too; the title starts at x=2.
             self.assertAlmostEqual(boxes["model-title"].x1/scale, 856, delta=.5)
-            self.assertAlmostEqual(boxes["init-utc"].x1/scale, 856, delta=.5)
+            self.assertAlmostEqual(boxes["init-utc"].x1/scale, 856, delta=1.5)
             self.assertAlmostEqual(boxes["product-title"].x0/scale, 2, delta=.5)
             self.assertLess(boxes["product-title"].x1, boxes["model-title"].x0)
         finally:
             close(figure)
+
+
+class FooterTableTests(unittest.TestCase):
+    def test_footer_columns_do_not_move_between_forecast_hours_or_dates(self):
+        from datetime import datetime
+        from public_charts.chart_style import KIM_TYPE
+        seen = set()
+        for cycle in (datetime(2026, 12, 5), datetime(2026, 11, 30, 18), datetime(2027, 5, 9, 6)):
+            for hour in (0, 3, 9, 57, 120, 240, 384):
+                figure = plotter.plt.figure(figsize=(9.06, 6.61), dpi=100)
+                try:
+                    columns = plotter.kma_time_footer(figure, (906, 661), KIM_TYPE["asia"], cycle, hour)
+                finally:
+                    plotter.plt.close(figure)
+                seen.add(tuple((block, name, round(x, 6)) for block, lefts in sorted(columns.items())
+                               for name, x in lefts.items()))
+        self.assertEqual(len(seen), 1)
 
 
 if __name__ == "__main__":

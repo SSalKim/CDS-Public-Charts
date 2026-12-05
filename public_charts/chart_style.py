@@ -53,7 +53,8 @@ def winter_composite_size(vertical):
 # KMA header and footer type, fitted to KMA's KIM PNGs. Sizes are em sizes in canvas pixels
 # (cap heights 12/13-14/11 px), xscale condenses glyphs to KMA's string widths, baselines are canvas rows.
 # Notes (thresholds) are navy bold serif, centred at x on the first footer row, as KMA's,
-# a little smaller and flatter than KMA's (user's choice, 2026-12-06).
+# a little smaller and flatter than KMA's (user's choice, 2026-12-06); a diagnostic label sits
+# line px under it (about 3 px of space, as the old charts had).
 # Header: Times-like bold serif (bundled STIX); footer: Helvetica-like sans (bundled DejaVu Sans,
 # condensed to Helvetica's widths).
 KMA_SERIF = "STIXGeneral"
@@ -62,15 +63,15 @@ KIM_TYPE = {
     "hkor": {"model": {"size": 17.75, "xscale": .98, "baseline": 13, "x": 1},
              "title": {"size": 17.75, "xscale": .98, "baseline": 29, "x": 1},
              "footer": {"size": 16.46, "xscale": .765, "baselines": (714, 731), "x": 1, "date_x": 49, "right": 604},
-             "bar": 14.8, "note": {"size": 11., "xscale": 1., "yscale": .88, "x": 331}},
+             "bar": 14.8, "note": {"size": 11., "xscale": 1., "yscale": .88, "x": 331, "line": 10}},
     "asia": {"model": {"size": 19.23, "xscale": .80, "baseline": 15, "right": 856},
              "title": {"size": 20.71, "xscale": .84, "baseline": 15, "x": 2},
              "footer": {"size": 19.2, "xscale": .749, "baselines": (638, 657), "x": 2, "date_x": 57, "right": 856},
-             "bar": 14.8, "note": {"size": 12., "xscale": 1., "yscale": .88, "x": 462}},
+             "bar": 14.8, "note": {"size": 12., "xscale": 1., "yscale": .88, "x": 462, "line": 10}},
     "panel": {"model": {"size": 16.27, "xscale": .966, "baseline": 14, "x": 3},
               "title": {"size": 16.27, "xscale": .966, "baseline": 28, "x": 4},
               "footer": {"size": 15.09, "xscale": .752, "baselines": (645, 660), "x": 3, "date_x": 47, "right": 546},
-              "bar": 13.3, "note": {"size": 11., "xscale": 1., "yscale": .88, "x": 307}},
+              "bar": 13.3, "note": {"size": 11., "xscale": 1., "yscale": .88, "x": 307, "line": 10}},
 }
 
 
@@ -160,10 +161,11 @@ BARB_SCALE = {"hkor": 1.1, "asia": 1.2}
 BARB_LENGTH = {domain: 4.4*scale for domain, scale in BARB_SCALE.items()}
 BARB_WIDTH = .4
 BARB_SIZES = {"emptybarb": .15, "spacing": .14, "height": .4}
-BARB_SPACING = {"hkor": (.35, .6), "asia": (2.4, 2.4)}
+BARB_SPACING = {"hkor": (.35, .5), "asia": (2.4, 2.4)}
 # Contour labels are left off lines shorter than this on screen (pixels), e.g. small closed loops.
 LABEL_MIN_LENGTH = {"hkor": 150, "asia": 100}
-UPPER_CENTER_COLORS = {"H": "black", "L": "#b00000", "W": "red", "C": "blue"}
+# KMA: L in dark red #8b0000, clearly darker than the pure red W.
+UPPER_CENTER_COLORS = {"H": "black", "L": "#8b0000", "W": "red", "C": "blue"}
 # Line colours and weights read from KMA's own KIM/UM PNGs (2026120500 +12 h, both maps): the
 # core pixel of every contour is one of these, thin lines about 1 px and bold ones about 2 px.
 # Kept in this module so the palette quantizer reserves them exactly.

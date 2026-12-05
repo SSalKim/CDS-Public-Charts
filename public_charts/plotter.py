@@ -16,7 +16,7 @@ from matplotlib.colors import ListedColormap, BoundaryNorm
 from matplotlib.cm import ScalarMappable
 from matplotlib.font_manager import FontProperties, findfont, get_font
 from matplotlib.path import Path as MplPath
-from matplotlib.textpath import TextPath, TextToPath
+from matplotlib.textpath import TextPath, TextToPath, text_to_path
 from matplotlib.patches import PathPatch,FancyArrowPatch
 from matplotlib.transforms import Affine2D
 from matplotlib.collections import LineCollection
@@ -104,9 +104,10 @@ def draw_time_footer(figure,pos,init,hour,size,*,public,korea):
     return blocks
 
 
-def kma_text(figure,canvas,text,style,family,*,baseline,color,gid,x=None,right=None,center=None,limit=None,weight="normal"):
+def kma_text(figure,canvas,text,style,family,*,baseline,color,gid,x=None,right=None,center=None,origin=None,
+             limit=None,weight="normal"):
     """Glyph outlines at KMA's canvas-pixel position: x is the ink's left edge, right its right edge,
-    center its middle. style["yscale"] (default 1) flattens the glyphs.
+    center its middle, origin the pen position (for columns). style["yscale"] (default 1) flattens the glyphs.
 
     The glyphs are condensed by style["xscale"] (further, if the ink would be wider than limit pixels),
     never shrunk in height. Returns the ink's (left, right) edges and the horizontal scale used."""
@@ -116,7 +117,7 @@ def kma_text(figure,canvas,text,style,family,*,baseline,color,gid,x=None,right=N
     if limit is not None and bounds.width*xscale>limit:
         xscale=limit/bounds.width
     ink_left=(x if x is not None else right-bounds.width*xscale if right is not None
-              else center-bounds.width*xscale/2)
+              else origin+bounds.x0*xscale if origin is not None else center-bounds.width*xscale/2)
     width,height=canvas
     transform=(Affine2D().scale(xscale/width,style.get("yscale",1.)/height)
                .translate((ink_left-bounds.x0*xscale)/width,(height-baseline)/height)+figure.transFigure)
@@ -125,22 +126,51 @@ def kma_text(figure,canvas,text,style,family,*,baseline,color,gid,x=None,right=N
     return ink_left,ink_left+bounds.width*xscale,xscale
 
 
+MONTHS=("JAN","FEB","MAR","APR","MAY","JUN","JUL","AUG","SEP","OCT","NOV","DEC")
+
+
 def kma_time_footer(figure,canvas,style,init,hour):
     """KMA's two-row footer: 'VALID: 12UTC 05 DEC 2026(+ 012h)' over its KST time on the left,
-    'TIME: 00UTC 05 DEC 2026' over its KST time right-aligned to the map's right edge."""
+    'TIME: 00UTC 05 DEC 2026' over its KST time right-aligned to the map's right edge.
+
+    Like a table: each token is centred in a column as wide as its widest possible value (any hour,
+    day, month, UTC or KST), so nothing moves from one forecast hour or date to the next.
+    Returns the column left edges, in canvas pixels, by block."""
     footer=style["footer"]
+    prop=FontProperties(family=KMA_SANS,size=footer["size"])
+    def advance(text):
+        return text_to_path.get_text_width_height_descent(text,prop,False)[0]*footer["xscale"]
+    widths={"time":max(advance("00UTC"),advance("00KST")),"day":advance("00"),
+            "month":max(advance(month) for month in MONTHS),"year":advance("0000"),"lead":advance("(+ 000h)")}
+    space=advance(" ")
+    def tokens(date,zone):
+        return {"time":f"{date:%H}{zone}","day":f"{date:%d}","month":MONTHS[date.month-1],"year":f"{date:%Y}"}
+    def columns(names,start):
+        lefts={}
+        for name in names:
+            lefts[name]=start
+            # The lead is written straight after the year, "2026(+ 012h)", as KMA's.
+            start+=widths[name]+(0 if name=="year" and "lead" in names else space)
+        return lefts
     valid=init+timedelta(hours=hour)
-    stamp=lambda date,zone: f"{date:%H}{zone} {date:%d} {date:%b}".upper()+f" {date:%Y}"
-    lead=f"(+ {hour:03}h)"
     top,bottom=footer["baselines"]
+    lead=f"(+ {hour:03}h)"
+    left_names=("time","day","month","year","lead")
+    right_names=("time","day","month","year")
+    left=columns(left_names,footer["date_x"]-1)
+    total=sum(widths[name] for name in right_names)+space*(len(right_names)-1)
+    right=columns(right_names,footer["right"]+1-total)
     kma_text(figure,canvas,"VALID:",footer,KMA_SANS,x=footer["x"],baseline=top,color="red",gid="valid-prefix")
-    kma_text(figure,canvas,stamp(valid,"UTC")+lead,footer,KMA_SANS,x=footer["date_x"],baseline=top,color="red",gid="valid-utc")
-    kma_text(figure,canvas,stamp(valid+timedelta(hours=9),"KST")+lead,footer,KMA_SANS,x=footer["date_x"],
-             baseline=bottom,color="black",gid="valid-kst")
-    kma_text(figure,canvas,"TIME: "+stamp(init,"UTC"),footer,KMA_SANS,right=footer["right"],baseline=top,
-             color="red",gid="init-utc")
-    kma_text(figure,canvas,stamp(init+timedelta(hours=9),"KST"),footer,KMA_SANS,right=footer["right"],
-             baseline=bottom,color="black",gid="init-kst")
+    kma_text(figure,canvas,"TIME:",footer,KMA_SANS,origin=right["time"]-space-advance("TIME:"),baseline=top,
+             color="red",gid="init-prefix")
+    for lefts,date,rows in ((left,valid,(("UTC",top,"red","valid-utc"),("KST",bottom,"black","valid-kst"))),
+                            (right,init,(("UTC",top,"red","init-utc"),("KST",bottom,"black","init-kst")))):
+        for zone,baseline,color,gid in rows:
+            values={**tokens(date+timedelta(hours=9*(zone=="KST")),zone),"lead":lead}
+            for name,start in lefts.items():
+                kma_text(figure,canvas,values[name],footer,KMA_SANS,origin=start+(widths[name]-advance(values[name]))/2,
+                         baseline=baseline,color=color,gid=gid)
+    return {"valid":left,"init":right}
 
 
 @lru_cache(maxsize=1)
@@ -1337,12 +1367,12 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
                 # KMA: the threshold note in navy bold serif on the first footer row, between the times;
                 # a diagnostic label sits under it on the second row. Fixed in pixels, whatever the dates.
                 note=type_style["note"]
-                top_row,bottom_row=type_style["footer"]["baselines"]
+                top_row=type_style["footer"]["baselines"][0]
                 kma_text(figure,canvas,footer,note,KMA_SERIF,weight="bold",center=note["x"],baseline=top_row,
                          color="navy",gid="rain-threshold-note")
                 if diagnostic_label and product in snow_products:
                     kma_text(figure,canvas,diagnostic_label,note,KMA_SERIF,weight="bold",center=note["x"],
-                             baseline=bottom_row,color="navy",gid="diagnostic-snow-note")
+                             baseline=top_row+note["line"],color="navy",gid="diagnostic-snow-note")
         else:
             title_y = pos.y1 + .005
             typography = heading_style(domain, cycle, profile)
