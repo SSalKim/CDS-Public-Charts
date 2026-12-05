@@ -93,6 +93,8 @@ BARB_LENGTH = 4.4
 UPPER_CENTER_COLORS = {"H": "black", "L": "#b00000", "W": "red", "C": "blue"}
 # Wind-speed extrema on stream charts: maxima red, minima blue, as on KMA charts.
 WIND_EXTREMA_COLORS = ("red", "blue")
+# Streamline density (matplotlib streamplot units) per map.
+STREAM_DENSITY = {"hkor": 1.35, "asia": 1.8}
 ISOTACH_LEVELS = tuple(range(50, 151, 10))
 # Flat colorbar pixels from the KIM operational 200/300hPa charts.
 ISOTACH_COLORS = ("#7ef1f1", "#66e5fb", "#4ccdff", "#32b5ff", "#189bff",

@@ -4,12 +4,14 @@ from unittest.mock import patch
 
 import matplotlib
 matplotlib.use("Agg")
+import matplotlib.pyplot as plt
 import numpy as np
 from cartopy.mpl.geoaxes import GeoAxes
 from matplotlib.colors import to_hex
 
 from public_charts import plotter
-from public_charts.chart_style import PUBLIC_PROFILE, stream_isotach_bold_levels, stream_isotach_levels
+from public_charts.chart_style import (PUBLIC_PROFILE, STREAM_DENSITY, stream_isotach_bold_levels,
+                                      stream_isotach_levels)
 
 
 def render_wnd(product, domain):
@@ -59,7 +61,30 @@ class WndStyleTests(unittest.TestCase):
             self.assertEqual(to_hex(text.get_color()), "#ff0000" if value > 20 else "#0000ff")
         arrows = [patch for patch in ax.patches if patch.get_gid() == "stream-direction-arrow"]
         self.assertTrue(arrows)
-        self.assertEqual(arrows[0].get_mutation_scale(), 8)
+        self.assertEqual(arrows[0].get_mutation_scale(), plotter.STREAM_ARROW_SCALE)
+        self.assertEqual(plotter.STREAM_ARROW_SCALE, 10)
+
+    def test_heads_are_thinned_where_lines_bundle_but_kept_on_spread_lines(self):
+        figure = plt.figure(figsize=(8, 4), dpi=100)
+        try:
+            ax = figure.add_axes((0, 0, 1, 1))
+            ax.set_xlim(0, 800)
+            ax.set_ylim(0, 400)
+            x = np.linspace(0, 800, 400)
+            bundle = [np.column_stack((x, 100+2*number+0*x)) for number in range(10)]
+            spread = [np.column_stack((x, 200+30*number+0*x)) for number in range(5)]
+            arrows = plotter.stream_direction_arrows(ax, bundle+spread)
+            heights = [np.mean(ax.transData.inverted().transform(
+                arrow.get_path().vertices)[:, 1]) for arrow in arrows]
+            # Inside the bundle no head is drawn; its two edge lines may still carry a few.
+            self.assertFalse([height for height in heights if 101 < height < 117])
+            self.assertGreaterEqual(len([height for height in heights if height > 150]), 10)
+        finally:
+            plt.close(figure)
+
+    def test_asia_draws_more_streamlines_than_before(self):
+        self.assertEqual(STREAM_DENSITY["hkor"], 1.35)
+        self.assertGreater(STREAM_DENSITY["asia"], STREAM_DENSITY["hkor"])
 
 
 if __name__ == "__main__":

@@ -11,7 +11,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import matplotlib.patheffects as effects
 from scipy.interpolate import LinearNDInterpolator, RegularGridInterpolator
-from scipy.spatial import Delaunay
+from scipy.spatial import Delaunay, cKDTree
 from matplotlib.colors import ListedColormap, BoundaryNorm
 from matplotlib.cm import ScalarMappable
 from matplotlib.font_manager import FontProperties, findfont, get_font
@@ -36,7 +36,7 @@ from .chart_style import (map_spec, heading_style, source_note_alpha, STYLE_VERS
                          ISOTACH_LEVELS, ISOTACH_COLORS, THETA_LEVELS, THETA_COLORS, barb_stride,
                          center_parameters, numeric_extrema_parameters, contour_steps, surface_steps, upper_level,
                          kma_center_rule, kma_numeric_rule,
-                         stream_isotach_levels,stream_isotach_bold_levels,stream_shading,WIND_EXTREMA_COLORS,
+                         stream_isotach_levels,stream_isotach_bold_levels,stream_shading,WIND_EXTREMA_COLORS,STREAM_DENSITY,
                          PUBLIC_PROFILE, PUBLIC_IMAGE_SIZES, PUBLIC_IMAGE_TRIM, PUBLIC_RAIN_LEVELS, PUBLIC_RAIN_COLORS,
                          PUBLIC_MAP_AXES, precipitation_edge_levels,precipitation_threshold,
                          PUBLIC_SNOW_LEVELS,PUBLIC_SNOW_COLORS,PUBLIC_SNOW_OVER,SNOW_THRESHOLD,WINTER_HATCH_COLOR)
@@ -126,6 +126,8 @@ def korean_admin_boundaries():
 
 
 FAST_STREAMLINES = True
+# Streamline arrowhead size (FancyArrowPatch mutation scale); the head's span along the line follows it.
+STREAM_ARROW_SCALE = 10
 # Delaunay triangulations of the streamline source grids, one per domain and map extent, kept for
 # the life of the render process: the grid never changes between charts.
 _STREAM_TRIANGULATIONS = {}
@@ -159,24 +161,45 @@ def regrid_vectors(x, y, u, v, shape, target_extent):
     return (x_grid * xr + x0, y_grid * yr + y0) + regridded
 
 
-def stream_direction_arrows(ax,segments,*,color="#0000ff",spacing=150):
-    """Stagger small open heads along arc length, without changing integrated stream paths."""
+def stream_direction_arrows(ax,segments,*,color="#0000ff",spacing=150,clearance=16,bundle_radius=5,
+                            bundle_lines=3):
+    """Stagger small open heads along arc length, without changing integrated stream paths.
+
+    Like KMA's charts, heads are thinned where lines converge: none is drawn where bundle_lines
+    or more other lines pass within bundle_radius pixels, nor closer than clearance pixels to a
+    head already placed.
+    """
     arrows=[]
-    for index,segment in enumerate(segments):
-        if len(segment)<2 or not np.isfinite(segment).all():
-            continue
-        screen=ax.transData.transform(segment)
+    placed={}
+    screens=[ax.transData.transform(segment) for segment in segments
+             if len(segment)>=2 and np.isfinite(segment).all()]
+    owners=np.concatenate([np.full(len(screen),number) for number,screen in enumerate(screens)]) if screens else np.zeros(0,int)
+    tree=cKDTree(np.concatenate(screens)) if screens else None
+    def bundled(centre,own):
+        if tree is None:
+            return False
+        return len(set(owners[tree.query_ball_point(centre,bundle_radius)].tolist())-{own})>=bundle_lines
+    for index,screen in enumerate(screens):
         lengths=np.r_[0,np.cumsum(np.linalg.norm(np.diff(screen,axis=0),axis=1))]
         unique=np.r_[True,np.diff(lengths)>1e-6]
         screen,lengths=screen[unique],lengths[unique]
         if len(lengths)<2 or lengths[-1]<spacing*.3:
             continue
         offset=spacing*(.2+.65*((index*.61803398875)%1))
+        half=5*STREAM_ARROW_SCALE/8
         for distance in np.arange(offset,lengths[-1]-5,spacing):
             positions=np.array([[np.interp(s,lengths,screen[:,axis]) for axis in (0,1)]
-                                for s in (max(0,distance-5),min(lengths[-1],distance+5))])
+                                for s in (max(0,distance-half),min(lengths[-1],distance+half))])
+            centre=positions.mean(axis=0)
+            if bundled(centre,index):
+                continue
+            cell=tuple((centre//clearance).astype(int))
+            if any(np.hypot(*(centre-other))<clearance
+                   for dx in (-1,0,1) for dy in (-1,0,1) for other in placed.get((cell[0]+dx,cell[1]+dy),())):
+                continue
+            placed.setdefault(cell,[]).append(centre)
             tail,head=ax.transData.inverted().transform(positions)
-            arrow=FancyArrowPatch(tail,head,transform=ax.transData,arrowstyle="->",mutation_scale=8,
+            arrow=FancyArrowPatch(tail,head,transform=ax.transData,arrowstyle="->",mutation_scale=STREAM_ARROW_SCALE,
                                  color=color,linewidth=.35,fill=False,shrinkA=0,shrinkB=0,zorder=6,
                                  clip_on=True,gid="stream-direction-arrow")
             ax.add_patch(arrow)
@@ -616,20 +639,22 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
             u=RegularGridInterpolator((arrays["latitude"],arrays["longitude"]),arrays[f"wind_u_{level}"],bounds_error=False,fill_value=np.nan)(points)
             v=RegularGridInterpolator((arrays["latitude"],arrays["longitude"]),arrays[f"wind_v_{level}"],bounds_error=False,fill_value=np.nan)(points)
             ru,rv=projection.transform_vectors(plate,geographic[:,:,0],geographic[:,:,1],u,v)
+            # The Asia map packs a larger area into a similar frame; KMA draws more lines there.
+            density=STREAM_DENSITY["hkor" if korea else "asia"]
             if FAST_STREAMLINES:
                 # Same trajectories as cartopy's GeoAxes.streamplot: regrid to the density grid over
                 # the map extent exactly as cartopy does, then integrate every seed at once.
-                gx,gy,gu,gv=regrid_vectors(x,y,ru,rv,[int(30*1.35)]*2,ax.get_extent(projection))
+                gx,gy,gu,gv=regrid_vectors(x,y,ru,rv,[int(30*density)]*2,ax.get_extent(projection))
                 paths=fast_streamlines(gx,gy,np.ma.filled(np.ma.masked_invalid(gu),np.nan),
                                        np.ma.filled(np.ma.masked_invalid(gv),np.nan),
-                                       density=1.35,minlength=.08,maxlength=8)
+                                       density=density,minlength=.08,maxlength=8)
                 lines=LineCollection(paths,colors="#0000ff",linewidths=.28,zorder=6,transform=ax.transData)
                 ax.add_collection(lines,autolim=False)
                 lines.set_gid("streamlines")
                 stream_direction_arrows(ax,paths)
                 return
             existing={id(patch) for patch in ax.patches}
-            stream=ax.streamplot(x,y,ru,rv,density=1.35,color="#0000ff",linewidth=.28,arrowsize=.65,zorder=6,
+            stream=ax.streamplot(x,y,ru,rv,density=density,color="#0000ff",linewidth=.28,arrowsize=.65,zorder=6,
                                  broken_streamlines=False,minlength=.08,maxlength=8)
             stream.lines.set_gid("streamlines")
             for patch in list(ax.patches):
