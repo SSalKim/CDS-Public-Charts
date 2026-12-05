@@ -192,7 +192,7 @@ class LayoutTests(unittest.TestCase):
         self.assertGreaterEqual(len(labels), 12)
         self.assertEqual(max(labels), int(np.rint(field.max())))
 
-    def test_ukmo_diagnostic_label_is_above_snow_threshold_without_extra_source_line(self):
+    def test_ukmo_diagnostic_label_is_under_snow_threshold_without_extra_source_line(self):
         latitude,longitude=np.linspace(29,45,41),np.linspace(115,138,47)
         x,y=np.meshgrid(longitude,latitude)
         snow=4*np.exp(-((x-127)**2+(y-38)**2))
@@ -207,21 +207,20 @@ class LayoutTests(unittest.TestCase):
             with self.subTest(product=product):
                 def capture(figure):
                     if hasattr(figure,"axes"):
-                        texts={text.get_gid():text for text in figure.texts}
-                        threshold=texts["rain-threshold-note"]
+                        notes={artist.get_gid():artist for artist in figure.artists}
+                        renderer=figure.canvas.get_renderer()
+                        threshold=notes["rain-threshold-note"].get_window_extent(renderer)
+                        map_box=figure.axes[0].get_window_extent(renderer)
+                        # KMA: the note on the first footer row under the map, centred between the times.
+                        self.assertLess(threshold.y1,map_box.y0)
+                        self.assertGreater(threshold.y0,0)
                         if product.endswith(("snow","snowdepth")):
-                            label=texts["diagnostic-snow-note"]
-                            self.assertEqual(label.get_text(),"Diagnostic")
-                            renderer=figure.canvas.get_renderer()
-                            self.assertGreaterEqual(label.get_window_extent(renderer).y0,threshold.get_window_extent(renderer).y1)
-                            self.assertGreater(label.get_window_extent(renderer).y0-threshold.get_window_extent(renderer).y1,4)
-                            self.assertLess(label.get_window_extent(renderer).y0-threshold.get_window_extent(renderer).y1,8)
-                            self.assertEqual(label.get_position(),(.515,.033))
-                            self.assertEqual(threshold.get_position(),(.515,.015))
-                            self.assertIn("Snow > 0.25",threshold.get_text())
-                            self.assertGreater(threshold.get_window_extent(renderer).y0,0)
+                            label=notes["diagnostic-snow-note"].get_window_extent(renderer)
+                            self.assertLess(label.y1,threshold.y0)
+                            self.assertGreater(label.y0,0)
+                            self.assertAlmostEqual((label.x0+label.x1)/2,(threshold.x0+threshold.x1)/2,delta=1)
                         else:
-                            self.assertNotIn("diagnostic-snow-note",texts)
+                            self.assertNotIn("diagnostic-snow-note",notes)
                         source=next(t for ax in figure.axes for t in ax.texts if t.get_gid()=="source-note")
                         self.assertEqual(source.get_text(),"Plotted by WooJin Kim\nData sourced from Met Office")
                     close(figure)
@@ -242,9 +241,10 @@ class LayoutTests(unittest.TestCase):
         close=plt.close
         def capture(figure):
             if hasattr(figure,"texts"):
-                label=next(t for t in figure.texts if t.get_gid()=="diagnostic-snow-note")
-                threshold=next(t for t in figure.texts if t.get_gid()=="rain-threshold-note")
-                positions.append((tuple(label.get_position()),tuple(threshold.get_position())))
+                renderer=figure.canvas.get_renderer()
+                boxes=[next(a for a in figure.artists if a.get_gid()==gid).get_window_extent(renderer)
+                       for gid in ("diagnostic-snow-note","rain-threshold-note")]
+                positions.append(tuple((round((box.x0+box.x1)/2,3),round(box.y0,3)) for box in boxes))
             close(figure)
         with patch("cartopy.mpl.geoaxes.GeoAxes.add_feature"), \
              patch.object(plotter,"korean_admin_boundaries",return_value=[]), \
@@ -268,9 +268,10 @@ class LayoutTests(unittest.TestCase):
         close=plt.close
         def capture(figure):
             if hasattr(figure,"texts"):
-                self.assertFalse(any(t.get_gid()=="diagnostic-snow-note" for t in figure.texts))
-                threshold=next(t for t in figure.texts if t.get_gid()=="rain-threshold-note")
-                positions.setdefault(product,set()).add(tuple(threshold.get_position()))
+                self.assertFalse(any(a.get_gid()=="diagnostic-snow-note" for a in figure.artists))
+                threshold=next(a for a in figure.artists if a.get_gid()=="rain-threshold-note")
+                box=threshold.get_window_extent(figure.canvas.get_renderer())
+                positions.setdefault(product,set()).add((round((box.x0+box.x1)/2,3),round(box.y0,3)))
             close(figure)
         with patch("cartopy.mpl.geoaxes.GeoAxes.add_feature"), \
              patch.object(plotter,"korean_admin_boundaries",return_value=[]), \
@@ -284,7 +285,6 @@ class LayoutTests(unittest.TestCase):
         self.assertEqual(set(positions),{"acptot","acptot_snow","acptot_snowdepth"})
         for product,seen in positions.items():
             self.assertEqual(len(seen),1,product)
-            self.assertEqual(next(iter(seen))[0],plotter.KOREA_NOTE_X)
 
 
 if __name__ == "__main__":

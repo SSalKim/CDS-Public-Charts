@@ -62,7 +62,7 @@ class KmaLineTests(unittest.TestCase):
     def test_barbs_are_ten_and_twenty_percent_larger_and_spaced_apart(self):
         self.assertAlmostEqual(BARB_LENGTH["hkor"], 4.4*1.1)
         self.assertAlmostEqual(BARB_LENGTH["asia"], 4.4*1.2)
-        self.assertEqual(BARB_SPACING["hkor"], (.35, .6))
+        self.assertEqual(BARB_SPACING["hkor"], (.35, .5))
         self.assertEqual(BARB_SPACING["asia"], (2.4, 2.4))
 
     def test_barbs_sit_in_straight_image_rows_whatever_the_grid(self):

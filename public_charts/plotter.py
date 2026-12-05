@@ -16,7 +16,7 @@ from matplotlib.colors import ListedColormap, BoundaryNorm
 from matplotlib.cm import ScalarMappable
 from matplotlib.font_manager import FontProperties, findfont, get_font
 from matplotlib.path import Path as MplPath
-from matplotlib.textpath import TextPath, TextToPath
+from matplotlib.textpath import TextPath, TextToPath, text_to_path
 from matplotlib.patches import PathPatch,FancyArrowPatch
 from matplotlib.transforms import Affine2D
 from matplotlib.collections import LineCollection
@@ -39,9 +39,9 @@ from .chart_style import (map_spec, heading_style, source_note_alpha, STYLE_VERS
                          stream_isotach_levels,stream_isotach_bold_levels,stream_shading,WIND_EXTREMA_COLORS,STREAM_DENSITY,
                          KMA_RED,KMA_BLUE,KMA_BLACK,KMA_GRAY,KMA_WET_BULB,KMA_SNOW_HATCH,LINE_THIN,LINE_THICK,
                          VORT_LEVELS,VORT_COLORS,VORT_OVER,VORT_LINE_COLOR,vorticity_smoothing_km,VORT_LABEL_SPACING,
-                         BARB_SPACING,ISOBAR_THIN_ASIA,LABEL_MIN_LENGTH,
-                         PUBLIC_PROFILE, PUBLIC_IMAGE_SIZES, PUBLIC_IMAGE_TRIM, PUBLIC_RAIN_LEVELS, PUBLIC_RAIN_COLORS,
-                         PUBLIC_MAP_AXES, precipitation_edge_levels,precipitation_threshold,
+                         BARB_SPACING,ISOBAR_THIN_ASIA,LABEL_MIN_LENGTH,GRID_WIDTH,GRID_COLOR,GRID_DASHES,
+                         PUBLIC_PROFILE, PUBLIC_RAIN_LEVELS, PUBLIC_RAIN_COLORS,
+                         kim_layout, KIM_TYPE, KMA_SERIF, KMA_SANS, precipitation_edge_levels,precipitation_threshold,
                          PUBLIC_SNOW_LEVELS,PUBLIC_SNOW_COLORS,PUBLIC_SNOW_OVER,SNOW_THRESHOLD,WINTER_HATCH_COLOR)
 from .dates import parse_cycle
 from .policy import WINTER_REGION_CUTOVER, kma_style, model_smoothing
@@ -102,6 +102,75 @@ def draw_time_footer(figure,pos,init,hour,size,*,public,korea):
                                 ha="center",gid=f"{key}-{suffix}")
                 x+=width+gap
     return blocks
+
+
+def kma_text(figure,canvas,text,style,family,*,baseline,color,gid,x=None,right=None,center=None,origin=None,
+             limit=None,weight="normal"):
+    """Glyph outlines at KMA's canvas-pixel position: x is the ink's left edge, right its right edge,
+    center its middle, origin the pen position (for columns). style["yscale"] (default 1) flattens the glyphs.
+
+    The glyphs are condensed by style["xscale"] (further, if the ink would be wider than limit pixels),
+    never shrunk in height. Returns the ink's (left, right) edges and the horizontal scale used."""
+    glyphs=TextPath((0,0),text,size=style["size"],prop=FontProperties(family=family,weight=weight))
+    bounds=glyphs.get_extents()
+    xscale=style["xscale"]
+    if limit is not None and bounds.width*xscale>limit:
+        xscale=limit/bounds.width
+    ink_left=(x if x is not None else right-bounds.width*xscale if right is not None
+              else origin+bounds.x0*xscale if origin is not None else center-bounds.width*xscale/2)
+    width,height=canvas
+    transform=(Affine2D().scale(xscale/width,style.get("yscale",1.)/height)
+               .translate((ink_left-bounds.x0*xscale)/width,(height-baseline)/height)+figure.transFigure)
+    figure.add_artist(PathPatch(glyphs,transform=transform,facecolor=color,edgecolor="none",linewidth=0,
+                                gid=gid,label=text,clip_on=False))
+    return ink_left,ink_left+bounds.width*xscale,xscale
+
+
+MONTHS=("JAN","FEB","MAR","APR","MAY","JUN","JUL","AUG","SEP","OCT","NOV","DEC")
+
+
+def kma_time_footer(figure,canvas,style,init,hour):
+    """KMA's two-row footer: 'VALID: 12UTC 05 DEC 2026(+ 012h)' over its KST time on the left,
+    'TIME: 00UTC 05 DEC 2026' over its KST time right-aligned to the map's right edge.
+
+    Like a table: each token is centred in a column as wide as its widest possible value (any hour,
+    day, month, UTC or KST), so nothing moves from one forecast hour or date to the next.
+    Returns the column left edges, in canvas pixels, by block."""
+    footer=style["footer"]
+    prop=FontProperties(family=KMA_SANS,size=footer["size"])
+    def advance(text):
+        return text_to_path.get_text_width_height_descent(text,prop,False)[0]*footer["xscale"]
+    widths={"time":max(advance("00UTC"),advance("00KST")),"day":advance("00"),
+            "month":max(advance(month) for month in MONTHS),"year":advance("0000"),"lead":advance("(+ 000h)")}
+    space=advance(" ")
+    def tokens(date,zone):
+        return {"time":f"{date:%H}{zone}","day":f"{date:%d}","month":MONTHS[date.month-1],"year":f"{date:%Y}"}
+    def columns(names,start):
+        lefts={}
+        for name in names:
+            lefts[name]=start
+            # The lead is written straight after the year, "2026(+ 012h)", as KMA's.
+            start+=widths[name]+(0 if name=="year" and "lead" in names else space)
+        return lefts
+    valid=init+timedelta(hours=hour)
+    top,bottom=footer["baselines"]
+    lead=f"(+ {hour:03}h)"
+    left_names=("time","day","month","year","lead")
+    right_names=("time","day","month","year")
+    left=columns(left_names,footer["date_x"]-1)
+    total=sum(widths[name] for name in right_names)+space*(len(right_names)-1)
+    right=columns(right_names,footer["right"]+1-total)
+    kma_text(figure,canvas,"VALID:",footer,KMA_SANS,x=footer["x"],baseline=top,color="red",gid="valid-prefix")
+    kma_text(figure,canvas,"TIME:",footer,KMA_SANS,origin=right["time"]-space-advance("TIME:"),baseline=top,
+             color="red",gid="init-prefix")
+    for lefts,date,rows in ((left,valid,(("UTC",top,"red","valid-utc"),("KST",bottom,"black","valid-kst"))),
+                            (right,init,(("UTC",top,"red","init-utc"),("KST",bottom,"black","init-kst")))):
+        for zone,baseline,color,gid in rows:
+            values={**tokens(date+timedelta(hours=9*(zone=="KST")),zone),"lead":lead}
+            for name,start in lefts.items():
+                kma_text(figure,canvas,values[name],footer,KMA_SANS,origin=start+(widths[name]-advance(values[name]))/2,
+                         baseline=baseline,color=color,gid=gid)
+    return {"valid":left,"init":right}
 
 
 @lru_cache(maxsize=1)
@@ -427,7 +496,7 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
            precipitation_field="total_precipitation_3h", source_note=None,
            pressure_only=False, upper_level_override=None, physical_barb_spacing=False,
            profile=None, model_id=None, field_masks=None,contour_filter=None,diagnostic_snowfall=False,
-           diagnostic_label=None,return_frame=False):
+           diagnostic_label=None,return_frame=False,panel=False):
     started = time.perf_counter()
     xx, yy = np.meshgrid(arrays["longitude"], arrays["latitude"])
     plate = ccrs.PlateCarree()
@@ -442,13 +511,30 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
     kma_drawing = public and kma_style(cycle)
     figure = None
     try:
-        figure = plt.figure(figsize=spec["figsize"], dpi=160)
+        # Public charts are drawn on KMA's KIM canvas for this product, the map inside KMA's frame.
+        layout = kim_layout(domain, product, panel) if public else None
+        if layout:
+            canvas = layout["canvas"]
+            # Drawn at 160 dpi on a whole number of pixels, then resampled to the canvas, so figure
+            # fractions land on the same canvas pixels (a fractional size put the frame 0.6 px off).
+            figure = plt.figure(figsize=tuple(round(size*160/layout["dpi"])/160 for size in canvas), dpi=160)
+            left, top, right, bottom = layout["frame"]
+            map_axes = (left/canvas[0], 1-bottom/canvas[1], (right-left)/canvas[0], (bottom-top)/canvas[1])
+        else:
+            figure = plt.figure(figsize=spec["figsize"], dpi=160)
+            map_axes = spec["axes"]
         globe = ccrs.Globe(ellipse=None, semimajor_axis=spec["radius"], semiminor_axis=spec["radius"]) if "radius" in spec else None
         projection = ccrs.LambertConformal(central_longitude=spec["center"][0], central_latitude=spec["center"][1],
                                          standard_parallels=spec["parallels"], globe=globe)
-        ax = figure.add_axes(PUBLIC_MAP_AXES.get(domain,spec["axes"]) if public else spec["axes"], projection=projection)
+        ax = figure.add_axes(map_axes, projection=projection)
         ax.set_xlim(*spec["xlim"])
         ax.set_ylim(*spec["ylim"])
+        if layout:
+            # KMA's maps are not quite equal-aspect; the extent fills KMA's frame exactly.
+            ax.set_aspect("auto")
+            for spine in ax.spines.values():
+                # Unsnapped, the frame line stays centred on KMA's frame (snapping moved it ~0.3 px).
+                spine.set_snap(False)
         # KMA: 1 px black coasts and borders on the Korea map, 2 px gray ones on the Asia map.
         coast = (KMA_BLACK if korea else KMA_GRAY) if public else ("#252525" if korea else "#666666")
         coast_width = (.5 if korea else .9) if public else .5
@@ -460,19 +546,30 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
                                          edgecolor=KMA_BLACK if public else "#666666",facecolor="none",
                                          linewidth=.45 if public else .35,zorder=4.2)
             boundaries.set_gid("korean-admin-boundaries")
-        grid = ax.gridlines(crs=plate, draw_labels=True, linewidth=.35, color="#777777",
-                           linestyle=(0, (2, 4)), x_inline=False, y_inline=False)
+        # KMA: 1 px mid-gray dashes about 3 px on, 2.5 px off; the old .35 pt dots were barely visible.
+        # KMA labels longitudes on the top and bottom edges and latitudes on the sides only; a parallel
+        # leaving through the top edge (60N on the Asia map) is not labelled there.
+        sides = {"top": "x", "bottom": "x", "left": "y", "right": "y"} if public else True
+        grid = ax.gridlines(crs=plate, draw_labels=sides, linewidth=GRID_WIDTH if public else .35,
+                           color=GRID_COLOR if public else "#777777",
+                           linestyle=GRID_DASHES if public else (0, (2, 4)), x_inline=False, y_inline=False)
         grid.xlocator = FixedLocator(np.arange(30, 211, 5 if korea else 10))
         grid.ylocator = FixedLocator(np.arange(-20, 91, 5 if korea else 10))
         grid.xlabel_style = grid.ylabel_style = {"size": fs(5.4), "color": "#555555"}
-        grid.top_labels = grid.right_labels = True
+        if not public:
+            grid.top_labels = grid.right_labels = True
         grid.rotate_labels = False
         grid.xpadding = grid.ypadding = -3
         # Only the map's final position is needed here (for the colour bar); a full draw of the
         # map, features and grid labels cost about 0.15 s per Asia chart and gave the same position.
         ax.apply_aspect()
         pos = ax.get_position()
-        cax = figure.add_axes([pos.x1 + (.004 if public and korea else .012), pos.y0, .013, pos.height])
+        if layout:
+            bar_left, bar_top, bar_right, bar_bottom = layout["bar"]
+            cax = figure.add_axes([bar_left/canvas[0], 1-bar_bottom/canvas[1], (bar_right-bar_left)/canvas[0],
+                                   (bar_bottom-bar_top)/canvas[1]])
+        else:
+            cax = figure.add_axes([pos.x1 + .012, pos.y0, .013, pos.height])
         if public and model_smoothing(cycle):
             sigma = contour_sigma(arrays["latitude"], arrays["longitude"], CONTOUR_SMOOTH_KM[domain], spec["center"][1])
         else:
@@ -641,7 +738,15 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
             legend=fill if colorbar_levels is None else ScalarMappable(norm=BoundaryNorm(colorbar_levels,cmap.N),cmap=cmap)
             bar = figure.colorbar(legend, cax=cax, ticks=levels if colorbar_levels is None else colorbar_levels,
                                  format="%g", extend="max",extendrect=True, extendfrac=colorbar_extendfrac)
-            bar.ax.tick_params(labelsize=fs(7), length=0, pad=3)
+            if layout:
+                # KMA: bold serif numbers 10 px tall, 3 px right of the bar.
+                type_style=KIM_TYPE["panel" if panel else domain]
+                bar.ax.tick_params(length=0, pad=3*72/layout["dpi"])
+                for tick in bar.ax.get_yticklabels():
+                    tick.set_fontproperties(FontProperties(family=KMA_SERIF, weight="bold",
+                                                           size=type_style["bar"]*72/layout["dpi"]))
+            else:
+                bar.ax.tick_params(labelsize=fs(7), length=0, pad=3)
             bar.outline.set_linewidth(.4)
             return fill
 
@@ -1239,41 +1344,69 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
             title=product_title(product,domain,hour,precipitation_hours,
                                 upper=upper_level_override or upper_level(cycle),
                                 has_omega="vertical_velocity_700" in arrays,pressure_only=pressure_only)
-        title_y = pos.y1 + .005
-        typography = heading_style(domain, cycle, profile)
-        heading=figure.text(pos.x0,title_y,title,size=typography["title"],weight="bold",family="DejaVu Serif",va="bottom")
-        model_text=figure.text(pos.x0 if korea else pos.x1,title_y+(.024 if korea and public else .020 if korea else 0),model_name,size=typography["model"],
-                               color="#0000ff",ha="left" if korea else "right",weight="bold",family="DejaVu Serif",va="bottom")
-        heading.set_gid("product-title")
-        model_text.set_gid("model-title")
-        title_scale=1.
-        if public:
-            model_box=model_text.get_window_extent(figure.canvas.get_renderer())
-            if typography["width_scale"] < 1.:
-                fit_heading(figure,model_text,pos.x1,width_scale=typography["width_scale"],
-                            baseline_reference="NCEP GFS (C768 L127)")
-                model_box=figure.artists[-1].get_window_extent(figure.canvas.get_renderer())
-            right=pos.x1 if korea else model_box.x0/figure.bbox.width-.005
-            title_scale=fit_heading(figure,heading,right,tracking=typography["tracking"],width_scale=typography["width_scale"])
         init = parse_cycle(cycle)
-        size = fs(7.5 if korea else 9)
-        draw_time_footer(figure,pos,init,hour,size,public=public,korea=korea)
-        if footer:
-            note_x=(pos.x0+pos.x1)/2
-            if public and korea:
-                # Date tokens have proportional widths; notes that followed the gap between them
-                # moved by a pixel from one forecast hour to the next.
-                note_x=KOREA_NOTE_X
-            note_y=pos.y0-(.019 if public else .010)
-            if diagnostic_label and product in snow_products:
+        title_scale=1.
+        if layout:
+            type_style=KIM_TYPE["panel" if panel else domain]
+            if korea:
+                kma_text(figure,canvas,model_name,type_style["model"],KMA_SERIF,weight="bold",x=type_style["model"]["x"],
+                         baseline=type_style["model"]["baseline"],color="#0000ff",gid="model-title",
+                         limit=canvas[0]-2*type_style["model"]["x"])
+                title_limit=canvas[0]-2*type_style["title"]["x"]
+            else:
+                model_left,_,_=kma_text(figure,canvas,model_name,type_style["model"],KMA_SERIF,weight="bold",
+                                        right=type_style["model"]["right"],baseline=type_style["model"]["baseline"],
+                                        color="#0000ff",gid="model-title")
+                title_limit=model_left-10-type_style["title"]["x"]
+            _,_,title_xscale=kma_text(figure,canvas,title,type_style["title"],KMA_SERIF,weight="bold",
+                                      x=type_style["title"]["x"],baseline=type_style["title"]["baseline"],
+                                      color="black",gid="product-title",limit=title_limit)
+            title_scale=title_xscale/type_style["title"]["xscale"]
+            kma_time_footer(figure,canvas,type_style,init,hour)
+            if footer:
+                # KMA: the threshold note in navy bold serif on the first footer row, between the times;
+                # a diagnostic label sits under it on the second row. Fixed in pixels, whatever the dates.
+                note=type_style["note"]
+                top_row=type_style["footer"]["baselines"][0]
+                kma_text(figure,canvas,footer,note,KMA_SERIF,weight="bold",center=note["x"],baseline=top_row,
+                         color="navy",gid="rain-threshold-note")
+                if diagnostic_label and product in snow_products:
+                    kma_text(figure,canvas,diagnostic_label,note,KMA_SERIF,weight="bold",center=note["x"],
+                             baseline=top_row+note["line"],color="navy",gid="diagnostic-snow-note")
+        else:
+            title_y = pos.y1 + .005
+            typography = heading_style(domain, cycle, profile)
+            heading=figure.text(pos.x0,title_y,title,size=typography["title"],weight="bold",family="DejaVu Serif",va="bottom")
+            model_text=figure.text(pos.x0 if korea else pos.x1,title_y+(.024 if korea and public else .020 if korea else 0),model_name,size=typography["model"],
+                                   color="#0000ff",ha="left" if korea else "right",weight="bold",family="DejaVu Serif",va="bottom")
+            heading.set_gid("product-title")
+            model_text.set_gid("model-title")
+            if public:
+                model_box=model_text.get_window_extent(figure.canvas.get_renderer())
+                if typography["width_scale"] < 1.:
+                    fit_heading(figure,model_text,pos.x1,width_scale=typography["width_scale"],
+                                baseline_reference="NCEP GFS (C768 L127)")
+                    model_box=figure.artists[-1].get_window_extent(figure.canvas.get_renderer())
+                right=pos.x1 if korea else model_box.x0/figure.bbox.width-.005
+                title_scale=fit_heading(figure,heading,right,tracking=typography["tracking"],width_scale=typography["width_scale"])
+            size = fs(7.5 if korea else 9)
+            draw_time_footer(figure,pos,init,hour,size,public=public,korea=korea)
+            if footer:
+                note_x=(pos.x0+pos.x1)/2
                 if public and korea:
-                    label_x,label_y=KOREA_NOTE_X,.033
-                    note_y=.015
-                else:
-                    label_x,label_y=note_x,note_y
-                    note_y-=.015
-                figure.text(label_x,label_y,diagnostic_label,size=fs(5.5 if korea else 7),color="navy",ha="center",gid="diagnostic-snow-note")
-            figure.text(note_x,note_y,footer,size=fs(5.5 if korea else 7),color="navy",ha="center",gid="rain-threshold-note")
+                    # Date tokens have proportional widths; notes that followed the gap between them
+                    # moved by a pixel from one forecast hour to the next.
+                    note_x=KOREA_NOTE_X
+                note_y=pos.y0-(.019 if public else .010)
+                if diagnostic_label and product in snow_products:
+                    if public and korea:
+                        label_x,label_y=KOREA_NOTE_X,.033
+                        note_y=.015
+                    else:
+                        label_x,label_y=note_x,note_y
+                        note_y-=.015
+                    figure.text(label_x,label_y,diagnostic_label,size=fs(5.5 if korea else 7),color="navy",ha="center",gid="diagnostic-snow-note")
+                figure.text(note_x,note_y,footer,size=fs(5.5 if korea else 7),color="navy",ha="center",gid="rain-threshold-note")
         if source_note:
             note_y=.008 if korea else .012
             source_note="Plotted by WooJin Kim\n"+source_note.replace("Data Sourced from","Data sourced from",1)
@@ -1287,11 +1420,8 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
         figure.set_dpi(160)
         figure.canvas.draw()
         frame=Image.fromarray(np.asarray(figure.canvas.buffer_rgba())).convert("RGB")
-        if profile==PUBLIC_PROFILE:
-            frame=frame.resize(PUBLIC_IMAGE_SIZES[domain],Image.Resampling.LANCZOS)
-            if domain in PUBLIC_IMAGE_TRIM:
-                left,top,right,bottom=PUBLIC_IMAGE_TRIM[domain]
-                frame=frame.crop((left,top,frame.width-right,frame.height-bottom))
+        if layout:
+            frame=frame.resize(canvas,Image.Resampling.LANCZOS)
         if return_frame:
             return frame
         target = Path(target)
