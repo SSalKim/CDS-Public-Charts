@@ -71,12 +71,13 @@ class DrawingOrderAndSparseCentreTests(unittest.TestCase):
 
     def test_isotherms_are_drawn_below_height_contours(self):
         calls, _ = self.render("gph500", "hkor", upper_fields(), NEW)
-        heights = [z for color, z in calls if color == "#0000ff"]
-        temperatures = [z for color, z in calls if color == "red"]
+        from public_charts.chart_style import KMA_BLUE, KMA_RED
+        heights = [z for color, z in calls if color == KMA_BLUE]
+        temperatures = [z for color, z in calls if color == KMA_RED]
         self.assertTrue(heights and temperatures)
         self.assertLess(max(temperatures), min(heights))
         legacy, _ = self.render("gph500", "hkor", upper_fields(), OLD)
-        self.assertEqual({z for color, z in legacy if color == "red"}, {5})
+        self.assertEqual({z for color, z in legacy if color == KMA_RED}, {5})
 
     def test_korea_isotherm_numbers_every_two_degrees(self):
         from public_charts import plotter

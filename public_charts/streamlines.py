@@ -121,8 +121,12 @@ def _integrate(x0, y0, u, v, speed, maxds, maxlength, sign):
     return points, stotal, visited
 
 
-def streamlines(x, y, u, v, *, density=1.0, minlength=.1, maxlength=4.0):
-    """Return trajectories as (n, 2) arrays in data coordinates, in matplotlib's seed order."""
+def streamlines(x, y, u, v, *, density=1.0, minlength=.1, maxlength=4.0, step_scale=1.0):
+    """Return trajectories as (n, 2) arrays in data coordinates, in matplotlib's seed order.
+
+    step_scale < 1 shortens matplotlib's longest integration step, so curves get more vertices
+    and are drawn as smooth arcs instead of visible polygon corners; 1 reproduces matplotlib.
+    """
     x, y = np.asarray(x, float), np.asarray(y, float)
     if x.ndim == 2:  # meshgrid input, as matplotlib's Grid accepts
         x, y = x[0], y[:, 0]
@@ -132,7 +136,7 @@ def streamlines(x, y, u, v, *, density=1.0, minlength=.1, maxlength=4.0):
     mask_ny, mask_nx = (30 * np.broadcast_to(density, 2)).astype(int)[::-1]
     gu, gv = u / dx, v / dy
     speed = np.hypot(gu / (nx - 1), gv / (ny - 1))
-    maxds = min(1. / mask_nx, 1. / mask_ny, .1)
+    maxds = min(1. / mask_nx, 1. / mask_ny, .1) * step_scale
     half = maxlength / 2.
     order = _seed_order(mask_ny, mask_nx)
     # Same floating-point path as matplotlib's DomainMap, including its edge seeds that land a
