@@ -257,6 +257,41 @@ class QueueTests(unittest.TestCase):
         self.assertEqual(queue.next(set()),target("gfs",0))
         self.assertEqual(queue.next(set()),target("aifs",12))
 
+    def test_the_measurably_faster_pool_takes_the_front_of_a_tail_model(self):
+        queue=LeadQueue([target("aifs",h) for h in [*range(0,97,6),*range(108,241,12)]],set(),100)
+        queue.tail_models=frozenset({"aifs"})
+        clock=[1000.]
+        def lead(remote,seconds):
+            with patch("public_charts.parallel.time.monotonic",lambda:clock[0]):
+                item=queue.next(set(),remote=remote)
+                clock[0]+=seconds
+                queue.finished(item,None)
+            return item["hour"]
+        self.assertEqual([lead(False,300),lead(True,100)],[240,0])
+        for _ in range(2):
+            lead(False,300)
+            lead(True,100)
+        self.assertEqual(queue.front_pools(),{"aifs":"remote"})
+        # The runner turns clearly faster: after enough leads it takes the front, the helper the tail.
+        for _ in range(6):
+            lead(False,60)
+        self.assertEqual(queue.front_pools(),{"aifs":"local"})
+        self.assertEqual(queue.lead_time_medians("aifs"),{"local_median_seconds":60,"remote_median_seconds":100})
+        self.assertEqual(lead(False,60),18)
+        self.assertEqual(lead(True,100),132)
+        # A small edge does not swing it back; a clear one does.
+        for _ in range(3):
+            lead(True,55)
+        self.assertEqual(queue.front_pools(),{"aifs":"local"})
+        for _ in range(3):
+            lead(True,20)
+        self.assertEqual(queue.front_pools(),{"aifs":"remote"})
+        # Failed or returned leads do not count.
+        with patch("public_charts.parallel.time.monotonic",lambda:clock[0]):
+            item=queue.next(set())
+            queue.reclaim(item)
+        self.assertNotIn(("aifs",CYCLE,item["hour"]),queue.claimed_at)
+
     def test_plan_refresh_keeps_the_model_rotation(self):
         targets=[target(model,h) for model in ("aifs","gfs","cmc") for h in (0,6,12)]
         queue=LeadQueue(targets,set(),10)

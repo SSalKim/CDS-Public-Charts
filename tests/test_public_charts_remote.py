@@ -418,6 +418,16 @@ class HelperModelTests(unittest.TestCase):
         broker.close()
         self.assertEqual(self.queue.tail_models,frozenset())
 
+    def test_a_faster_runner_takes_the_front_and_the_change_is_reported(self):
+        broker = self.broker([target("aifs",h) for h in (0,6,12,18)],models={"aifs"})
+        self.queue.lead_seconds = {"local":{"aifs":[60,70,80]},"remote":{"aifs":[300,280,320]}}
+        self.heartbeat(broker,capacity=1)
+        self.assertIn({"event":"lead_front_pool_changed","model":"aifs","front":"local",
+                       "local_median_seconds":70,"remote_median_seconds":300},self.events)
+        self.assertEqual([lease["target"]["hour"] for lease in broker.leases.values()],[18])
+        self.assertEqual(self.queue.next(set()),target("aifs",0))
+        broker.close()
+
     def test_hosted_helper_model_configuration(self):
         from public_charts.remote import helper_model_config
         self.assertEqual(helper_model_config("laptop",{"HOSTED_HELPER_MODELS":"aifs"}),(None,frozenset()))
