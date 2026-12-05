@@ -38,7 +38,7 @@ from .chart_style import (map_spec, heading_style, source_note_alpha, STYLE_VERS
                          kma_center_rule, kma_numeric_rule,
                          stream_isotach_levels,stream_isotach_bold_levels,stream_shading,WIND_EXTREMA_COLORS,STREAM_DENSITY,
                          KMA_RED,KMA_BLUE,KMA_BLACK,KMA_GRAY,KMA_WET_BULB,KMA_SNOW_HATCH,LINE_THIN,LINE_THICK,
-                         VORT_LEVELS,VORT_COLORS,VORT_OVER,VORT_LINE_COLOR,VORT_SMOOTH_KM,VORT_LABEL_SPACING,
+                         VORT_LEVELS,VORT_COLORS,VORT_OVER,VORT_LINE_COLOR,vorticity_smoothing_km,VORT_LABEL_SPACING,
                          BARB_SPACING,ISOBAR_THIN_ASIA,LABEL_MIN_LENGTH,
                          PUBLIC_PROFILE, PUBLIC_IMAGE_SIZES, PUBLIC_IMAGE_TRIM, PUBLIC_RAIN_LEVELS, PUBLIC_RAIN_COLORS,
                          PUBLIC_MAP_AXES, precipitation_edge_levels,precipitation_threshold,
@@ -1183,7 +1183,7 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
             valid_mask=field_masks.get(level)
             if level == 500:
                 vort_valid=binary_erosion(valid_mask) if valid_mask is not None else None
-                vort_km = VORT_SMOOTH_KM[domain]
+                vort_km = vorticity_smoothing_km(domain, model_id) if public and model_smoothing(cycle) else None
                 vort_sigma = sigma if vort_km is None else contour_sigma(arrays["latitude"], arrays["longitude"], vort_km, spec["center"][1])
                 vort = smooth_valid(relative_vorticity(arrays),vort_sigma,vort_valid)
                 filled(vort, VORT_LEVELS, VORT_COLORS, VORT_OVER,vort_valid)

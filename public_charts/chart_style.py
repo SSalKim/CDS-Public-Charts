@@ -119,8 +119,15 @@ VORT_COLORS = ("#ffff9b", "#fff18f", "#ffe181", "#ffd166", "#ffb34c",
                "#ff994c", "#ff814c", "#f36634", "#e9321a", "#cd0000")
 VORT_OVER = "#cd0000"
 VORT_LINE_COLOR = KMA_BLACK
-# Extra smoothing (km) of the vorticity field per map; None uses the contour smoothing.
-VORT_SMOOTH_KM = {"hkor": None, "asia": None}
+# Smoothing (km) of the vorticity field per map; None uses the contour smoothing (20 km on Korea,
+# which already matches KMA's Korea charts). On the Asia map KMA's UM chart matches about 60 km on
+# every 0.25-degree model; AIFS is natively about twice as smooth and reaches the same look at 40 km.
+VORT_SMOOTH_KM = {"hkor": None, "asia": 60.}
+VORT_SMOOTH_KM_BY_MODEL = {"aifs": {"asia": 40.}}
+
+
+def vorticity_smoothing_km(domain, model_id=None):
+    return VORT_SMOOTH_KM_BY_MODEL.get(model_id, {}).get(domain, VORT_SMOOTH_KM[domain])
 # Minimum distance in pixels between two vorticity line labels.
 VORT_LABEL_SPACING = {"hkor": 70, "asia": 120}
 # Wind-speed extrema on stream charts: maxima red, minima blue, as on KMA charts.

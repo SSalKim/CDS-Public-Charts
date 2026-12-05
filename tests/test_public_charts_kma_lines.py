@@ -11,7 +11,7 @@ from matplotlib.colors import to_hex
 from public_charts import plotter, producer
 from public_charts.chart_style import (BARB_LENGTH, BARB_SPACING, LABEL_MIN_LENGTH, ISOBAR_THIN_ASIA, KMA_BLACK, KMA_BLUE, KMA_RED,
                                        LINE_THICK, LINE_THIN, PUBLIC_PROFILE, VORT_COLORS, VORT_LABEL_SPACING,
-                                       VORT_LEVELS, surface_steps)
+                                       VORT_LEVELS, surface_steps, vorticity_smoothing_km)
 
 
 def render(product, domain, **options):
@@ -87,6 +87,20 @@ class KmaLineTests(unittest.TestCase):
             point = ax.transData.transform(text.get_position())
             host = min(segments, key=lambda segment: np.min(np.hypot(*(segment-point).T)))
             self.assertGreaterEqual(np.sum(np.hypot(*np.diff(host, axis=0).T)), LABEL_MIN_LENGTH["hkor"]-30)
+
+    def test_asia_vorticity_is_smoothed_like_kmas_um_chart(self):
+        self.assertEqual(vorticity_smoothing_km("asia", "gfs"), 60)
+        self.assertEqual(vorticity_smoothing_km("asia", "ukmo"), 60)
+        self.assertEqual(vorticity_smoothing_km("asia", "aifs"), 40)
+        self.assertIsNone(vorticity_smoothing_km("hkor", "gfs"))
+        widths = []
+        real = plotter.contour_sigma
+        def record(latitude, longitude, km, center):
+            widths.append(km)
+            return real(latitude, longitude, km, center)
+        with patch.object(plotter, "contour_sigma", side_effect=record):
+            render("gph500", "asia", model_id="aifs")
+        self.assertIn(40, widths)
 
     def test_vorticity_palette_is_kmas_and_kept_through_palette_quantization(self):
         self.assertEqual(len(VORT_COLORS), len(VORT_LEVELS)-1)
