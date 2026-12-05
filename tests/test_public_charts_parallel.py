@@ -249,6 +249,14 @@ class QueueTests(unittest.TestCase):
         queue.refresh([target(),target("gfs")])
         self.assertEqual(queue.next(set()),target("gfs"))
 
+    def test_runner_takes_the_latest_lead_of_a_model_the_helper_works_from_the_front(self):
+        queue=LeadQueue([target("aifs",h) for h in (0,6,12,18)]+[target("gfs",h) for h in (0,3)],set(),10)
+        queue.tail_models=frozenset({"aifs"})
+        self.assertEqual(queue.next(set()),target("aifs",18))
+        self.assertEqual(queue.next(set(),remote=True,models={"aifs"}),target("aifs",0))
+        self.assertEqual(queue.next(set()),target("gfs",0))
+        self.assertEqual(queue.next(set()),target("aifs",12))
+
     def test_plan_refresh_keeps_the_model_rotation(self):
         targets=[target(model,h) for model in ("aifs","gfs","cmc") for h in (0,6,12)]
         queue=LeadQueue(targets,set(),10)
