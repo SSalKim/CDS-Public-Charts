@@ -10,14 +10,13 @@ import numpy as np
 from PIL import Image
 
 from . import policy
-from .chart_style import PUBLIC_PROFILE, PUBLIC_IMAGE_SIZES
+from .chart_style import PUBLIC_PROFILE, winter_composite_size
 from .diagnostics import interpolate
 from .extended_sources import ExtraFields, winter_fields
 from .plotter import render
 from .quality import closed_contour_predicate, display_fields
 from .sources import MODELS, collect, accumulation_hours, NotReady
 
-WINTER_COMPOSITE_SIZES = {False: (1750, 660), True: (600, 2000)}
 CUMULATIVE_WORK_BUDGET_SECONDS = 300
 INPUT_WORK_BUDGET_SECONDS = 180
 
@@ -49,7 +48,8 @@ def compose(frames, vertical):
     result = Image.new("RGB", (width, height * len(frames)) if vertical else (width * len(frames), height), "white")
     for index, frame in enumerate(frames):
         result.paste(frame, (0, index * height) if vertical else (index * width, 0))
-    return result.resize(WINTER_COMPOSITE_SIZES[vertical], Image.Resampling.LANCZOS) if len(frames) == 3 else result
+    # Panels are drawn on KMA's 584x666 panel canvas, so three side by side are KMA's 1752x666.
+    return result
 
 
 PALETTE_COLORS = 256
@@ -242,7 +242,7 @@ def produce_lead(model, cycle, hour, root, existing, publish, *, force=False, ch
         if path.exists():
             path.unlink()
 
-    def draw(arrays, product, domain, *, accumulation=None, pressure_only=False):
+    def draw(arrays, product, domain, *, accumulation=None, pressure_only=False, panel=False):
         started = time.monotonic()
         arrays = display_fields(arrays, cycle, domain, model_id=model)
         # GFS snow is always a phase diagnostic; ECMWF/AIFS only when sf was not disseminated.
@@ -256,7 +256,7 @@ def produce_lead(model, cycle, hour, root, existing, publish, *, force=False, ch
                       physical_barb_spacing=True, profile=PUBLIC_PROFILE, model_id=model,
                       contour_filter=closed_contour_predicate(arrays, cycle), diagnostic_snowfall=diagnostic_snow,
                       diagnostic_label="Diagnostic" if diagnostic_snow else None,
-                      return_frame=True)
+                      return_frame=True, panel=panel)
         gc.collect()
         timings["plot_seconds"] += time.monotonic() - started
         if progress:
@@ -324,7 +324,7 @@ def produce_lead(model, cycle, hour, root, existing, publish, *, force=False, ch
                 if name == "acrain":
                     amount=(interpolate(total,selected["latitude"],selected["longitude"]) if hour else
                             np.zeros_like(selected["pressure_msl"],dtype=np.float64))
-                panels = [draw(selected, product, "hkor", accumulation=amount if name == "acrain" else None)
+                panels = [draw(selected, product, "hkor", accumulation=amount if name == "acrain" else None, panel=True)
                           for product in components]
                 for suffix, vertical in (("", False), ("1", True)):
                     if not done(name + suffix, "hkor"):

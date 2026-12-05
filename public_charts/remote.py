@@ -17,7 +17,7 @@ from PIL import Image
 
 from . import policy
 from .artifacts import ArtifactError, validate_session
-from .chart_style import public_image_size
+from .chart_style import public_image_size, winter_composite_size
 from .parallel import child_path, model_workspace
 
 SCHEMA = 1
@@ -78,8 +78,8 @@ def validate_message(message, session, code_sha):
 def image_size(product, domain, model, cycle):
     if (product in {"acptot", "acrain", "acptot1", "acrain1"} and domain == "hkor"
             and policy.winter(model,cycle)):
-        return (600, 2000) if product.endswith("1") else (1750, 660)
-    return public_image_size(domain)
+        return winter_composite_size(product.endswith("1"))
+    return public_image_size(domain, product)
 
 
 def pack_bundle(lease, target, staged):

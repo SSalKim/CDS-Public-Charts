@@ -160,8 +160,8 @@ class UkmoExtensionInputTests(unittest.TestCase):
                 result=produce_ukmo("2026111806",0,root,set(),publish)
             self.assertTrue(result["complete"])
             self.assertEqual(set(entries),policy.expected_keys("ukmo","2026111806",0))
-            self.assertEqual(shapes[("acptot","hkor")],(1750,660))
-            self.assertEqual(shapes[("acrain1","hkor")],(600,2000))
+            self.assertEqual(shapes[("acptot","hkor")],(48,16))
+            self.assertEqual(shapes[("acrain1","hkor")],(16,48))
             self.assertEqual(entries[policy.key("ukmo","2026111806",0,"surfce","hkor")],("acptot","hkor"))
 
 

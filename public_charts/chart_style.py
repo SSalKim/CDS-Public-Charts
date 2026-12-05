@@ -3,15 +3,75 @@ STYLE_VERSION = 17
 PUBLIC_PROFILE = "cds-public-v6"
 ASIA_LAYOUT_CUTOVER = "2026111606"
 KOREA_LAYOUT_CUTOVER = "2026111606"
-PUBLIC_IMAGE_SIZES = {"asia": (910, 660), "hkor": (640, 730)}
-PUBLIC_IMAGE_TRIM = {"hkor": (0, 2, 6, 3)}
-PUBLIC_MAP_AXES = {"hkor": (.004, .052, .926, .896)}
+# KMA KIM chart layout in canvas pixels, measured on KMA's own KIM PNGs (2026-12-03..05 cycles).
+# canvas: image (width, height); frame: map edges (left, top, right, bottom) at the centre of KMA's
+# frame line (pixel i spans [i, i+1)); bar: colour bar box (left, top, right, bottom); dpi: canvas
+# pixels per inch, so line weights and point sizes look as they did on the resampled 910x660 / 640x730 images.
+# "panel" is one of the three maps in a winter precipitation composite (KMA: 1752x666, 584 px each).
+KIM_LAYOUT = {
+    "asia": {"canvas": (906, 661), "frame": (1.5, 20.5, 856.5, 619.5), "bar": (867, 22, 881, 618), "dpi": 91.},
+    "hkor": {"canvas": (645, 735), "frame": (.5, 34.1, 604.1, 697.9), "bar": (611, 35, 621, 697), "dpi": 100.},
+    "panel": {"canvas": (584, 666), "frame": (2.5, 32.9, 545.8, 630.6), "bar": (553, 33, 561, 630), "dpi": 90.},
+}
+# KMA's canvas follows its colour bar labels, so a few products are narrower.
+_NARROW_ASIA = {"canvas": (902, 661), "bar": (870, 22, 885, 618)}
+_NARROW_KOREA = {"canvas": (638, 735), "bar": (612, 35, 622, 697)}
+_ASIA_WIND = {"canvas": (902, 660), "frame": (1.5, 19.5, 856.5, 618.5), "bar": (870, 21, 885, 617)}
+KIM_PRODUCT_LAYOUT = {
+    ("asia", "gph500"): _NARROW_ASIA,
+    ("asia", "wnd850"): _ASIA_WIND,
+    ("asia", "wnd925"): _ASIA_WIND,
+    ("hkor", "gph200"): {"canvas": (644, 735)},
+    ("hkor", "gph300"): {"canvas": (644, 735)},
+    ("hkor", "gph500"): _NARROW_KOREA,
+    ("hkor", "wnd850"): _NARROW_KOREA,
+    ("hkor", "wnd925"): _NARROW_KOREA,
+}
+WINTER_PANELS = 3
+# Latitude/longitude lines like KMA's: 1 px mid-gray dashes, about 3 px on and 2.5 px off.
+# matplotlib multiplies dash lengths by the line width, so these are 2.4 pt on / 2 pt off.
+GRID_WIDTH = .6
+GRID_COLOR = "#4a4a4a"
+GRID_DASHES = (0, (4., 3.3))
 
 
-def public_image_size(domain):
-    width, height = PUBLIC_IMAGE_SIZES[domain]
-    left, top, right, bottom = PUBLIC_IMAGE_TRIM.get(domain,(0,0,0,0))
-    return width-left-right, height-top-bottom
+def kim_layout(domain, product, panel=False):
+    if panel:
+        return KIM_LAYOUT["panel"]
+    return {**KIM_LAYOUT[domain], **KIM_PRODUCT_LAYOUT.get((domain, product), {})}
+
+
+def public_image_size(domain, product=None):
+    return kim_layout(domain, product)["canvas"]
+
+
+def winter_composite_size(vertical):
+    width, height = KIM_LAYOUT["panel"]["canvas"]
+    return (width, height*WINTER_PANELS) if vertical else (width*WINTER_PANELS, height)
+
+
+# KMA header and footer type, fitted to KMA's KIM PNGs. Sizes are em sizes in canvas pixels
+# (cap heights 12/13-14/11 px), xscale condenses glyphs to KMA's string widths, baselines are canvas rows.
+# Notes (thresholds) are navy bold serif, centred at x on the first footer row, as KMA's,
+# a little smaller and flatter than KMA's (user's choice, 2026-12-06).
+# Header: Times-like bold serif (bundled STIX); footer: Helvetica-like sans (bundled DejaVu Sans,
+# condensed to Helvetica's widths).
+KMA_SERIF = "STIXGeneral"
+KMA_SANS = "DejaVu Sans"
+KIM_TYPE = {
+    "hkor": {"model": {"size": 17.75, "xscale": .98, "baseline": 13, "x": 1},
+             "title": {"size": 17.75, "xscale": .98, "baseline": 29, "x": 1},
+             "footer": {"size": 16.46, "xscale": .765, "baselines": (714, 731), "x": 1, "date_x": 49, "right": 604},
+             "bar": 14.8, "note": {"size": 11., "xscale": 1., "yscale": .88, "x": 331}},
+    "asia": {"model": {"size": 19.23, "xscale": .80, "baseline": 15, "right": 856},
+             "title": {"size": 20.71, "xscale": .84, "baseline": 15, "x": 2},
+             "footer": {"size": 19.2, "xscale": .749, "baselines": (638, 657), "x": 2, "date_x": 57, "right": 856},
+             "bar": 14.8, "note": {"size": 12., "xscale": 1., "yscale": .88, "x": 462}},
+    "panel": {"model": {"size": 16.27, "xscale": .966, "baseline": 14, "x": 3},
+              "title": {"size": 16.27, "xscale": .966, "baseline": 28, "x": 4},
+              "footer": {"size": 15.09, "xscale": .752, "baselines": (645, 660), "x": 3, "date_x": 47, "right": 546},
+              "bar": 13.3, "note": {"size": 11., "xscale": 1., "yscale": .88, "x": 307}},
+}
 
 
 def precipitation_threshold(cycle,hours=3):
@@ -45,20 +105,24 @@ MAPS = {
              "axes": (.001, .050, .944, .902)},
 }
 
-# Calibrated against the supplied KIM coastline and graticule reference.
+# Map extents (map edges at KMA's frame lines) fitted to the coastlines of KMA's own KIM charts
+# (Asia: 5 charts; Korea: 5 single charts and 6 winter panels, 2026-12-03..05). KMA's maps are
+# 0.6% taller per metre than wide, so the frame is filled without forcing an equal aspect.
 ASIA_KIM_MAP = {
     "figsize": (10, 7.282), "center": (126, 38), "parallels": (30, 60),
     "radius": 6371229,
-    "xlim": (-5637502, 3965042), "ylim": (-2919176, 3803683),
+    "xlim": (-5621673, 3939543), "ylim": (-2906560, 3830507),
     "axes": (.001, 41 / 660, .944, 599 / 660),
+    "kim": True,
 }
 
-# First-panel KIM acptot coastline/graticule fit, independent of canvas size.
+# Korea map: one extent for the single charts and the winter panels (KMA draws both from it).
 KOREA_KIM_MAP = {
     "figsize": (6.4, 7.35), "center": (126, 38), "parallels": (30, 60),
     "radius": 6371229,
-    "xlim": (-619431, 583701), "ylim": (-721281, 601288),
+    "xlim": (-618048, 578290), "ylim": (-700169, 624081),
     "axes": (.001, .050, .944, .902),
+    "kim": True,
 }
 
 

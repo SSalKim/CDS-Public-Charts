@@ -245,7 +245,7 @@ class RemoteCoordinatorTests(unittest.TestCase):
         self.heartbeat()
         token, lease = next(iter(self.broker.leases.items()))
         path = Path(self.temp.name)/"sample.webp"
-        Image.new("RGB",(910,660),"white").save(path,"WEBP",lossless=True)
+        Image.new("RGB",(902,661),"white").save(path,"WEBP",lossless=True)
         staged = {"artifacts":[{"product":"gph500","domain":"asia","alias_of":None,"path":str(path)}],
                   "partial":True,"error":None,"result":{}}
         bundle, paths = pack_bundle(token,lease["target"],staged)
@@ -442,7 +442,7 @@ class BundleTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
         path = self.root/"sample.webp"
-        Image.new("RGB",(910,660),"white").save(path,"WEBP",lossless=True)
+        Image.new("RGB",(902,661),"white").save(path,"WEBP",lossless=True)
         self.staged = {"artifacts":[{"product":"gph500","domain":"asia","alias_of":None,"path":str(path)}],
                        "result":{"complete":True},"error":None}
         self.lease = {"id":"b"*32,"target":target()}
@@ -469,15 +469,15 @@ class BundleTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             import_bundle(payload,{},self.lease,self.root)
 
-    def test_final_korea_dimensions_are_accepted_but_untrimmed_canvas_is_rejected(self):
-        for size in ((634,725),(640,730)):
+    def test_kma_korea_dimensions_are_accepted_but_the_old_canvas_is_rejected(self):
+        for size in ((638,735),(634,725)):
             with self.subTest(size=size):
                 path = self.root/"korea.webp"
                 Image.new("RGB",size,"white").save(path,"WEBP",lossless=True)
                 staged = {**self.staged,"artifacts":[{"product":"gph500","domain":"hkor","alias_of":None,"path":str(path)}]}
                 bundle, paths = pack_bundle(self.lease["id"],target(),staged)
                 files = {name:Path(file).read_bytes() for name,file in paths.items()}
-                if size == (634,725):
+                if size == (638,735):
                     result = import_bundle(bundle,files,self.lease,self.root)
                     with Image.open(result["artifacts"][0]["path"]) as image:
                         self.assertEqual(image.size,size)
@@ -666,9 +666,10 @@ class ActionRoleTests(unittest.TestCase):
             smoke_renderer(*identity(target()),directory,existing,lambda *args:outputs.append(args))
             self.assertEqual(len(outputs),4)
             expected = {(product,domain):image_size(product,domain,"gfs",target()["cycle"]) for product,domain in probes}
-            self.assertEqual(expected["gph500","hkor"],(634,725))
-            self.assertEqual(expected["acptot","hkor"],(1750,660))
-            self.assertEqual(expected["acptot1","hkor"],(600,2000))
+            self.assertEqual(expected["gph500","asia"],(902,661))
+            self.assertEqual(expected["gph500","hkor"],(638,735))
+            self.assertEqual(expected["acptot","hkor"],(1752,666))
+            self.assertEqual(expected["acptot1","hkor"],(584,1998))
             for product,domain,path in outputs:
                 with Image.open(path) as image:
                     self.assertEqual(image.size,expected[product,domain])
@@ -706,7 +707,7 @@ class ActionRoleTests(unittest.TestCase):
             smoke_renderer(*identity(target()),directory,existing,lambda *args:outputs.append(args))
             self.assertEqual(len(outputs),1)
             with Image.open(outputs[0][2]) as image:
-                self.assertEqual(image.size,(910,660))
+                self.assertEqual(image.size,(902,661))
                 self.assertEqual(image.getpixel((0,0)),(0,80,180))
 
     def test_coordinator_uses_four_preparation_workers_unless_configured(self):

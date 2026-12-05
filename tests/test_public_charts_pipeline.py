@@ -397,7 +397,8 @@ class ProductionTests(unittest.TestCase):
                 result = producer.produce_lead(model, cycle, 0, self.root, set(), publish)
             self.assertTrue(result["complete"])
             self.assertEqual(len(entries), 20)
-            self.assertEqual(sizes, {"acrain": (1750, 660), "acrain1": (600, 2000)})
+            # Three stubbed 16x16 panels side by side / stacked, as drawn (no resampling).
+            self.assertEqual(sizes, {"acrain": (48, 16), "acrain1": (16, 48)})
             calls = [call for call in render.call_args_list if call.args[3].startswith("acrain")]
             self.assertEqual([call.args[3] for call in calls], ["acrain", "acrain_snow", "acrain_snowdepth"])
             self.assertFalse(np.any(calls[0].args[6]))
@@ -405,6 +406,7 @@ class ProductionTests(unittest.TestCase):
             self.assertFalse(np.any(calls[1].args[0]["total_snowfall_water_equivalent"]))
             self.assertFalse(np.any(calls[2].args[0]["total_snowfall_depth_diagnostic"]))
             self.assertTrue(all(call.kwargs["precipitation_hours"] == 0 for call in calls))
+            self.assertTrue(all(call.kwargs["panel"] for call in calls))
             self.assertTrue(all(call.kwargs["diagnostic_label"]==("Diagnostic" if model=="gfs" else None) for call in calls))
 
     def test_zero_total_rain_only_and_summer_keep_single_frame_alias(self):
@@ -465,10 +467,10 @@ class ProductionTests(unittest.TestCase):
             self.assertEqual(decoded.format, "WEBP")
             np.testing.assert_array_equal(np.asarray(original), np.asarray(decoded.convert("RGB")))
 
-    def test_winter_composites_match_the_operational_comparison_size(self):
-        panels=[self.picture() for _ in range(3)]
-        self.assertEqual(producer.compose(panels,False).size,(1750,660))
-        self.assertEqual(producer.compose(panels,True).size,(600,2000))
+    def test_winter_composites_match_kmas_three_panel_size(self):
+        panels=[Image.new("RGB",(584,666),"white") for _ in range(3)]
+        self.assertEqual(producer.compose(panels,False).size,(1752,666))
+        self.assertEqual(producer.compose(panels,True).size,(584,1998))
 
     def test_rain_prefix_reuses_previous_native_intervals(self):
         extra = ExtraFields(self.root, "gfs", "2026111500")
