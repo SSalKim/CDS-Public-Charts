@@ -36,7 +36,7 @@ from .chart_style import (map_spec, heading_style, source_note_alpha, STYLE_VERS
                          ISOTACH_LEVELS, ISOTACH_COLORS, THETA_LEVELS, THETA_COLORS, barb_stride,
                          center_parameters, numeric_extrema_parameters, contour_steps, surface_steps, upper_level,
                          kma_center_rule, kma_numeric_rule,
-                         stream_isotach_levels,stream_shading,
+                         stream_isotach_levels,stream_isotach_bold_levels,stream_shading,WIND_EXTREMA_COLORS,
                          PUBLIC_PROFILE, PUBLIC_IMAGE_SIZES, PUBLIC_IMAGE_TRIM, PUBLIC_RAIN_LEVELS, PUBLIC_RAIN_COLORS,
                          PUBLIC_MAP_AXES, precipitation_edge_levels,precipitation_threshold,
                          PUBLIC_SNOW_LEVELS,PUBLIC_SNOW_COLORS,PUBLIC_SNOW_OVER,SNOW_THRESHOLD,WINTER_HATCH_COLOR)
@@ -159,7 +159,7 @@ def regrid_vectors(x, y, u, v, shape, target_extent):
     return (x_grid * xr + x0, y_grid * yr + y0) + regridded
 
 
-def stream_direction_arrows(ax,segments,*,color="#0000ff",spacing=180):
+def stream_direction_arrows(ax,segments,*,color="#0000ff",spacing=150):
     """Stagger small open heads along arc length, without changing integrated stream paths."""
     arrows=[]
     for index,segment in enumerate(segments):
@@ -174,10 +174,10 @@ def stream_direction_arrows(ax,segments,*,color="#0000ff",spacing=180):
         offset=spacing*(.2+.65*((index*.61803398875)%1))
         for distance in np.arange(offset,lengths[-1]-5,spacing):
             positions=np.array([[np.interp(s,lengths,screen[:,axis]) for axis in (0,1)]
-                                for s in (max(0,distance-4),min(lengths[-1],distance+4))])
+                                for s in (max(0,distance-5),min(lengths[-1],distance+5))])
             tail,head=ax.transData.inverted().transform(positions)
-            arrow=FancyArrowPatch(tail,head,transform=ax.transData,arrowstyle="->",mutation_scale=4.5,
-                                 color=color,linewidth=.3,fill=False,shrinkA=0,shrinkB=0,zorder=6,
+            arrow=FancyArrowPatch(tail,head,transform=ax.transData,arrowstyle="->",mutation_scale=8,
+                                 color=color,linewidth=.35,fill=False,shrinkA=0,shrinkB=0,zorder=6,
                                  clip_on=True,gid="stream-direction-arrow")
             ax.add_patch(arrow)
             arrows.append(arrow)
@@ -782,7 +782,7 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
             settings = kma_numeric_rule(domain, kind) if kma else numeric_extrema_parameters(domain, kind, model_id if public else None)
             selected=base_grid if grid is None else grid
             modes = (True,) if kind == "precipitation" else (True, False)
-            candidates = [item for high in modes for item in
+            candidates = [(*item, high) for high in modes for item in
                           extrema_candidates(value, selected["latitude"], selected["longitude"],
                                              settings["radius"], settings["prominence"], high,valid_mask,
                                              smooth_km=settings.get("smooth_km") if kma else None)]
@@ -806,7 +806,7 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
                     if shown_values.size:
                         floor = max(floor, settings["relative_minimum"] * float(np.max(shown_values)))
             eligible = []
-            for _, row, col, actual in sorted(candidates, reverse=True):
+            for _, row, col, actual, high in sorted(candidates, reverse=True):
                 if kind == "precipitation" and actual < floor:
                     continue
                 if kind == "precipitation" and nearby is not None and actual < settings["relative_minimum"] * nearby[row, col]:
@@ -816,16 +816,16 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
                 # KMA-style maxima may sit on the frame, cut by it like KMA's own charts.
                 point = annotation_point(row, col,grid,edge=kma)
                 if point is not None:
-                    eligible.append((actual, point))
+                    eligible.append((actual, point, high))
             if kind == "precipitation" and settings.get("limit"):
                 # The heaviest amounts claim their place first, so the map maximum is always labelled.
                 eligible.sort(key=lambda item: -item[0])
 
             def spaced(spacing):
                 chosen = []
-                for actual, point in eligible:
-                    if all(np.hypot(point[4]-other[4], point[5]-other[5]) >= spacing for _, other in chosen):
-                        chosen.append((actual, point))
+                for actual, point, high in eligible:
+                    if all(np.hypot(point[4]-other[4], point[5]-other[5]) >= spacing for _, other, _ in chosen):
+                        chosen.append((actual, point, high))
                 return chosen
 
             spacing = settings.get("spacing_px", 48 if korea else 70) if kma else (48 if korea else 70)
@@ -835,10 +835,12 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
             while settings.get("limit") and len(chosen) > settings["limit"]:
                 spacing *= 1.1
                 chosen = spaced(spacing)
-            for actual, (lon, lat, px, py, sx, sy) in chosen:
+            for actual, (lon, lat, px, py, sx, sy), high in chosen:
                 text = str(int(np.rint(actual)))
-                pin(lon, lat, color, 8)
-                ax.annotate(text, (px, py), xytext=(0, -4), textcoords="offset points", color=color,
+                # color may be one colour, or a (maximum, minimum) pair.
+                shade = color if isinstance(color, str) else color[0 if high else 1]
+                pin(lon, lat, shade, 8)
+                ax.annotate(text, (px, py), xytext=(0, -4), textcoords="offset points", color=shade,
                             fontsize=fs(7), ha="center", va="top", zorder=8, annotation_clip=not kma, clip_on=True,
                             path_effects=[effects.withStroke(linewidth=1, foreground=(1, 1, 1, .7))],
                             gid=f"{kind}-extreme").set_clip_path(ax.patch)
@@ -974,12 +976,14 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
             speed=np.hypot(arrays[f"wind_u_{level}"],arrays[f"wind_v_{level}"])*units("m/s").to("knots").m
             levels,colors=stream_shading(level)
             filled(speed,levels,colors,colors[-1],visible)
-            obj=contour(speed,stream_isotach_levels(domain,level),
-                        "red",.35,smooth=False)
+            isotachs=stream_isotach_levels(domain,level)
+            bold=stream_isotach_bold_levels(isotachs,level)
+            obj=contour(speed,isotachs,"red",[1. if value in bold else .45 for value in isotachs],smooth=False)
             obj.set_gid("stream-isotach-contours")
             streamlines(level)
             if korea:
-                numeric_extrema(speed,"wind",color="blue")
+                # KMA: wind maxima in red, minima in blue.
+                numeric_extrema(speed,"wind",color=WIND_EXTREMA_COLORS)
             title=f"{level}hPa Stream Line and Isotach(>{50 if level in (200,300) else 25}kt)"
         elif product.startswith("thk"):
             level=int(product[-3:])

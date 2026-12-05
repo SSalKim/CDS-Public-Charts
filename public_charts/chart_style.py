@@ -91,6 +91,8 @@ CENTER_MARKER_SIZE = 2.2
 CENTER_MARKER_WIDTH = .25
 BARB_LENGTH = 4.4
 UPPER_CENTER_COLORS = {"H": "black", "L": "#b00000", "W": "red", "C": "blue"}
+# Wind-speed extrema on stream charts: maxima red, minima blue, as on KMA charts.
+WIND_EXTREMA_COLORS = ("red", "blue")
 ISOTACH_LEVELS = tuple(range(50, 151, 10))
 # Flat colorbar pixels from the KIM operational 200/300hPa charts.
 ISOTACH_COLORS = ("#7ef1f1", "#66e5fb", "#4ccdff", "#32b5ff", "#189bff",
@@ -202,6 +204,13 @@ def stream_isotach_levels(domain, level):
     if level in (200, 300):
         return tuple(range(50, 251, 25))
     return tuple(range(5, 251, 5)) if domain == "hkor" else tuple(range(25, 251, 25))
+
+
+def stream_isotach_bold_levels(levels, level):
+    """Heavier isotachs, as on KMA's stream charts: from the shading threshold, 25, 50, 75 kt
+    below 500hPa with four thin 5 kt lines between them, and 50, 150, 250 kt aloft."""
+    start, step = (50, 100) if level in (200, 300) else (25, 25)
+    return tuple(value for value in levels if value >= start and (value-start) % step == 0)
 
 
 def stream_shading(level):
