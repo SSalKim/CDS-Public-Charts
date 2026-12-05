@@ -39,10 +39,11 @@ from .chart_style import (map_spec, heading_style, source_note_alpha, STYLE_VERS
                          stream_isotach_levels,stream_isotach_bold_levels,stream_shading,WIND_EXTREMA_COLORS,STREAM_DENSITY,
                          KMA_RED,KMA_BLUE,KMA_BLACK,KMA_GRAY,KMA_WET_BULB,KMA_SNOW_HATCH,LINE_THIN,LINE_THICK,
                          VORT_LEVELS,VORT_COLORS,VORT_OVER,VORT_LINE_COLOR,vorticity_smoothing_km,VORT_LABEL_SPACING,
-                         BARB_SPACING,ISOBAR_THIN_ASIA,LABEL_MIN_LENGTH,GRID_WIDTH,GRID_COLOR,GRID_DASHES,
+                         barb_spacing,ISOBAR_THIN_ASIA,LABEL_MIN_LENGTH,GRID_WIDTH,GRID_COLOR,GRID_DASHES,
+                         kim_layout_enabled,upper_center_colors,LEGACY_IMAGE_SIZES,LEGACY_IMAGE_TRIM,LEGACY_MAP_AXES,
                          PUBLIC_PROFILE, PUBLIC_RAIN_LEVELS, PUBLIC_RAIN_COLORS,
                          kim_layout, KIM_TYPE, KMA_SERIF, KMA_SANS, precipitation_edge_levels,precipitation_threshold,
-                         PUBLIC_SNOW_LEVELS,PUBLIC_SNOW_COLORS,PUBLIC_SNOW_OVER,SNOW_THRESHOLD,WINTER_HATCH_COLOR)
+                         PUBLIC_SNOW_LEVELS,PUBLIC_SNOW_COLORS,PUBLIC_SNOW_OVER,SNOW_THRESHOLD,WINTER_HATCH_COLOR,HATCH_WIDTH)
 from .dates import parse_cycle
 from .policy import WINTER_REGION_CUTOVER, kma_style, model_smoothing
 from .streamlines import streamlines as fast_streamlines
@@ -509,10 +510,11 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
         return size*font_scale
     field_masks = field_masks or {}
     kma_drawing = public and kma_style(cycle)
+    center_colors = upper_center_colors(cycle, profile)
     figure = None
     try:
         # Public charts are drawn on KMA's KIM canvas for this product, the map inside KMA's frame.
-        layout = kim_layout(domain, product, panel) if public else None
+        layout = kim_layout(domain, product, panel) if kim_layout_enabled(cycle, profile) else None
         if layout:
             canvas = layout["canvas"]
             # Drawn at 160 dpi on a whole number of pixels, then resampled to the canvas, so figure
@@ -522,7 +524,7 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
             map_axes = (left/canvas[0], 1-bottom/canvas[1], (right-left)/canvas[0], (bottom-top)/canvas[1])
         else:
             figure = plt.figure(figsize=spec["figsize"], dpi=160)
-            map_axes = spec["axes"]
+            map_axes = LEGACY_MAP_AXES.get(domain, spec["axes"]) if public else spec["axes"]
         globe = ccrs.Globe(ellipse=None, semimajor_axis=spec["radius"], semiminor_axis=spec["radius"]) if "radius" in spec else None
         projection = ccrs.LambertConformal(central_longitude=spec["center"][0], central_latitude=spec["center"][1],
                                          standard_parallels=spec["parallels"], globe=globe)
@@ -533,8 +535,10 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
             # KMA's maps are not quite equal-aspect; the extent fills KMA's frame exactly.
             ax.set_aspect("auto")
             for spine in ax.spines.values():
-                # Unsnapped, the frame line stays centred on KMA's frame (snapping moved it ~0.3 px).
+                # Unsnapped, the frame line stays centred on KMA's frame (snapping moved it ~0.3 px);
+                # drawn over everything inside, so hatching and labels never cover the frame.
                 spine.set_snap(False)
+                spine.set_zorder(50)
         # KMA: 1 px black coasts and borders on the Korea map, 2 px gray ones on the Asia map.
         coast = (KMA_BLACK if korea else KMA_GRAY) if public else ("#252525" if korea else "#666666")
         coast_width = (.5 if korea else .9) if public else .5
@@ -549,14 +553,14 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
         # KMA: 1 px mid-gray dashes about 3 px on, 2.5 px off; the old .35 pt dots were barely visible.
         # KMA labels longitudes on the top and bottom edges and latitudes on the sides only; a parallel
         # leaving through the top edge (60N on the Asia map) is not labelled there.
-        sides = {"top": "x", "bottom": "x", "left": "y", "right": "y"} if public else True
-        grid = ax.gridlines(crs=plate, draw_labels=sides, linewidth=GRID_WIDTH if public else .35,
-                           color=GRID_COLOR if public else "#777777",
-                           linestyle=GRID_DASHES if public else (0, (2, 4)), x_inline=False, y_inline=False)
+        sides = {"top": "x", "bottom": "x", "left": "y", "right": "y"} if layout else True
+        grid = ax.gridlines(crs=plate, draw_labels=sides, linewidth=GRID_WIDTH if layout else .35,
+                           color=GRID_COLOR if layout else "#777777",
+                           linestyle=GRID_DASHES if layout else (0, (2, 4)), x_inline=False, y_inline=False)
         grid.xlocator = FixedLocator(np.arange(30, 211, 5 if korea else 10))
         grid.ylocator = FixedLocator(np.arange(-20, 91, 5 if korea else 10))
         grid.xlabel_style = grid.ylabel_style = {"size": fs(5.4), "color": "#555555"}
-        if not public:
+        if not layout:
             grid.top_labels = grid.right_labels = True
         grid.rotate_labels = False
         grid.xpadding = grid.ypadding = -3
@@ -569,7 +573,7 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
             cax = figure.add_axes([bar_left/canvas[0], 1-bar_bottom/canvas[1], (bar_right-bar_left)/canvas[0],
                                    (bar_bottom-bar_top)/canvas[1]])
         else:
-            cax = figure.add_axes([pos.x1 + .012, pos.y0, .013, pos.height])
+            cax = figure.add_axes([pos.x1 + (.004 if public and korea else .012), pos.y0, .013, pos.height])
         if public and model_smoothing(cycle):
             sigma = contour_sigma(arrays["latitude"], arrays["longitude"], CONTOUR_SMOOTH_KM[domain], spec["center"][1])
         else:
@@ -759,7 +763,7 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
                 # coordinates, spaced by BARB_SPACING degrees measured at the map's centre latitude.
                 # The wind is interpolated there, so spacing is the same on every model grid.
                 latitude, longitude = np.asarray(arrays["latitude"]), np.asarray(arrays["longitude"])
-                row_degrees, column_degrees = BARB_SPACING[domain]
+                row_degrees, column_degrees = barb_spacing(domain, cycle)
                 metres = np.pi*spec.get("radius", 6371229)/180
                 row_step = row_degrees*metres
                 column_step = column_degrees*metres*np.cos(np.deg2rad(spec["center"][1]))
@@ -790,9 +794,13 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
 
         def hatch(value,low,high,color,*,clip_to=None,gid="hatched-field",pattern="|||",valid_mask=None):
             allowed=visible if valid_mask is None else visible&valid_mask
-            artist=ax.contourf(projected[:,:,0],projected[:,:,1],np.ma.masked_where(~allowed,value),
-                               levels=[low,high],colors="none",hatches=[pattern],transform=projection,zorder=3,
-                               corner_mask=True)
+            # KMA's hatching is a thin 1 px line; matplotlib's default 1 pt hatch drew it twice as dark.
+            with matplotlib.rc_context({"hatch.linewidth":HATCH_WIDTH if layout else 1.}):
+                artist=ax.contourf(projected[:,:,0],projected[:,:,1],np.ma.masked_where(~allowed,value),
+                                   levels=[low,high],colors="none",hatches=[pattern],transform=projection,zorder=3,
+                                   corner_mask=True)
+            if layout and hasattr(artist,"set_hatch_linewidth"):
+                artist.set_hatch_linewidth(HATCH_WIDTH)
             artist.set_edgecolor(color)
             artist.set_linewidth(.2)
             artist.set_gid(gid)
@@ -1157,6 +1165,9 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
                     texts=ax.clabel(obj,manual=label_points,fmt="%.0f",inline=True,inline_spacing=2,
                                     fontsize=fs(7),colors=WINTER_HATCH_COLOR)
                     for text in texts:
+                        if layout:
+                            # KMA writes these thickness labels in the serif of its header.
+                            text.set_fontfamily(KMA_SERIF)
                         text.set_zorder(8)
                         text.set_path_effects([effects.withStroke(linewidth=1.5,foreground="white")])
                 barbs(925,5)
@@ -1203,7 +1214,7 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
                 levels=np.arange(3000,6601,30 if korea else 60)
                 obj=contour(thickness,levels,"blue",np.where((levels-5580)%((30 if korea else 60)*4)==0,.95,.4))
                 obj.set_gid("thickness-contours")
-                centers(thickness,(("H",True,UPPER_CENTER_COLORS["H"]),("L",False,UPPER_CENTER_COLORS["L"])),"height")
+                centers(thickness,(("H",True,center_colors["H"]),("L",False,center_colors["L"])),"height")
                 barbs(700,5 if korea else 20)
                 title=("1000-500hPa Thickness(m), 700hPa P-Velocity(hPa/hr) & Wind(>5kt)"
                        if "vertical_velocity_700" in arrays else "1000-500hPa Thickness(m), 700hPa Wind(>5kt)")
@@ -1216,7 +1227,7 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
                 obj=contour(thickness,levels,"black",np.where((levels-3000)%((30 if korea else 60)*4)==0,.95,.4))
                 obj.set_gid("thickness-contours")
                 hatch(thickness,2760,2820,"red")
-                centers(thickness,(("H",True,UPPER_CENTER_COLORS["H"]),("L",False,UPPER_CENTER_COLORS["L"])),"height")
+                centers(thickness,(("H",True,center_colors["H"]),("L",False,center_colors["L"])),"height")
                 centers(theta,(("W",True,"red"),("C",False,"blue")),"temperature",strict=True)
                 barbs(850,5 if korea else 20)
                 title="1000-700hPa Thickness(m), 850hPa Equiv.-P.Temp(K) & Wind(>5kt)"
@@ -1277,7 +1288,7 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
                     minimum=5 if korea else 20
                     barbs(level,minimum)
                     centers(arrays[f"geopotential_{level}"]/9.80665,
-                            (("H",True,UPPER_CENTER_COLORS["H"]),("L",False,UPPER_CENTER_COLORS["L"])),"height")
+                            (("H",True,center_colors["H"]),("L",False,center_colors["L"])),"height")
                     title=f"{level}hPa T-Td(C), Td(C) and Wind(>{minimum}kt)"
                 centers(dew-273.15,(("W",True,"red"),("C",False,"blue")),"temperature",strict=True)
         elif product in {"gph500", "gph200", "gph300"}:
@@ -1311,8 +1322,8 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
                 title = f"{level}hPa GPH(m), Temp(C), Isotach(>50kt)" if public else f"{level}hPa GPH(m), Temp(C), Wind Speed(kt)"
             height_contour(height, level)
             temperature_contour(temp, level)
-            centers(height, (("H", True, UPPER_CENTER_COLORS["H"]), ("L", False, UPPER_CENTER_COLORS["L"])), "height",valid_mask)
-            centers(temp, (("W", True, UPPER_CENTER_COLORS["W"]), ("C", False, UPPER_CENTER_COLORS["C"])), "temperature",valid_mask)
+            centers(height, (("H", True, center_colors["H"]), ("L", False, center_colors["L"])), "height",valid_mask)
+            centers(temp, (("W", True, center_colors["W"]), ("C", False, center_colors["C"])), "temperature",valid_mask)
         else:
             level = int(product[-3:])
             theta = equivalent_potential_temperature(arrays, level)
@@ -1335,9 +1346,9 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
                 temperature_contour(temp, level)
             minimum = 5 if korea else (20 if level == 700 else 10)
             barbs(level, minimum)
-            centers(height, (("H", True, UPPER_CENTER_COLORS["H"]), ("L", False, UPPER_CENTER_COLORS["L"])), "height",valid_mask)
+            centers(height, (("H", True, center_colors["H"]), ("L", False, center_colors["L"])), "height",valid_mask)
             if korea:
-                centers(temp, (("W", True, UPPER_CENTER_COLORS["W"]), ("C", False, UPPER_CENTER_COLORS["C"])), "temperature",valid_mask)
+                centers(temp, (("W", True, center_colors["W"]), ("C", False, center_colors["C"])), "temperature",valid_mask)
             title = f"{level}hPa GPH(m), " + ("Temp(C), " if korea else "") + f"Equiv.P.Temp(K), Wind(>{minimum}kt)"
 
         if public:
@@ -1422,6 +1433,11 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
         frame=Image.fromarray(np.asarray(figure.canvas.buffer_rgba())).convert("RGB")
         if layout:
             frame=frame.resize(canvas,Image.Resampling.LANCZOS)
+        elif public:
+            frame=frame.resize(LEGACY_IMAGE_SIZES[domain],Image.Resampling.LANCZOS)
+            if domain in LEGACY_IMAGE_TRIM:
+                left,top,right,bottom=LEGACY_IMAGE_TRIM[domain]
+                frame=frame.crop((left,top,frame.width-right,frame.height-bottom))
         if return_frame:
             return frame
         target = Path(target)

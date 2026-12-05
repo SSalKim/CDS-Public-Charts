@@ -10,7 +10,7 @@ import numpy as np
 from PIL import Image
 
 from . import policy
-from .chart_style import PUBLIC_PROFILE, winter_composite_size
+from .chart_style import KIM_LAYOUT_COLORS, PUBLIC_PROFILE, kim_layout_enabled, winter_composite_size
 from .diagnostics import interpolate
 from .extended_sources import ExtraFields, winter_fields
 from .plotter import render
@@ -41,14 +41,17 @@ def crop(arrays, domain):
     return selected
 
 
-def compose(frames, vertical):
+def compose(frames, vertical, cycle=None):
     width, height = frames[0].size
     if any(frame.size != (width, height) for frame in frames):
         raise ValueError("Winter panel sizes differ")
     result = Image.new("RGB", (width, height * len(frames)) if vertical else (width * len(frames), height), "white")
     for index, frame in enumerate(frames):
         result.paste(frame, (0, index * height) if vertical else (index * width, 0))
-    # Panels are drawn on KMA's 584x666 panel canvas, so three side by side are KMA's 1752x666.
+    # From the KIM layout cutover panels are drawn on KMA's 584x666 panel canvas, so three side by side
+    # are KMA's 1752x666; earlier cycles keep their old resized composite.
+    if cycle is not None and not kim_layout_enabled(cycle) and len(frames) == 3:
+        return result.resize(winter_composite_size(vertical, cycle), Image.Resampling.LANCZOS)
     return result
 
 
@@ -85,6 +88,11 @@ def _style_keys():
 
 
 STYLE_KEYS = _style_keys()
+LEGACY_STYLE_KEYS = np.setdiff1d(STYLE_KEYS, [int(colour[1:], 16) for colour in KIM_LAYOUT_COLORS])
+
+
+def style_keys(cycle=None):
+    return LEGACY_STYLE_KEYS if cycle is not None and not kim_layout_enabled(cycle) else STYLE_KEYS
 
 
 def _solid_keys(keys):
@@ -99,7 +107,7 @@ def _solid_keys(keys):
     return np.unique(centre[solid])
 
 
-def palette_quantize(frame):
+def palette_quantize(frame, reserved_keys=None):
     """Reduce a chart to 256 colours without changing any designed colour.
 
     Kept exactly, in this order: every chart_style colour present in the frame and every
@@ -120,7 +128,7 @@ def palette_quantize(frame):
     unique, inverse, counts = np.unique(keys, return_inverse=True, return_counts=True)
     if len(unique) <= PALETTE_COLORS:
         return frame.convert("RGB")
-    reserved = np.isin(unique, np.union1d(STYLE_KEYS, _solid_keys(keys.reshape(pixels.shape[:2]))))
+    reserved = np.isin(unique, np.union1d(STYLE_KEYS if reserved_keys is None else reserved_keys, _solid_keys(keys.reshape(pixels.shape[:2]))))
     # Most frequent reserved colours first, should a frame ever have more than the cap.
     order = np.argsort(-counts, kind="stable")
     first = order[reserved[order]][:PALETTE_RESERVED_MAX]
@@ -148,13 +156,13 @@ def palette_quantize(frame):
     return Image.fromarray(mapped)
 
 
-def encode(frame, path, *, palette=False):
+def encode(frame, path, *, palette=False, cycle=None):
     """One final lossless encode; no intermediate PNG and no second map render."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_suffix(".tmp")
     if palette:
-        frame = palette_quantize(frame)
+        frame = palette_quantize(frame, style_keys(cycle))
     frame.save(temporary, format="WEBP", lossless=True, quality=80, method=4)
     with Image.open(temporary) as saved:
         saved.load()
@@ -235,7 +243,7 @@ def produce_lead(model, cycle, hour, root, existing, publish, *, force=False, ch
         path = root / "images" / model / f"{cycle}_{hour:03}_{product}_{domain}.webp"
         if frame is not None:
             started = time.monotonic()
-            encode(frame, path, palette=policy.palette_enabled(cycle))
+            encode(frame, path, palette=policy.palette_enabled(cycle), cycle=cycle)
             timings["encode_seconds"] += time.monotonic() - started
         publish(product, domain, path if frame is not None else None, alias_of=alias_of)
         completed.add(policy.key(model, cycle, hour, product, domain))
@@ -328,7 +336,7 @@ def produce_lead(model, cycle, hour, root, existing, publish, *, force=False, ch
                           for product in components]
                 for suffix, vertical in (("", False), ("1", True)):
                     if not done(name + suffix, "hkor"):
-                        emit(name + suffix, "hkor", compose(panels, vertical))
+                        emit(name + suffix, "hkor", compose(panels, vertical, cycle))
                 if name == "acptot":
                     emit("surfce", "hkor", alias_of=("acptot", "hkor"))
             emit("surfce", "hkor", alias_of=("acptot", "hkor"))
