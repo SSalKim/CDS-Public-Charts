@@ -187,6 +187,7 @@ class RemoteCoordinator:
         self.models = None if models is None else frozenset(models)
         self.trial_models = frozenset(trial_models)-(self.models or frozenset())
         self.model_failures = {}
+        self.front_pools = {}
         # background: a transport thread lists, downloads and deletes helper messages and uploads
         # the control, so slow Actions artifact calls never block the publisher's own renderers.
         self.background = background
@@ -495,6 +496,13 @@ class RemoteCoordinator:
                     self.emit({"event":"helper_unstarted_release_requested",**lease["target"],"lease":token})
                     changed = True
                     excess -= 1
+            # Before assigning, so a new lead already goes to the right end of each model.
+            self.queue.tail_models = self.proven_models() if self.capacity and not self.disabled else frozenset()
+            for model,pool in sorted(self.queue.front_pools().items()):
+                if self.front_pools.get(model,"remote") != pool:
+                    self.emit({"event":"lead_front_pool_changed","model":model,"front":pool,
+                               **self.queue.lead_time_medians(model)})
+                self.front_pools[model] = pool
             orphaned = len(self.reported_active-set(self.leases))
             use_trial = bool(self.trial_target and not self.leases and not orphaned and not self.capacity
                              and self.last_heartbeat is not None and now-self.last_heartbeat <= 45)
@@ -518,7 +526,6 @@ class RemoteCoordinator:
                            "work_class":"refresh" if self.queue.priority(target)[0] else "operational",
                            **self.queue.discovery_status(target)})
                 changed = True
-            self.queue.tail_models = self.proven_models() if self.capacity and not self.disabled else frozenset()
             if changed or now-self.last_control >= HEARTBEAT_SECONDS:
                 self.publish_control()
             self.errors = 0
