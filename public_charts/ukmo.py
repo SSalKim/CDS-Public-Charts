@@ -500,7 +500,7 @@ def produce_ukmo(cycle,hour,root,existing,publish,*,force=False,checkpoint_root=
         publish(product,domain,path if frame is not None else None,**({"alias_of":alias_of} if alias_of else {}))
         completed.add(identity)
         if path.exists(): path.unlink()
-    def draw(arrays,product,domain,*,accumulation=None,masks=None):
+    def draw(arrays,product,domain,*,accumulation=None,masks=None,panel=False):
         from .quality import closed_contour_predicate,display_fields
         began=time.monotonic()
         arrays=display_fields(arrays,cycle,domain,model_id="ukmo")
@@ -509,7 +509,7 @@ def produce_ukmo(cycle,hour,root,existing,publish,*,force=False,checkpoint_root=
                      model_name=policy.TITLES["ukmo"],precipitation_hours=interval,precipitation_field="precipitation",
                      source_note="Data sourced from UK Met Office",profile=PUBLIC_PROFILE,physical_barb_spacing=True,
                      model_id="ukmo",field_masks=masks,contour_filter=closed_contour_predicate(arrays,cycle),
-                     diagnostic_snowfall=True,diagnostic_label="Diagnostic",return_frame=True)
+                     diagnostic_snowfall=True,diagnostic_label="Diagnostic",return_frame=True,panel=panel)
         # Figures hold reference cycles; without this the earlier Asia charts stay resident and
         # a full lead peaked near 1.6 GiB instead of 1.2 GiB. The other models already do this.
         gc.collect()
@@ -550,7 +550,7 @@ def produce_ukmo(cycle,hour,root,existing,publish,*,force=False,checkpoint_root=
             if progress: progress("window" if name=="acptot" else "total",{"observed_at":datetime.now(timezone.utc).isoformat(),"sources":diag.native.records})
             frames=[]
             for product in (name,name+"_snow",name+"_snowdepth"):
-                frames.append(draw(arrays,product,"hkor",accumulation=total,masks=masks))
+                frames.append(draw(arrays,product,"hkor",accumulation=total,masks=masks,panel=True))
             for suffix,vertical in (("",False),("1",True)):
                 product=name+suffix
                 if not force and policy.key("ukmo",cycle,hour,product,"hkor") in completed: continue
