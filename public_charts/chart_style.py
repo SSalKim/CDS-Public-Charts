@@ -17,6 +17,8 @@ KIM_LAYOUT = {
     "panel": {"canvas": (584, 666), "frame": (2.5, 32.9, 545.8, 630.6), "bar": (553, 33, 561, 630), "dpi": 90.},
 }
 # KMA's canvas follows its colour bar labels, so a few products are narrower.
+# Gap between the colour bar and its numbers, canvas pixels.
+BAR_LABEL_PAD = {"asia": 3, "hkor": 1, "panel": 3}
 _NARROW_ASIA = {"canvas": (902, 661), "bar": (870, 22, 885, 618)}
 _NARROW_KOREA = {"canvas": (638, 735), "bar": (612, 35, 622, 697)}
 _ASIA_WIND = {"canvas": (902, 660), "frame": (1.5, 19.5, 856.5, 618.5), "bar": (870, 21, 885, 617)}
