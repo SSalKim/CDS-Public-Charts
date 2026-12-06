@@ -248,6 +248,23 @@ def regrid_vectors(x, y, u, v, shape, target_extent):
     return (x_grid * xr + x0, y_grid * yr + y0) + regridded
 
 
+def thin_screen(screen,cell=1.):
+    """Keep only a line's first vertex in each cell-pixel square, plus its last vertex.
+
+    A line that runs into a convergence centre keeps integrating on the spot, circling it in steps
+    under a pixel: on ICON 2026120600 +18 h (Korea 850 hPa) nearly all of a chart's vertices piled
+    up within a few pixels of one centre. Head placement queried every vertex near each of thousands
+    of candidates there, which took all the runner's memory and stalled the whole run. A line that
+    revisits a square adds nothing to head placement, so the pile-up collapses to a few vertices.
+    """
+    if len(screen)<3:
+        return screen
+    cells=np.floor(screen/cell).astype(np.int64)
+    _,first=np.unique(cells,axis=0,return_index=True)
+    keep=np.unique(np.r_[first,len(screen)-1])
+    return screen[keep]
+
+
 def even_stream_arrows(ax,screens,*,lattice,color,bundle_radius=5,bundle_lines=3,step=3.):
     """Heads at an even spacing over the whole map, like KMA's KIM stream charts.
 
@@ -316,7 +333,7 @@ def stream_direction_arrows(ax,segments,*,color=None,spacing=150,clearance=16,bu
     color=STREAM_COLOR if color is None else color
     arrows=[]
     placed={}
-    screens=[ax.transData.transform(segment) for segment in segments
+    screens=[thin_screen(ax.transData.transform(segment)) for segment in segments
              if len(segment)>=2 and np.isfinite(segment).all()]
     if lattice is not None:
         return even_stream_arrows(ax,screens,lattice=lattice,color=color,bundle_radius=bundle_radius,
