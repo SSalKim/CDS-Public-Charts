@@ -40,7 +40,7 @@ from .chart_style import (map_spec, heading_style, source_note_alpha, STYLE_VERS
                          KMA_RED,KMA_BLUE,KMA_BLACK,KMA_GRAY,KMA_WET_BULB,KMA_SNOW_HATCH,LINE_THIN,LINE_THICK,
                          VORT_LEVELS,VORT_COLORS,VORT_OVER,VORT_LINE_COLOR,vorticity_smoothing_km,VORT_LABEL_SPACING,
                          barb_spacing,ISOBAR_THIN_ASIA,LABEL_MIN_LENGTH,GRID_WIDTH,GRID_COLOR,GRID_DASHES,
-                         kim_layout_enabled,upper_center_colors,LEGACY_IMAGE_SIZES,LEGACY_IMAGE_TRIM,LEGACY_MAP_AXES,
+                         kim_layout_enabled,upper_center_colors,kma_refine_enabled,WET_BULB_WIDTH,THICKNESS_LABEL_HALO,LEGACY_IMAGE_SIZES,LEGACY_IMAGE_TRIM,LEGACY_MAP_AXES,
                          PUBLIC_PROFILE, PUBLIC_RAIN_LEVELS, PUBLIC_RAIN_COLORS,
                          kim_layout, KIM_TYPE, KMA_SERIF, KMA_SANS, precipitation_edge_levels,precipitation_threshold,
                          PUBLIC_SNOW_LEVELS,PUBLIC_SNOW_COLORS,PUBLIC_SNOW_OVER,SNOW_THRESHOLD,WINTER_HATCH_COLOR,HATCH_WIDTH)
@@ -200,6 +200,13 @@ def korean_admin_boundaries():
 FAST_STREAMLINES = True
 # Streamline arrowhead size (FancyArrowPatch mutation scale); the head's span along the line follows it.
 STREAM_ARROW_SCALE = 10
+# Spacing of streamline heads in canvas pixels from the KMA refinement cutover (KMA KIM: ~35-45 px).
+STREAM_ARROW_LATTICE = 40
+# 1281/1297 m thickness labels from the KMA refinement cutover: one per this many canvas pixels of
+# line (at most THICKNESS_LABELS_MAX per line), labels at least THICKNESS_LABEL_GAP apart.
+THICKNESS_LABEL_SPACING = 220
+THICKNESS_LABELS_MAX = 3
+THICKNESS_LABEL_GAP = 120
 # Streamlines are integrated on a wind grid this many times finer than matplotlib's density grid,
 # with steps this fraction of matplotlib's longest, so curves are smooth arcs, not polygons.
 # The wind itself is not smoothed.
@@ -241,8 +248,65 @@ def regrid_vectors(x, y, u, v, shape, target_extent):
     return (x_grid * xr + x0, y_grid * yr + y0) + regridded
 
 
+def even_stream_arrows(ax,screens,*,lattice,color,bundle_radius=5,bundle_lines=3,step=3.):
+    """Heads at an even spacing over the whole map, like KMA's KIM stream charts.
+
+    Candidate points every step pixels along every line; on a triangular lattice lattice pixels
+    apart, each node takes the nearest candidate within half a spacing that is not in a bundle of
+    converging lines and keeps 0.6 lattice from heads already placed. Heads then spread evenly
+    across continuous flow instead of clustering where one line's stagger lines up with another's.
+    """
+    half=5*STREAM_ARROW_SCALE/8
+    centres=[];owners=[];arcs=[];geometry=[]
+    for index,screen in enumerate(screens):
+        lengths=np.r_[0,np.cumsum(np.linalg.norm(np.diff(screen,axis=0),axis=1))]
+        unique=np.r_[True,np.diff(lengths)>1e-6]
+        screen,lengths=screen[unique],lengths[unique]
+        geometry.append((screen,lengths))
+        if len(lengths)<2 or lengths[-1]<2*half+step:
+            continue
+        for distance in np.arange(half+step,lengths[-1]-half-step,step):
+            centres.append([np.interp(distance,lengths,screen[:,axis]) for axis in (0,1)])
+            owners.append(index);arcs.append(distance)
+    if not centres:
+        return []
+    centres=np.asarray(centres);owners=np.asarray(owners);arcs=np.asarray(arcs)
+    points=np.concatenate([screen for screen,_ in geometry])
+    point_owner=np.concatenate([np.full(len(screen),number) for number,(screen,_) in enumerate(geometry)])
+    near=cKDTree(points).query_ball_point(centres,bundle_radius)
+    free=np.array([len(set(point_owner[hits].tolist())-{own})<bundle_lines for hits,own in zip(near,owners)])
+    centres,owners,arcs=centres[free],owners[free],arcs[free]
+    if not len(centres):
+        return []
+    tree=cKDTree(centres)
+    box=ax.get_window_extent()
+    rows=np.arange(box.y0,box.y1+lattice,lattice*np.sqrt(3)/2)
+    chosen=[];placed=[]
+    for row_number,y in enumerate(rows):
+        for x in np.arange(box.x0+(lattice/2 if row_number%2 else 0),box.x1+lattice,lattice):
+            distance,number=tree.query((x,y),distance_upper_bound=lattice/2)
+            if not np.isfinite(distance):
+                continue
+            centre=centres[number]
+            if placed and np.min(np.hypot(*(np.asarray(placed)-centre).T))<.6*lattice:
+                continue
+            placed.append(centre);chosen.append(number)
+    arrows=[]
+    for number in chosen:
+        screen,lengths=geometry[owners[number]]
+        positions=np.array([[np.interp(s,lengths,screen[:,axis]) for axis in (0,1)]
+                            for s in (arcs[number]-half,arcs[number]+half)])
+        tail,head=ax.transData.inverted().transform(positions)
+        arrow=FancyArrowPatch(tail,head,transform=ax.transData,arrowstyle="->",mutation_scale=STREAM_ARROW_SCALE,
+                             color=color,linewidth=STREAM_LINE_WIDTH+.05,fill=False,shrinkA=0,shrinkB=0,zorder=6,
+                             clip_on=True,gid="stream-direction-arrow")
+        ax.add_patch(arrow)
+        arrows.append(arrow)
+    return arrows
+
+
 def stream_direction_arrows(ax,segments,*,color=None,spacing=150,clearance=16,bundle_radius=5,
-                            bundle_lines=3):
+                            bundle_lines=3,lattice=None):
     """Stagger small open heads along arc length, without changing integrated stream paths.
 
     Like KMA's charts, heads are thinned where lines converge: none is drawn where bundle_lines
@@ -254,6 +318,9 @@ def stream_direction_arrows(ax,segments,*,color=None,spacing=150,clearance=16,bu
     placed={}
     screens=[ax.transData.transform(segment) for segment in segments
              if len(segment)>=2 and np.isfinite(segment).all()]
+    if lattice is not None:
+        return even_stream_arrows(ax,screens,lattice=lattice,color=color,bundle_radius=bundle_radius,
+                                  bundle_lines=bundle_lines)
     owners=np.concatenate([np.full(len(screen),number) for number,screen in enumerate(screens)]) if screens else np.zeros(0,int)
     tree=cKDTree(np.concatenate(screens)) if screens else None
     def bundled(centre,own):
@@ -511,6 +578,7 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
     field_masks = field_masks or {}
     kma_drawing = public and kma_style(cycle)
     center_colors = upper_center_colors(cycle, profile)
+    kma_refine = kma_refine_enabled(cycle, profile)
     figure = None
     try:
         # Public charts are drawn on KMA's KIM canvas for this product, the map inside KMA's frame.
@@ -706,7 +774,7 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
                 obj._paths[index]=path
 
         def height_contour(value, level, color=None, major_every=None):
-            steps = contour_steps(domain, level,profile,kma=kma_drawing)
+            steps = contour_steps(domain, level,profile,kma=kma_drawing,refine=kma_refine)
             if major_every is not None:
                 steps.update(height_major=steps["height"]*major_every,
                              height_anchor={850:1500,925:810}[level])
@@ -717,7 +785,7 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
             obj.set_gid("height-contours")
 
         def temperature_contour(value, level, major_every=None):
-            steps = contour_steps(domain, level,profile,kma=kma_drawing)
+            steps = contour_steps(domain, level,profile,kma=kma_drawing,refine=kma_refine)
             levels = np.arange(-99 if level < 700 else -60, 51, steps["temperature"])
             major = steps["temperature"]*major_every if major_every is not None else steps["temperature_major"]
             widths = np.where((levels-steps.get("temperature_anchor",0)) % major == 0, LINE_THICK, LINE_THIN) if major else LINE_THIN
@@ -833,7 +901,7 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
                                     joinstyle="round",capstyle="round")
                 ax.add_collection(lines,autolim=False)
                 lines.set_gid("streamlines")
-                stream_direction_arrows(ax,paths)
+                stream_direction_arrows(ax,paths,lattice=STREAM_ARROW_LATTICE*figure.dpi/layout["dpi"] if kma_refine and layout else None)
                 return
             existing={id(patch) for patch in ax.patches}
             stream=ax.streamplot(x,y,ru,rv,density=density,color=STREAM_COLOR,linewidth=STREAM_LINE_WIDTH,arrowsize=.65,zorder=6,
@@ -842,7 +910,8 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
             for patch in list(ax.patches):
                 if id(patch) not in existing:
                     patch.remove()
-            stream_direction_arrows(ax,stream.lines.get_segments())
+            stream_direction_arrows(ax,stream.lines.get_segments(),
+                                    lattice=STREAM_ARROW_LATTICE*figure.dpi/layout["dpi"] if kma_refine and layout else None)
 
         def annotation_point(row, col,grid=None,edge=False):
             selected=base_grid if grid is None else grid
@@ -1142,7 +1211,7 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
                 temperatures=np.arange(-60,4,3)
                 obj=contour(arrays["temperature_925"]-273.15,temperatures,KMA_RED,np.where(temperatures%6==0,LINE_THICK,LINE_THIN))
                 obj.set_gid("snow-temperature-contours")
-                obj=contour(arrays["wet_bulb_2m"],[1.2],KMA_WET_BULB,1.2,label_levels=[],valid_mask=field_masks.get("wet_bulb_2m"))
+                obj=contour(arrays["wet_bulb_2m"],[1.2],KMA_WET_BULB,WET_BULB_WIDTH[kma_refine],label_levels=[],valid_mask=field_masks.get("wet_bulb_2m"))
                 obj.set_gid("wet-bulb-contour")
                 thickness=(arrays["geopotential_850"]-arrays["geopotential_1000"])/9.80665
                 hatch(thickness,1281,1297,WINTER_HATCH_COLOR,gid="thickness-hatch")
@@ -1158,9 +1227,34 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
                                        (segment[:,1]<spec["ylim"][1]-.06*np.ptp(spec["ylim"]))]
                         if len(inside)>2:
                             choices.append(inside)
-                    if choices:
+                    if not choices:
+                        continue
+                    if not (kma_refine and layout):
                         segment=max(choices,key=len)
                         label_points.append(segment[len(segment)//2])
+                        continue
+                    # One label per THICKNESS_LABEL_SPACING canvas pixels of line, at most
+                    # THICKNESS_LABELS_MAX per line, so a long boundary carries several and a short one only one.
+                    scale=figure.dpi/layout["dpi"]
+                    measured=[]
+                    for segment in choices:
+                        screen=ax.transData.transform(segment)
+                        arc=np.r_[0,np.cumsum(np.hypot(*np.diff(screen,axis=0).T))]/scale
+                        measured.append((arc[-1],segment,arc))
+                    measured.sort(key=lambda item:-item[0])
+                    level_start=len(label_points)
+                    for number,(length,segment,arc) in enumerate(measured):
+                        count=min(THICKNESS_LABELS_MAX,int(length//THICKNESS_LABEL_SPACING))
+                        if number==0:
+                            count=max(count,1)
+                        for k in range(count):
+                            target=arc[-1]*(k+.5)/count
+                            point=segment[int(np.argmin(np.abs(arc-target)))]
+                            screen_point=ax.transData.transform(point)/scale
+                            if all(np.hypot(*(screen_point-ax.transData.transform(other)/scale))>=
+                                   (THICKNESS_LABEL_GAP if index>=level_start else THICKNESS_LABEL_GAP/3)
+                                   for index,other in enumerate(label_points)):
+                                label_points.append(point)
                 if label_points:
                     texts=ax.clabel(obj,manual=label_points,fmt="%.0f",inline=True,inline_spacing=2,
                                     fontsize=fs(7),colors=WINTER_HATCH_COLOR)
@@ -1169,7 +1263,9 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
                             # KMA writes these thickness labels in the serif of its header.
                             text.set_fontfamily(KMA_SERIF)
                         text.set_zorder(8)
-                        text.set_path_effects([effects.withStroke(linewidth=1.5,foreground="white")])
+                        # Over the pale hatch a white halo vanished; a dark green rim keeps the label readable.
+                        halo=THICKNESS_LABEL_HALO if kma_refine else "white"
+                        text.set_path_effects([effects.withStroke(linewidth=1. if kma_refine else 1.5,foreground=halo)])
                 barbs(925,5)
                 title=f"925hPa CHT, 1000-850 Thick.(m), sfc_Tw(1.2C) and Accum.Snow(kg/m2)[{hour-precipitation_hours:03}-{hour:03}]"
             else:
@@ -1295,7 +1391,7 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
             level = 500 if product == "gph500" else (upper_level_override or (300 if product == "gph300" else upper_level(cycle)))
             height = arrays[f"geopotential_{level}"] / 9.80665
             temp = arrays[f"temperature_{level}"] - 273.15
-            steps = contour_steps(domain, level,profile,kma=kma_drawing)
+            steps = contour_steps(domain, level,profile,kma=kma_drawing,refine=kma_refine)
             valid_mask=field_masks.get(level)
             if level == 500:
                 vort_valid=binary_erosion(valid_mask) if valid_mask is not None else None
@@ -1330,7 +1426,7 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
             colors = THETA_COLORS[domain]
             valid_mask=field_masks.get(level)
             filled(theta, THETA_LEVELS, colors, colors[-1],valid_mask)
-            steps = contour_steps(domain, level,profile,kma=kma_drawing)
+            steps = contour_steps(domain, level,profile,kma=kma_drawing,refine=kma_refine)
             anchor=steps.get("theta_anchor",240)
             first=240+(anchor-240)%steps["theta_e"]
             levels=np.arange(first,421,steps["theta_e"])

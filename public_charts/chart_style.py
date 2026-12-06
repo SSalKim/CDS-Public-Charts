@@ -42,6 +42,21 @@ def kim_layout_enabled(cycle, profile=PUBLIC_PROFILE):
     return profile == PUBLIC_PROFILE and cycle >= KIM_LAYOUT_CUTOVER
 
 
+# Second KMA refinement: KMA-weight wet-bulb line, Asia 200/300 hPa heights every 120 gpm,
+# Korea 500 hPa vorticity smoothing and evenly spaced streamline arrows. Whole cycles only.
+KMA_REFINE_CUTOVER = "2026120612"
+
+
+def kma_refine_enabled(cycle, profile=PUBLIC_PROFILE):
+    return profile == PUBLIC_PROFILE and cycle is not None and cycle >= KMA_REFINE_CUTOVER
+
+
+# KMA's 1.2 C wet-bulb line is ~2.5 px wide on its KIM canvas (ours at 1.2 pt was ~1.5 px).
+WET_BULB_WIDTH = {False: 1.2, True: 2.0}
+# Rim of the 1281/1297 m thickness labels (a white halo was lost on the pale green hatch).
+THICKNESS_LABEL_HALO = "#005000"
+
+
 # Before KIM_LAYOUT_CUTOVER: drawn on 10 x 7.282 / 6.4 x 7.35 in figures, resampled and trimmed.
 LEGACY_IMAGE_SIZES = {"asia": (910, 660), "hkor": (640, 730)}
 LEGACY_IMAGE_TRIM = {"hkor": (0, 2, 6, 3)}
@@ -384,7 +399,7 @@ def seasonal_products(products,cycle):
 KIM_HEIGHT_ANCHORS = {700: 3000, 850: 1500, 925: 810}
 
 
-def contour_steps(domain, level, profile=None, kma=False):
+def contour_steps(domain, level, profile=None, kma=False, refine=False):
     korea = domain == "hkor"
     height = (30 if korea else 60) if level == 500 else (60 if level in (200, 300) else 30)
     steps = {"height": height,
@@ -409,6 +424,10 @@ def contour_steps(domain, level, profile=None, kma=False):
             steps.update(height_major=60,height_anchor=5580,temperature_major=2,temperature_anchor=0)
         elif level in (700,850,925):
             steps.update(height_major=120,height_anchor={700:3060,850:1500,925:810}[level])
+    if profile == PUBLIC_PROFILE and refine and not korea and level in (200, 300):
+        # KMA KIM Asia 200/300 hPa: heights every 120 gpm, bold every 4th (8640, 9120, 9600 ...),
+        # numbered every 240 gpm (8640, 8880, 9120 ...).
+        steps.update(height=120, height_major=480, height_label=240, height_anchor=9120)
     if profile == PUBLIC_PROFILE and kma:
         if level in KIM_HEIGHT_ANCHORS:
             # Asia used anchor 0 (bold 1440/1560 m at 850 hPa) and Korea 3060 m at 700 hPa.
