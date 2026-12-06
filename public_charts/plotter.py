@@ -40,7 +40,7 @@ from .chart_style import (map_spec, heading_style, source_note_alpha, STYLE_VERS
                          KMA_RED,KMA_BLUE,KMA_BLACK,KMA_GRAY,KMA_WET_BULB,KMA_SNOW_HATCH,LINE_THIN,LINE_THICK,
                          VORT_LEVELS,VORT_COLORS,VORT_OVER,VORT_LINE_COLOR,vorticity_smoothing_km,VORT_LABEL_SPACING,
                          barb_spacing,ISOBAR_THIN_ASIA,LABEL_MIN_LENGTH,GRID_WIDTH,GRID_COLOR,GRID_DASHES,
-                         kim_layout_enabled,upper_center_colors,kma_refine_enabled,WET_BULB_WIDTH,THICKNESS_LABEL_HALO,LEGACY_IMAGE_SIZES,LEGACY_IMAGE_TRIM,LEGACY_MAP_AXES,
+                         kim_layout_enabled,upper_center_colors,kma_refine_enabled,WET_BULB_WIDTH,THICKNESS_LABEL_HALO,BAR_LABEL_PAD,LEGACY_IMAGE_SIZES,LEGACY_IMAGE_TRIM,LEGACY_MAP_AXES,
                          PUBLIC_PROFILE, PUBLIC_RAIN_LEVELS, PUBLIC_RAIN_COLORS,
                          kim_layout, KIM_TYPE, KMA_SERIF, KMA_SANS, precipitation_edge_levels,precipitation_threshold,
                          PUBLIC_SNOW_LEVELS,PUBLIC_SNOW_COLORS,PUBLIC_SNOW_OVER,SNOW_THRESHOLD,WINTER_HATCH_COLOR,HATCH_WIDTH)
@@ -811,9 +811,10 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
             bar = figure.colorbar(legend, cax=cax, ticks=levels if colorbar_levels is None else colorbar_levels,
                                  format="%g", extend="max",extendrect=True, extendfrac=colorbar_extendfrac)
             if layout:
-                # KMA: bold serif numbers 10 px tall, 3 px right of the bar.
+                # KMA: bold serif numbers 10 px tall, 3 px right of the bar; on the Korea canvas 1 px, so
+                # three-digit numbers end 1-2 px inside the image edge as on KMA's chart instead of being cut.
                 type_style=KIM_TYPE["panel" if panel else domain]
-                bar.ax.tick_params(length=0, pad=3*72/layout["dpi"])
+                bar.ax.tick_params(length=0, pad=BAR_LABEL_PAD["panel" if panel else domain]*72/layout["dpi"])
                 for tick in bar.ax.get_yticklabels():
                     tick.set_fontproperties(FontProperties(family=KMA_SERIF, weight="bold",
                                                            size=type_style["bar"]*72/layout["dpi"]))
