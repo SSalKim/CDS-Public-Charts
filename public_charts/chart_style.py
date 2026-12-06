@@ -43,8 +43,8 @@ def kim_layout_enabled(cycle, profile=PUBLIC_PROFILE):
 
 
 # Second KMA refinement: KMA-weight wet-bulb line, Asia 200/300 hPa heights every 120 gpm,
-# Korea 500 hPa vorticity smoothing and evenly spaced streamline arrows. Whole cycles only.
-KMA_REFINE_CUTOVER = "2026120612"
+# evenly spaced streamline heads and more readable thickness labels. Whole cycles only.
+KMA_REFINE_CUTOVER = "2026120600"
 
 
 def kma_refine_enabled(cycle, profile=PUBLIC_PROFILE):
