@@ -104,6 +104,26 @@ def recover_rows(inventory):
     return rows
 
 
+def prune_expired_r2_rows(rows, now=None):
+    """Drop R2 rows whose cycle left retention.
+
+    R2 objects expire through the bucket lifecycle rule, never through Drive cleanup,
+    so without this their rows stayed in state forever and the R2 byte count kept
+    growing until every upload hit the account budget.
+    """
+    from public_charts.r2 import is_r2_row
+    r2_rows = [row for row in rows.values() if is_r2_row(row)]
+    if not r2_rows:
+        return rows
+    kept, _ = policy.retain(r2_rows, float("inf"), now=now)
+    kept_keys = {policy.row_key(row) for row in kept}
+    pruned = {key: row for key, row in rows.items() if not is_r2_row(row) or key in kept_keys}
+    if len(pruned) != len(rows):
+        print(json.dumps({"event": "r2_rows_pruned", "removed": len(rows) - len(pruned),
+                          "remaining_r2_bytes": policy.unique_bytes(kept)}), flush=True)
+    return pruned
+
+
 def plan_cleanup(rows, inventory, budget, reserve_bytes=0, *, account_budgets=None):
     from public_charts.r2 import R2_ID_PREFIX
     if reserve_bytes >= budget:
@@ -271,6 +291,7 @@ def run(args, store=None):
                 row["storage_account"] = R2_ACCOUNT
             elif hasattr(store, "storage_folders"):
                 row["storage_account"] = store.account_for_file(row["file_id"])
+        rows = prune_expired_r2_rows(rows)
         # Uncommitted uploads are not public state. A retry reuses and verifies
         # them through upload_image rather than trusting their metadata alone.
     fresh = current_render_keys(rows)
@@ -517,7 +538,7 @@ def run(args, store=None):
                 reserve_bytes = max(reserve_bytes, exception.size)
                 account = getattr(exception, "storage_account", "primary")
                 reserve_by_account[account] = max(reserve_by_account[account], exception.size)
-                errors.append({"status": "budget", "error": str(exception)})
+                errors.append({"status": "budget", "error": str(exception), "storage_account": account})
                 raise BudgetReached from None
         if remote:
             remote.tick()

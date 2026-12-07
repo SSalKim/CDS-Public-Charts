@@ -10,7 +10,7 @@ from unittest.mock import patch
 from public_charts import policy, r2
 from public_charts.parallel import execute_leads
 from public_charts.uploads import UploadPool
-from public_charts_run import plan_cleanup, run
+from public_charts_run import plan_cleanup, prune_expired_r2_rows, run
 from test_public_charts_parallel import CYCLE, FakeStore, sample_renderer
 
 NAME = f"gfs_hkor_acptot_s042_{CYCLE}_{'a' * 16}.webp"
@@ -120,6 +120,22 @@ class R2OnlyUnitTests(unittest.TestCase):
             kept, delete_ids = plan_cleanup(rows, [], 1_000_000, account_budgets={"primary": 1_000_000, r2.R2_ACCOUNT: r2.R2_MAX_BYTES})
         self.assertEqual(len(kept), policy.RETENTION["gfs"], "Old R2 cycles leave the manifest")
         self.assertEqual(delete_ids, [], "but are never queued for Drive deletion")
+
+    def test_expired_r2_rows_leave_state_so_the_budget_does_not_grow_forever(self):
+        from datetime import datetime, timedelta
+        latest = datetime.strptime(CYCLE, "%Y%m%d%H")
+        cycles = [(latest - timedelta(hours=6 * n)).strftime("%Y%m%d%H") for n in range(policy.RETENTION["gfs"] + 3)]
+        rows = {f"k{c}": {"model": "gfs", "cycle": c, "hour": 0, "product": "gph500", "domain": "asia", "size": 10,
+                          "sha256": "b" * 64, "file_id": f"r2_{c}"} for c in cycles}
+        rows = {policy.row_key(row): row for row in rows.values()}
+        drive = {"model": "gfs", "cycle": cycles[-1], "hour": 0, "product": "gph500", "domain": "hkor", "size": 10,
+                 "sha256": "c" * 64, "file_id": "drive1"}
+        rows[policy.row_key(drive)] = drive
+        with patch("public_charts.policy.retention_current", return_value=True):
+            pruned = prune_expired_r2_rows(rows)
+        r2_left = [row for row in pruned.values() if r2.is_r2_row(row)]
+        self.assertEqual(len(r2_left), policy.RETENTION["gfs"])
+        self.assertIn(policy.row_key(drive), pruned, "Drive rows follow Drive cleanup, not this pruning")
 
 
 if __name__ == "__main__":
