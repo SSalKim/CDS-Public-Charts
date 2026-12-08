@@ -327,7 +327,7 @@ test("health endpoint and retired manual URLs never call GitHub", async () => {
   const health = await dispatcher.fetch(new Request("https://worker.example/"), env);
   assert.equal(health.status, 200);
   const status=await health.json();
-  assert.equal(status.version, "20261126-charts-handoff-v2");
+  assert.equal(status.version, "20261208-stale-queued-v3");
   assert.deepEqual(status.crons,{charts:"*/1 * * * *",vtg:"9,19,29,39,49,59 * * * *"});
   for (const target of ["gdm", "gdm-check", "dmdw"]) {
     assert.equal((await dispatcher.fetch(new Request(`https://worker.example/?target=${target}`), env)).status, 410);
@@ -363,4 +363,11 @@ test("missing GitHub token and unknown targets never make requests", async () =>
   assert.equal((await dispatcher.runTarget("gdm", env)).ok, false);
   assert.equal((await dispatcher.fetch(new Request("https://worker.example/?target=unknown"), env)).status, 400);
   assert.equal(calls.length, 0);
+});
+
+test("a queued run stuck for hours no longer blocks dispatch", async () => {
+  const { dispatcher } = fixture(url => new URL(url).searchParams.get("status") === "queued"
+    ? Response.json({ workflow_runs: [{ id: 44, status: "queued",
+      created_at: new Date(Date.now() - 3 * 60 * 60 * 1000).toISOString() }] }) : null);
+  assert.equal((await dispatcher.runTarget("charts", env)).skipped, false);
 });
