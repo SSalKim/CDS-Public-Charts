@@ -2,7 +2,7 @@ const GITHUB_API = "https://api.github.com";
 const OWNER = "SSalKim";
 const REF = "main";
 const USER_AGENT = "cds-cloudflare-scheduler";
-const SCHEDULER_VERSION = "20261126-charts-handoff-v2";
+const SCHEDULER_VERSION = "20261208-stale-queued-v3";
 const ACTIVE_STATUSES = ["in_progress", "queued", "waiting", "pending", "requested"];
 // Once the production run has been going this long, one more run is dispatched to wait behind
 // it in the workflow's concurrency group, so GitHub starts it as soon as the slot frees instead
@@ -13,6 +13,10 @@ const HANDOFF_AFTER_MS = 15 * 60 * 1000;
 // list of the latest runs is read too, and a run created this recently that has not completed
 // counts as already dispatched.
 const RECENT_DISPATCH_MS = 3 * 60 * 1000;
+// GitHub can leave a run "queued" forever with no jobs and reject cancelling it (2026-12-07,
+// run 47899677908). A run that has not started this long after creation never blocks dispatch;
+// a real waiting run is at most one production job (under an hour) behind.
+const STALE_UNSTARTED_MS = 2 * 60 * 60 * 1000;
 // Verified empty benchmark record; GitHub rejects both cancel APIs for this run.
 const EMPTY_QUEUED_CHART_RUN_IDS = new Set(["43883299059"]);
 const RETIRED_TARGETS = new Set(["gdm", "gdm-check", "dmdw"]);
@@ -83,7 +87,8 @@ export function createDispatcher(fetcher = fetch, now = () => Date.now()) {
             reason: "Workflow status unavailable; dispatch skipped" };
         }
         const active = check.data.workflow_runs.find(run =>
-          status !== "queued" || !EMPTY_QUEUED_CHART_RUN_IDS.has(String(run.id)));
+          (status !== "queued" || !EMPTY_QUEUED_CHART_RUN_IDS.has(String(run.id))) &&
+          (status === "in_progress" || !(now() - Date.parse(run.created_at ?? "") >= STALE_UNSTARTED_MS)));
         if (active && status === "in_progress" && !handoff) {
           // A missing or unreadable start time never counts as old.
           const started = Date.parse(active.run_started_at ?? "");
