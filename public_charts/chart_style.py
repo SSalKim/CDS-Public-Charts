@@ -55,6 +55,25 @@ def kma_refine_enabled(cycle, profile=PUBLIC_PROFILE):
 
 # KMA's 1.2 C wet-bulb line is ~2.5 px wide on its KIM canvas (ours at 1.2 pt was ~1.5 px).
 WET_BULB_WIDTH = {False: 1.2, True: 2.0}
+# Third KMA refinement (whole cycles): 200/300 hPa W dark red and L red, denser Korea streamlines,
+# thinner ordinary (not every-4th bold) contour lines, 2-3 labels on long height and isotherm lines.
+KMA_STYLE3_CUTOVER = "2026120900"
+
+
+def kma_style3_enabled(cycle, profile=PUBLIC_PROFILE):
+    return profile == PUBLIC_PROFILE and cycle is not None and cycle >= KMA_STYLE3_CUTOVER
+
+
+# Ordinary contour lines: anti-aliased they read a little heavier than KMA's crisp 1 px lines.
+THIN_LINE_SCALE = .85
+# KMA's 200/300 hPa charts: W (warm centre) dark red, L plain red.
+UPPER_JET_CENTER_COLORS = {"W": "#8b0000", "L": "red"}
+STREAM_DENSITY_KOREA_DENSE = 1.6
+# Height and isotherm labels like the thickness labels: one per this many canvas pixels of line,
+# at most CONTOUR_LABELS_MAX per line, CONTOUR_LABEL_GAP apart on one line and a third of it across lines.
+CONTOUR_LABEL_SPACING = 220
+CONTOUR_LABELS_MAX = 3
+CONTOUR_LABEL_GAP = 120
 # Rim of the 1281/1297 m thickness labels (a white halo was lost on the pale green hatch).
 THICKNESS_LABEL_HALO = "#005000"
 
