@@ -1258,7 +1258,8 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
                 steps = surface_steps(domain,profile)
                 levels = np.arange(880, 1083, steps["minor"])
                 obj = contour(pressure, levels, KMA_BLACK, width=np.where((levels-steps.get("anchor",0)) % steps["major"] == 0, LINE_THICK, line_thin if korea else ISOBAR_THIN_ASIA*thin_scale),
-                              label_levels=levels[levels % steps["label"] == 0],valid_mask=field_masks.get("pressure_msl"),quality_kind="pressure")
+                              label_levels=levels[levels % steps["label"] == 0],valid_mask=field_masks.get("pressure_msl"),quality_kind="pressure",
+                              dense_labels=style3 and layout is not None)
                 obj.set_gid("pressure-contours")
                 if not pressure_only:
                     numeric_extrema(np.maximum(precip, 0), "precipitation", threshold,grid=rain_grid,valid_mask=numeric_valid)
