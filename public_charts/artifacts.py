@@ -16,7 +16,8 @@ import requests
 
 MAX_ARCHIVE_BYTES = 64 * 1024 * 1024
 MAX_METADATA_BYTES = 1024 * 1024
-SESSION_PATTERN = re.compile(r"[1-9][0-9]*-[1-9][0-9]*\Z")
+# run id-attempt, plus -N for a helper the coordinator relaunched within the same run.
+SESSION_PATTERN = re.compile(r"[1-9][0-9]*-[1-9][0-9]*(?:-[1-9][0-9]*)?\Z")
 BUDGET_LOG_SECONDS = 300
 BUDGET_LOW_LOG_SECONDS = 60
 BUDGET_LOW_REMAINING = 200

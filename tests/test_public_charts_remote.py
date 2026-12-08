@@ -233,6 +233,78 @@ class RemoteCoordinatorTests(unittest.TestCase):
         self.assertTrue(self.broker.disabled)
         self.assertFalse(self.queue.issued)
 
+    def relaunching(self, relaunches=1):
+        self.broker.relaunches_left = relaunches
+        self.heartbeat()
+        self.clock += 6
+        self.heartbeat(stopped=True)
+
+    def test_stopped_helper_is_relaunched_with_a_new_session(self):
+        self.relaunching()
+        self.assertFalse(self.broker.disabled)
+        self.assertEqual(self.broker.session,SESSION+"-2")
+        self.assertEqual([args[0] for args in self.transport.dispatched],[SESSION,SESSION+"-2"])
+        self.assertTrue(any(event["event"] == "helper_relaunched" for event in self.events))
+        self.assertFalse(self.queue.issued)
+        # The new session's heartbeat takes the reclaimed leads.
+        self.clock += 6
+        self.transport.entries = []
+        self.transport.push({**message("heartbeat",generated_at=self.clock,capacity=2,heavy_capacity=1,
+                                       active=[],stopped=False),"session":SESSION+"-2"})
+        self.broker.tick()
+        self.assertEqual(len(self.broker.leases),2)
+        self.assertEqual(self.transport.controls[-1]["session"],SESSION+"-2")
+
+    def test_no_relaunch_near_the_coordinator_deadline(self):
+        self.clock = self.broker.deadline-299-6
+        self.relaunching()
+        self.assertTrue(self.broker.disabled)
+        self.assertEqual(len(self.transport.dispatched),1)
+
+    def test_no_relaunch_without_helper_work(self):
+        self.broker.relaunches_left = 1
+        self.broker.models = frozenset({"icon"})
+        self.heartbeat(stopped=True)
+        self.assertTrue(self.broker.disabled)
+        self.assertEqual(len(self.transport.dispatched),1)
+
+    def test_relaunches_are_limited(self):
+        self.relaunching(relaunches=1)
+        self.clock += 6
+        self.transport.entries = []
+        self.transport.push({**message("heartbeat",generated_at=self.clock,capacity=0,heavy_capacity=0,
+                                       active=[],stopped=True),"session":SESSION+"-2"})
+        self.broker.tick()
+        self.assertTrue(self.broker.disabled)
+        self.assertEqual(len(self.transport.dispatched),2)
+
+    def test_background_transport_restarts_for_the_relaunched_session(self):
+        broker = RemoteCoordinator(self.transport,SESSION,SHA,self.queue,self.temp.name,
+                                   lambda target,staged:None,clock=lambda:self.clock,
+                                   emit=self.events.append,background=True,relaunches=1)
+        # Pushed first, so the transport thread's first listing already finds it.
+        self.transport.push(message("heartbeat",generated_at=self.clock,capacity=0,heavy_capacity=0,
+                                    active=[],stopped=True))
+        broker.start()
+        self.addCleanup(broker.close)
+        old_thread = broker.io_thread
+        give_up = time.monotonic()+5
+        while broker.session == SESSION and time.monotonic() < give_up:
+            broker.next_poll = 0
+            broker.tick()
+            time.sleep(.05)
+        self.assertEqual(broker.session,SESSION+"-2")
+        self.assertFalse(broker.disabled)
+        self.assertFalse(old_thread.is_alive())
+        self.assertTrue(broker.io_thread.is_alive())
+
+    def test_relaunched_session_ids_are_valid(self):
+        from public_charts.artifacts import validate_session
+        self.assertEqual(validate_session("123-1-2"),"123-1-2")
+        for bad in ("123-1-0","123-1-2-3","123"):
+            with self.assertRaises(ValueError):
+                validate_session(bad)
+
     def test_no_assignments_or_callbacks_after_coordinator_close(self):
         self.heartbeat()
         self.broker.close()

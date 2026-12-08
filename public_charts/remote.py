@@ -37,6 +37,10 @@ HELPER_MODEL_FAILURES = 2
 # Final helper errors that mean the helper itself could not do the work, as opposed to a
 # source that is simply not posted yet.
 HELPER_FAULT_REASONS = frozenset({"source_transfer_budget","helper_incomplete_output"})
+# A helper stops itself after 28 minutes (or 350 artifacts), while a coordinator with backlog may
+# run up to 45. When the helper stops with at least this much coordinator time left and helper work
+# waiting, the coordinator requests a fresh helper session instead of finishing alone.
+RELAUNCH_MIN_SECONDS = 300
 
 
 # Models a GitHub-hosted helper may take unless the repository variable says otherwise. AIFS and
@@ -168,8 +172,10 @@ def import_bundle(message, files, lease, work):
 class RemoteCoordinator:
     def __init__(self, transport, session, code_sha, queue, work, consume, *, minutes=20, clock=time.time,
                  emit=None, can_assign=None, smoke=False, smoke_runner="github-hosted", runner="laptop",
-                 models=None, trial_models=(), background=False):
+                 models=None, trial_models=(), background=False, relaunches=0):
         self.transport, self.session, self.code_sha = transport, validate_session(session), code_sha
+        self.base_session, self.generation = self.session, 1
+        self.relaunches_left, self.relaunch_pending = relaunches, False
         self.queue, self.work, self.consume = queue, work, consume
         self.clock, self.emit = clock, emit or (lambda item: print(json.dumps(item),flush=True))
         self.can_assign = can_assign or (lambda: True)
@@ -326,6 +332,33 @@ class RemoteCoordinator:
         except (ArtifactError,ValueError,OSError,subprocess.SubprocessError) as error:
             self.disable(type(error).__name__)
 
+    def relaunch(self, now):
+        """Request a new helper session after the current one stopped itself; else stay disabled."""
+        candidates = self.queue.helper_candidates(models=self.helper_models()) if self.can_assign() else []
+        if (self.relaunches_left <= 0 or self.smoke or not candidates
+                or now+RELAUNCH_MIN_SECONDS > self.deadline):
+            return False
+        self.relaunches_left -= 1
+        self.stop_transport()
+        while True:
+            try:
+                self.inbox.get_nowait()
+            except Empty:
+                break
+        previous = self.session
+        self.generation += 1
+        self.session = validate_session(f"{self.base_session}-{self.generation}")
+        self.io_stop, self.outbox = threading.Event(), None
+        self.helper_id, self.last_heartbeat, self.started = None, None, now
+        self.capacity, self.heavy_capacity = 0, 0
+        self.reported_active, self.reported_waiting = set(), set()
+        self.progress_sequences, self.trial_target, self.sequence = {}, None, 0
+        self.disabled = False
+        self.emit({"event":"helper_relaunched","previous_session":previous,"session":self.session,
+                   "remaining_seconds":round(self.deadline-now),"candidates":len(candidates)})
+        self.start()
+        return not self.disabled
+
     def disable(self, reason):
         if self.disabled:
             return
@@ -400,6 +433,7 @@ class RemoteCoordinator:
                     self.queue.reclaim(lease["target"])
                 self.leases.clear()
                 self.disabled = True
+                self.relaunch_pending = True
                 self.emit({"event":"helper_stopped","session":self.session})
         elif message.get("kind") == "bundle":
             lease = self.leases.get(message.get("lease"))
@@ -454,6 +488,11 @@ class RemoteCoordinator:
         try:
             if self.background:
                 changed = self._drain_inbox(now)
+                if self.relaunch_pending:
+                    # The rest of the old session's inbox belongs to a helper that has stopped.
+                    self.relaunch_pending = False
+                    self.relaunch(now)
+                    return
             else:
                 run = self.transport.helper_run(self.session) if self.helper_id is None else None
                 if run:
@@ -470,6 +509,10 @@ class RemoteCoordinator:
                             self.transport.delete(item["id"])
                         except ArtifactError:
                             pass
+                        if self.relaunch_pending:
+                            self.relaunch_pending = False
+                            self.relaunch(now)
+                            return
             if self.disabled:
                 return
             if self.last_heartbeat is None and now-self.started > STARTUP_SECONDS:
