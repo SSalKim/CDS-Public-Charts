@@ -40,7 +40,7 @@ from .chart_style import (map_spec, heading_style, source_note_alpha, STYLE_VERS
                          KMA_RED,KMA_BLUE,KMA_BLACK,KMA_GRAY,KMA_WET_BULB,KMA_SNOW_HATCH,LINE_THIN,LINE_THICK,
                          VORT_LEVELS,VORT_COLORS,VORT_OVER,VORT_LINE_COLOR,vorticity_smoothing_km,VORT_LABEL_SPACING,
                          barb_spacing,ISOBAR_THIN_ASIA,LABEL_MIN_LENGTH,GRID_WIDTH,GRID_COLOR,GRID_DASHES,
-                         kim_layout_enabled,upper_center_colors,kma_refine_enabled,WET_BULB_WIDTH,THICKNESS_LABEL_HALO,BAR_LABEL_PAD,LEGACY_IMAGE_SIZES,LEGACY_IMAGE_TRIM,LEGACY_MAP_AXES,
+                         kim_layout_enabled,upper_center_colors,kma_refine_enabled,WET_BULB_WIDTH,kma_style3_enabled,THIN_LINE_SCALE,UPPER_JET_CENTER_COLORS,STREAM_DENSITY_KOREA_DENSE,CONTOUR_LABEL_SPACING,CONTOUR_LABELS_MAX,CONTOUR_LABEL_GAP,THICKNESS_LABEL_HALO,BAR_LABEL_PAD,LEGACY_IMAGE_SIZES,LEGACY_IMAGE_TRIM,LEGACY_MAP_AXES,
                          PUBLIC_PROFILE, PUBLIC_RAIN_LEVELS, PUBLIC_RAIN_COLORS,
                          kim_layout, KIM_TYPE, KMA_SERIF, KMA_SANS, precipitation_edge_levels,precipitation_threshold,
                          PUBLIC_SNOW_LEVELS,PUBLIC_SNOW_COLORS,PUBLIC_SNOW_OVER,SNOW_THRESHOLD,WINTER_HATCH_COLOR,HATCH_WIDTH)
@@ -265,16 +265,16 @@ def thin_screen(screen,cell=1.):
     return screen[keep]
 
 
-def even_stream_arrows(ax,screens,*,lattice,color,bundle_radius=5,bundle_lines=3,step=3.):
-    """Heads at an even spacing over the whole map, like KMA's KIM stream charts.
+def even_head_positions(screens,box,*,lattice,half,bundle_radius=5,bundle_lines=3,step=3.):
+    """(line, arc length) of each head on an even triangular lattice over box (x0, y0, x1, y1).
 
-    Candidate points every step pixels along every line; on a triangular lattice lattice pixels
-    apart, each node takes the nearest candidate within half a spacing that is not in a bundle of
-    converging lines and keeps 0.6 lattice from heads already placed. Heads then spread evenly
-    across continuous flow instead of clustering where one line's stagger lines up with another's.
+    Candidate points every step pixels along every line; each lattice node, lattice pixels apart,
+    takes the nearest candidate within half a spacing that is not in a bundle of converging lines
+    (bundle_lines or more other lines within bundle_radius) and keeps 0.6 lattice from heads
+    already placed. The bundle test runs only for candidates a node reaches, nearest first, which
+    gives the same heads as testing every candidate.
     """
-    half=5*STREAM_ARROW_SCALE/8
-    centres=[];owners=[];arcs=[];geometry=[]
+    geometry=[];centres=[];owners=[];arcs=[]
     for index,screen in enumerate(screens):
         lengths=np.r_[0,np.cumsum(np.linalg.norm(np.diff(screen,axis=0),axis=1))]
         unique=np.r_[True,np.diff(lengths)>1e-6]
@@ -282,37 +282,60 @@ def even_stream_arrows(ax,screens,*,lattice,color,bundle_radius=5,bundle_lines=3
         geometry.append((screen,lengths))
         if len(lengths)<2 or lengths[-1]<2*half+step:
             continue
-        for distance in np.arange(half+step,lengths[-1]-half-step,step):
-            centres.append([np.interp(distance,lengths,screen[:,axis]) for axis in (0,1)])
-            owners.append(index);arcs.append(distance)
+        distance=np.arange(half+step,lengths[-1]-half-step,step)
+        if not len(distance):
+            continue
+        centres.append(np.column_stack([np.interp(distance,lengths,screen[:,axis]) for axis in (0,1)]))
+        owners.append(np.full(len(distance),index));arcs.append(distance)
     if not centres:
-        return []
-    centres=np.asarray(centres);owners=np.asarray(owners);arcs=np.asarray(arcs)
+        return geometry,[]
+    centres=np.concatenate(centres);owners=np.concatenate(owners);arcs=np.concatenate(arcs)
     points=np.concatenate([screen for screen,_ in geometry])
     point_owner=np.concatenate([np.full(len(screen),number) for number,(screen,_) in enumerate(geometry)])
-    near=cKDTree(points).query_ball_point(centres,bundle_radius)
-    free=np.array([len(set(point_owner[hits].tolist())-{own})<bundle_lines for hits,own in zip(near,owners)])
-    centres,owners,arcs=centres[free],owners[free],arcs[free]
-    if not len(centres):
-        return []
+    point_tree=cKDTree(points)
+    free={}
+    def is_free(number):
+        if number not in free:
+            hits=point_tree.query_ball_point(centres[number],bundle_radius)
+            free[number]=len(set(point_owner[hits].tolist())-{owners[number]})<bundle_lines
+        return free[number]
     tree=cKDTree(centres)
-    box=ax.get_window_extent()
-    rows=np.arange(box.y0,box.y1+lattice,lattice*np.sqrt(3)/2)
+    x0,y0,x1,y1=box
+    rows=np.arange(y0,y1+lattice,lattice*np.sqrt(3)/2)
     chosen=[];placed=[]
     for row_number,y in enumerate(rows):
-        for x in np.arange(box.x0+(lattice/2 if row_number%2 else 0),box.x1+lattice,lattice):
-            distance,number=tree.query((x,y),distance_upper_bound=lattice/2)
-            if not np.isfinite(distance):
+        for x in np.arange(x0+(lattice/2 if row_number%2 else 0),x1+lattice,lattice):
+            near=tree.query_ball_point((x,y),lattice/2)
+            if not near:
+                continue
+            near=np.asarray(near)
+            distance=np.hypot(centres[near,0]-x,centres[near,1]-y)
+            number=next((int(near[k]) for k in np.argsort(distance,kind="stable") if distance[k]<lattice/2
+                         and is_free(int(near[k]))),None)
+            if number is None:
                 continue
             centre=centres[number]
             if placed and np.min(np.hypot(*(np.asarray(placed)-centre).T))<.6*lattice:
                 continue
-            placed.append(centre);chosen.append(number)
+            placed.append(centre);chosen.append((int(owners[number]),float(arcs[number])))
+    return geometry,chosen
+
+
+def even_stream_arrows(ax,screens,*,lattice,color,bundle_radius=5,bundle_lines=3,step=3.):
+    """Heads at an even spacing over the whole map, like KMA's KIM stream charts.
+
+    Heads spread evenly across continuous flow instead of clustering where one line's stagger
+    lines up with another's; see even_head_positions.
+    """
+    half=5*STREAM_ARROW_SCALE/8
+    box=ax.get_window_extent()
+    geometry,chosen=even_head_positions(screens,(box.x0,box.y0,box.x1,box.y1),lattice=lattice,half=half,
+                                        bundle_radius=bundle_radius,bundle_lines=bundle_lines,step=step)
     arrows=[]
-    for number in chosen:
-        screen,lengths=geometry[owners[number]]
+    for owner,arc in chosen:
+        screen,lengths=geometry[owner]
         positions=np.array([[np.interp(s,lengths,screen[:,axis]) for axis in (0,1)]
-                            for s in (arcs[number]-half,arcs[number]+half)])
+                            for s in (arc-half,arc+half)])
         tail,head=ax.transData.inverted().transform(positions)
         arrow=FancyArrowPatch(tail,head,transform=ax.transData,arrowstyle="->",mutation_scale=STREAM_ARROW_SCALE,
                              color=color,linewidth=STREAM_LINE_WIDTH+.05,fill=False,shrinkA=0,shrinkB=0,zorder=6,
@@ -596,6 +619,9 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
     kma_drawing = public and kma_style(cycle)
     center_colors = upper_center_colors(cycle, profile)
     kma_refine = kma_refine_enabled(cycle, profile)
+    style3 = kma_style3_enabled(cycle, profile)
+    line_thin = LINE_THIN*THIN_LINE_SCALE if style3 else LINE_THIN
+    thin_scale = THIN_LINE_SCALE if style3 else 1.
     figure = None
     try:
         # Public charts are drawn on KMA's KIM canvas for this product, the map inside KMA's frame.
@@ -709,7 +735,7 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
             ax.text(120, 70, "70N", transform=plate, fontsize=fs(5.4), color="#555555", ha="center", va="bottom",
                     bbox={"facecolor":"white", "edgecolor":"none", "alpha":.65, "pad":.3}, zorder=7)
 
-        def contour(value, levels, color="black", width=.55, text_size=7.7, smooth=True, label_levels=None, label_color=None,valid_mask=None,quality_kind=None,sparse_zero=False,zorder=5,label_spacing=None):
+        def contour(value, levels, color="black", width=.55, text_size=7.7, smooth=True, label_levels=None, label_color=None,valid_mask=None,quality_kind=None,sparse_zero=False,zorder=5,label_spacing=None,dense_labels=False):
             values = smooth_valid(value,sigma,valid_mask) if smooth else value
             allowed = visible if valid_mask is None else visible & valid_mask
             obj = ax.contour(projected[:, :, 0], projected[:, :, 1], np.ma.masked_where(~allowed, values),
@@ -757,15 +783,52 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
                             text.remove()
                     obj.labelTexts=retained
                 else:
-                    thin_labels(obj,label_spacing,LABEL_MIN_LENGTH[domain] if public else 0)
+                    thin_labels(obj,label_spacing,LABEL_MIN_LENGTH[domain] if public else 0,dense=dense_labels)
             return obj
 
-        def thin_labels(obj,spacing,min_length):
+        def dense_label_points(obj,min_length):
+            """Label points along each labelled line: one per CONTOUR_LABEL_SPACING canvas pixels, at
+            most CONTOUR_LABELS_MAX per line, CONTOUR_LABEL_GAP apart on a line and a third of that
+            from other lines' labels. Longer lines are labelled first; a line shorter than
+            min_length gets none."""
+            scale=figure.dpi/layout["dpi"]
+            box=ax.get_window_extent()
+            margin=12*scale
+            lines=[]
+            for level in sorted(set(obj.labelLevelList)):
+                for segment in obj.allsegs[list(obj.levels).index(level)]:
+                    if len(segment)<2:
+                        continue
+                    screen=ax.transData.transform(segment)
+                    arc=np.r_[0,np.cumsum(np.hypot(*np.diff(screen,axis=0).T))]
+                    lines.append((arc[-1]/scale,segment,screen,arc))
+            lines.sort(key=lambda item:-item[0])
+            chosen=[];chosen_screen=[]
+            for length,segment,screen,arc in lines:
+                if length<min_length:
+                    continue
+                count=max(1,min(CONTOUR_LABELS_MAX,int(length//CONTOUR_LABEL_SPACING)))
+                own=[]
+                for k in range(count):
+                    at=int(np.argmin(np.abs(arc-arc[-1]*(k+.5)/count)))
+                    point=screen[at]
+                    if not (box.x0+margin<point[0]<box.x1-margin and box.y0+margin<point[1]<box.y1-margin):
+                        continue
+                    if any(np.hypot(*(point-other))<CONTOUR_LABEL_GAP*scale for other in own):
+                        continue
+                    if any(np.hypot(*(point-other))<CONTOUR_LABEL_GAP*scale/3 for other in chosen_screen):
+                        continue
+                    own.append(point);chosen_screen.append(point);chosen.append(segment[at])
+            return chosen
+
+        def thin_labels(obj,spacing,min_length,dense=False):
             """Keep labels on long enough lines and apart from each other, then cut the line only
-            under the labels that stay: labels are first placed without cutting, chosen, and re-added."""
+            under the labels that stay: labels are first placed without cutting, chosen, and re-added.
+            dense: labels at dense_label_points instead of matplotlib's one per line."""
             if not obj.labelTexts:
                 return
-            points=[np.asarray(text.get_position()) for text in obj.labelTexts]
+            points=(dense_label_points(obj,min_length) if dense else
+                    [np.asarray(text.get_position()) for text in obj.labelTexts])
             while obj.labelTexts:
                 obj.pop_label()
             obj.labelXYs=[]
@@ -798,20 +861,21 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
             levels = np.arange(0, 15001 if level in (200, 300, 500) else 4501, steps["height"])
             major = (levels-steps["height_anchor"]) % steps["height_major"] == 0
             labelled = (levels-steps["height_anchor"]) % steps["height_label"] == 0
-            obj = contour(value, levels, color or steps["height_color"], np.where(major, LINE_THICK, LINE_THIN), label_levels=levels[labelled],valid_mask=field_masks.get(level),quality_kind=level)
+            obj = contour(value, levels, color or steps["height_color"], np.where(major, LINE_THICK, line_thin), label_levels=levels[labelled],valid_mask=field_masks.get(level),quality_kind=level,dense_labels=style3 and layout is not None)
             obj.set_gid("height-contours")
 
         def temperature_contour(value, level, major_every=None):
             steps = contour_steps(domain, level,profile,kma=kma_drawing,refine=kma_refine)
             levels = np.arange(-99 if level < 700 else -60, 51, steps["temperature"])
             major = steps["temperature"]*major_every if major_every is not None else steps["temperature_major"]
-            widths = np.where((levels-steps.get("temperature_anchor",0)) % major == 0, LINE_THICK, LINE_THIN) if major else LINE_THIN
+            widths = np.where((levels-steps.get("temperature_anchor",0)) % major == 0, LINE_THICK, line_thin) if major else line_thin
             labels = levels[levels%steps["temperature_label"]==0] if product=="gph500" and "temperature_label" in steps else None
             if kma_drawing and korea and steps["temperature"] == 1:
                 labels = levels[levels % 2 == 0]  # KIM Korea charts: 1 C isotherms, numbers every 2 C
             # KMA style: isotherms sit under the height contours.
             obj = contour(value, levels, KMA_RED, widths, 7 if level >= 700 else 7.7,
-                          label_levels=labels,valid_mask=field_masks.get(level),zorder=4.8 if kma_drawing else 5)
+                          label_levels=labels,valid_mask=field_masks.get(level),zorder=4.8 if kma_drawing else 5,
+                          dense_labels=style3 and layout is not None)
             obj.set_gid("temperature-contours")
 
         def filled(value, levels, colors, over,valid_mask=None,grid=None,colorbar_levels=None,colorbar_extendfrac=0):
@@ -907,7 +971,7 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
             v=RegularGridInterpolator((arrays["latitude"],arrays["longitude"]),arrays[f"wind_v_{level}"],bounds_error=False,fill_value=np.nan)(points)
             ru,rv=projection.transform_vectors(plate,geographic[:,:,0],geographic[:,:,1],u,v)
             # The Asia map packs a larger area into a similar frame; KMA draws more lines there.
-            density=STREAM_DENSITY["hkor" if korea else "asia"]
+            density=STREAM_DENSITY_KOREA_DENSE if korea and style3 else STREAM_DENSITY["hkor" if korea else "asia"]
             if FAST_STREAMLINES:
                 # Same trajectories as cartopy's GeoAxes.streamplot: regrid to the density grid over
                 # the map extent exactly as cartopy does, then integrate every seed at once.
@@ -1193,7 +1257,7 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
                 pressure = arrays["pressure_msl"] / 100
                 steps = surface_steps(domain,profile)
                 levels = np.arange(880, 1083, steps["minor"])
-                obj = contour(pressure, levels, KMA_BLACK, width=np.where((levels-steps.get("anchor",0)) % steps["major"] == 0, LINE_THICK, LINE_THIN if korea else ISOBAR_THIN_ASIA),
+                obj = contour(pressure, levels, KMA_BLACK, width=np.where((levels-steps.get("anchor",0)) % steps["major"] == 0, LINE_THICK, line_thin if korea else ISOBAR_THIN_ASIA*thin_scale),
                               label_levels=levels[levels % steps["label"] == 0],valid_mask=field_masks.get("pressure_msl"),quality_kind="pressure")
                 obj.set_gid("pressure-contours")
                 if not pressure_only:
@@ -1224,10 +1288,10 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
             elif product=="acptot_snow":
                 numeric_extrema(np.maximum(precip, 0), "precipitation", threshold, grid=rain_grid,valid_mask=numeric_valid)
                 heights=np.arange(0,4501,30)
-                obj=contour(arrays["geopotential_925"]/9.80665,heights,KMA_BLACK,np.where((heights-810)%60==0,LINE_THICK,LINE_THIN),quality_kind=925)
+                obj=contour(arrays["geopotential_925"]/9.80665,heights,KMA_BLACK,np.where((heights-810)%60==0,LINE_THICK,line_thin),quality_kind=925)
                 obj.set_gid("snow-height-contours")
                 temperatures=np.arange(-60,4,3)
-                obj=contour(arrays["temperature_925"]-273.15,temperatures,KMA_RED,np.where(temperatures%6==0,LINE_THICK,LINE_THIN))
+                obj=contour(arrays["temperature_925"]-273.15,temperatures,KMA_RED,np.where(temperatures%6==0,LINE_THICK,line_thin))
                 obj.set_gid("snow-temperature-contours")
                 obj=contour(arrays["wet_bulb_2m"],[1.2],KMA_WET_BULB,WET_BULB_WIDTH[kma_refine],label_levels=[],valid_mask=field_masks.get("wet_bulb_2m"))
                 obj.set_gid("wet-bulb-contour")
@@ -1302,7 +1366,7 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
             filled(speed,levels,colors,colors[-1],visible)
             isotachs=stream_isotach_levels(domain,level)
             bold=stream_isotach_bold_levels(isotachs,level)
-            obj=contour(speed,isotachs,KMA_RED,[LINE_THICK if value in bold else LINE_THIN for value in isotachs],smooth=False)
+            obj=contour(speed,isotachs,KMA_RED,[LINE_THICK if value in bold else line_thin for value in isotachs],smooth=False)
             obj.set_gid("stream-isotach-contours")
             # As on KMA's charts the streamlines (zorder 6) pass over the isotach labels, which
             # matplotlib would otherwise put two levels above their contours.
@@ -1326,7 +1390,7 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
                 else:
                     cax.set_axis_off()
                 levels=np.arange(3000,6601,30 if korea else 60)
-                obj=contour(thickness,levels,"blue",np.where((levels-5580)%((30 if korea else 60)*4)==0,.95,.4))
+                obj=contour(thickness,levels,"blue",np.where((levels-5580)%((30 if korea else 60)*4)==0,.95,.4*thin_scale))
                 obj.set_gid("thickness-contours")
                 centers(thickness,(("H",True,center_colors["H"]),("L",False,center_colors["L"])),"height")
                 barbs(700,5 if korea else 20)
@@ -1338,7 +1402,7 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
                 filled(theta,THETA_LEVELS,colors,colors[-1])
                 contour(theta,np.arange(240,421,3 if korea else 6),"#666666",.25,6.5,smooth=False)
                 levels=np.arange(1800,4201,30 if korea else 60)
-                obj=contour(thickness,levels,"black",np.where((levels-3000)%((30 if korea else 60)*4)==0,.95,.4))
+                obj=contour(thickness,levels,"black",np.where((levels-3000)%((30 if korea else 60)*4)==0,.95,.4*thin_scale))
                 obj.set_gid("thickness-contours")
                 hatch(thickness,2760,2820,"red")
                 centers(thickness,(("H",True,center_colors["H"]),("L",False,center_colors["L"])),"height")
@@ -1431,13 +1495,14 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
                 if korea:
                     colors[0] = "#7ef3f3"
                 filled(speed, ISOTACH_LEVELS, colors, colors[-1],visible if valid_mask is None else valid_mask)
-                speed_contours=contour(speed, np.arange(50 if public else 25, 251, 25), KMA_BLACK, .3, 7,valid_mask=valid_mask,smooth=False)
+                speed_contours=contour(speed, np.arange(50 if public else 25, 251, 25), KMA_BLACK, .3*thin_scale, 7,valid_mask=valid_mask,smooth=False)
                 speed_contours.set_gid("isotach-contours")
                 title = f"{level}hPa GPH(m), Temp(C), Isotach(>50kt)" if public else f"{level}hPa GPH(m), Temp(C), Wind Speed(kt)"
             height_contour(height, level)
             temperature_contour(temp, level)
-            centers(height, (("H", True, center_colors["H"]), ("L", False, center_colors["L"])), "height",valid_mask)
-            centers(temp, (("W", True, center_colors["W"]), ("C", False, center_colors["C"])), "temperature",valid_mask)
+            level_colors = {**center_colors, **UPPER_JET_CENTER_COLORS} if style3 and level in (200, 300) else center_colors
+            centers(height, (("H", True, level_colors["H"]), ("L", False, level_colors["L"])), "height",valid_mask)
+            centers(temp, (("W", True, level_colors["W"]), ("C", False, level_colors["C"])), "temperature",valid_mask)
         else:
             level = int(product[-3:])
             theta = equivalent_potential_temperature(arrays, level)
