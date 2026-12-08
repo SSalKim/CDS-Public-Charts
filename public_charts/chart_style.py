@@ -57,7 +57,7 @@ def kma_refine_enabled(cycle, profile=PUBLIC_PROFILE):
 WET_BULB_WIDTH = {False: 1.2, True: 2.0}
 # Third KMA refinement (whole cycles): 200/300 hPa W dark red and L red, denser Korea streamlines,
 # thinner ordinary (not every-4th bold) contour lines, 2-3 labels on long height and isotherm lines.
-KMA_STYLE3_CUTOVER = "2026120900"
+KMA_STYLE3_CUTOVER = "2026120812"
 
 
 def kma_style3_enabled(cycle, profile=PUBLIC_PROFILE):
