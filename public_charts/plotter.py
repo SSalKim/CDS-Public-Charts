@@ -1013,10 +1013,10 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
             ax.plot(lon, lat, marker="x", markersize=CENTER_MARKER_SIZE*.7, color=color,
                     markeredgewidth=CENTER_MARKER_WIDTH, transform=plate, zorder=zorder)
 
-        def kma_centers(value, modes, kind, valid_mask=None, *, strict=False):
+        def kma_centers(value, modes, kind, valid_mask=None, *, strict=False, level=None):
             rule = kma_center_rule(domain, "temperature_strict" if strict and kind == "temperature" else kind)
             radii = (rule["radius"], rule["radius"]*2) if domain == "asia" and kind in ("pressure", "height") else (rule["radius"],)
-            quality_kind = "pressure" if kind == "pressure" else int(product[-3:]) if kind == "height" and not product.startswith("thk") else None
+            quality_kind = "pressure" if kind == "pressure" else (level or int(product[-3:])) if kind == "height" and not product.startswith("thk") else None
 
             def usable(high, prominence):
                 found = {}
@@ -1088,9 +1088,9 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
                                 fontsize=fs(size), ha="center", va=va, zorder=9, annotation_clip=False,
                                 path_effects=stroke, clip_on=True, gid=f"center-{kind}-{mark}").set_clip_path(ax.patch)
 
-        def centers(value, modes, kind,valid_mask=None,*,strict=False):
+        def centers(value, modes, kind,valid_mask=None,*,strict=False,level=None):
             if public and kma_style(cycle):
-                return kma_centers(value, modes, kind, valid_mask, strict=strict)
+                return kma_centers(value, modes, kind, valid_mask, strict=strict, level=level)
             merged=None
             def candidates_for(high):
                 if strict:
@@ -1125,7 +1125,7 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
                     if point is None:
                         continue
                     lon, lat, px, py, _, _ = point
-                    quality_kind="pressure" if kind=="pressure" else int(product[-3:]) if kind=="height" and not product.startswith("thk") else None
+                    quality_kind="pressure" if kind=="pressure" else (level or int(product[-3:])) if kind=="height" and not product.startswith("thk") else None
                     if contour_filter is not None and quality_kind is not None and contour_filter(np.array([[lon,lat]]),actual,quality_kind):
                         continue
                     pin(lon, lat, color)
@@ -1350,6 +1350,12 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
                         halo=THICKNESS_LABEL_HALO if kma_refine else "white"
                         text.set_path_effects([effects.withStroke(linewidth=1. if kma_refine else 1.5,foreground=halo)])
                 barbs(925,5)
+                if style3:
+                    # Same 925 hPa H/L and W/C markers as the ept925 Korea chart.
+                    centers(arrays["geopotential_925"]/9.80665,(("H",True,center_colors["H"]),("L",False,center_colors["L"])),
+                            "height",field_masks.get(925),level=925)
+                    centers(arrays["temperature_925"]-273.15,(("W",True,center_colors["W"]),("C",False,center_colors["C"])),
+                            "temperature",field_masks.get(925))
                 title=f"925hPa CHT, 1000-850 Thick.(m), sfc_Tw(1.2C) and Accum.Snow(kg/m2)[{hour-precipitation_hours:03}-{hour:03}]"
             else:
                 title = f"Total Accumulated Precip(mm)[000-{hour:03}]"
