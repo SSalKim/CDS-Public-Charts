@@ -4,7 +4,7 @@ const path = require('node:path');
 async function main() {
   const {DefaultArtifactClient} = await import('@actions/artifact');
   const [name, directory] = process.argv.slice(2);
-  if (!/^chart-(control|result)-[0-9]+-[0-9]+-[0-9]{6}$/.test(name)) {
+  if (!/^chart-(control|result)-[0-9]+-[0-9]+(-[0-9]+)?-[0-9]{6}$/.test(name)) {
     throw new Error('Invalid artifact name');
   }
   const root = path.resolve(directory);
