@@ -40,7 +40,7 @@ from .chart_style import (map_spec, heading_style, source_note_alpha, STYLE_VERS
                          KMA_RED,KMA_BLUE,KMA_BLACK,KMA_GRAY,KMA_WET_BULB,KMA_SNOW_HATCH,LINE_THIN,LINE_THICK,
                          VORT_LEVELS,VORT_COLORS,VORT_OVER,VORT_LINE_COLOR,vorticity_smoothing_km,VORT_LABEL_SPACING,
                          barb_spacing,ISOBAR_THIN_ASIA,LABEL_MIN_LENGTH,GRID_WIDTH,GRID_COLOR,GRID_DASHES,
-                         kim_layout_enabled,upper_center_colors,kma_refine_enabled,WET_BULB_WIDTH,kma_style3_enabled,THIN_LINE_SCALE,UPPER_JET_CENTER_COLORS,STREAM_DENSITY_KOREA_DENSE,CONTOUR_LABEL_SPACING,CONTOUR_LABELS_MAX,CONTOUR_LABEL_GAP,THICKNESS_LABEL_HALO,BAR_LABEL_PAD,LEGACY_IMAGE_SIZES,LEGACY_IMAGE_TRIM,LEGACY_MAP_AXES,
+                         kim_layout_enabled,upper_center_colors,kma_refine_enabled,WET_BULB_WIDTH,kma_style3_enabled,THIN_LINE_SCALE,UPPER_JET_CENTER_COLORS,WINTER_925_CENTER_COLORS,STREAM_DENSITY_KOREA_DENSE,CONTOUR_LABEL_SPACING,CONTOUR_LABELS_MAX,CONTOUR_LABEL_GAP,THICKNESS_LABEL_HALO,BAR_LABEL_PAD,LEGACY_IMAGE_SIZES,LEGACY_IMAGE_TRIM,LEGACY_MAP_AXES,
                          PUBLIC_PROFILE, PUBLIC_RAIN_LEVELS, PUBLIC_RAIN_COLORS,
                          kim_layout, KIM_TYPE, KMA_SERIF, KMA_SANS, precipitation_edge_levels,precipitation_threshold,
                          PUBLIC_SNOW_LEVELS,PUBLIC_SNOW_COLORS,PUBLIC_SNOW_OVER,SNOW_THRESHOLD,WINTER_HATCH_COLOR,HATCH_WIDTH)
@@ -1351,10 +1351,11 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
                         text.set_path_effects([effects.withStroke(linewidth=1. if kma_refine else 1.5,foreground=halo)])
                 barbs(925,5)
                 if style3:
-                    # Same 925 hPa H/L and W/C markers as the ept925 Korea chart.
-                    centers(arrays["geopotential_925"]/9.80665,(("H",True,center_colors["H"]),("L",False,center_colors["L"])),
+                    # 925 hPa H/L and W/C found as on the ept925 Korea chart, in KMA's winter-panel colours.
+                    colors925=WINTER_925_CENTER_COLORS
+                    centers(arrays["geopotential_925"]/9.80665,(("H",True,colors925["H"]),("L",False,colors925["L"])),
                             "height",field_masks.get(925),level=925)
-                    centers(arrays["temperature_925"]-273.15,(("W",True,center_colors["W"]),("C",False,center_colors["C"])),
+                    centers(arrays["temperature_925"]-273.15,(("W",True,colors925["W"]),("C",False,colors925["C"])),
                             "temperature",field_masks.get(925))
                 title=f"925hPa CHT, 1000-850 Thick.(m), sfc_Tw(1.2C) and Accum.Snow(kg/m2)[{hour-precipitation_hours:03}-{hour:03}]"
             else:
