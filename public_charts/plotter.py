@@ -1292,7 +1292,7 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
                 obj=contour(arrays["geopotential_925"]/9.80665,heights,KMA_BLACK,np.where((heights-810)%60==0,LINE_THICK,line_thin),quality_kind=925)
                 obj.set_gid("snow-height-contours")
                 temperatures=np.arange(-60,4,3)
-                obj=contour(arrays["temperature_925"]-273.15,temperatures,KMA_RED,np.where(temperatures%6==0,LINE_THICK,line_thin))
+                obj=contour(arrays["temperature_925"]-273.15,temperatures,KMA_RED,np.where(temperatures%6==0,LINE_THICK,line_thin),dense_labels=style3 and layout is not None)
                 obj.set_gid("snow-temperature-contours")
                 obj=contour(arrays["wet_bulb_2m"],[1.2],KMA_WET_BULB,WET_BULB_WIDTH[kma_refine],label_levels=[],valid_mask=field_masks.get("wet_bulb_2m"))
                 obj.set_gid("wet-bulb-contour")
