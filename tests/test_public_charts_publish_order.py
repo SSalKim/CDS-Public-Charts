@@ -72,6 +72,14 @@ class PublishOrderTests(unittest.TestCase):
         self.assertEqual(self.order.held(rows, set(rows), {}, uploading), set(rows))
         self.assertEqual(self.order.held(rows, set(rows), {}, {policy.row_key(row("aifs", 6, "acptot", "hkor"))}), set())
 
+    def test_an_earlier_lead_without_the_product_does_not_hold_or_fail(self):
+        # UKMO 00/12Z: hour 156 is a full-catalog lead, hour 144 only has Korea precipitation.
+        upper = row("ukmo", 156, "gph500", "asia")
+        precipitation = row("ukmo", 156, "acptot", "hkor")
+        rows = keyed(upper, precipitation)
+        held = self.order.held(rows, set(rows), self.unfinished("ukmo", 144))
+        self.assertEqual(held, {policy.row_key(precipitation)})
+
     def test_tracking_ends_when_the_lead_is_public(self):
         rows = keyed(row("cmc", 81))
         self.order.held(rows, set(rows), self.unfinished("cmc", 54))

@@ -20,7 +20,9 @@ class PublishOrder:
         public. unfinished: {(model, cycle): {hour: expected keys}} of leads still being made or
         ready to start. uploading: keys whose upload has not finished. An image waits while an
         earlier lead of its model cycle is unfinished and still lacks the same product and domain,
-        or is uploading it. A lead waits at most hold_seconds from its first wait."""
+        or is uploading it. A lead waits at most hold_seconds from its first wait. The earlier key is
+        built without policy.key, since an earlier lead may not carry the product at all (UKMO
+        00/12Z leads up to 144 h are Korea precipitation only) and is then simply not waited for."""
         now = self.clock()
         unfinished = {cycle:{hour:frozenset(keys) for hour,keys in hours.items()} for cycle,hours in unfinished.items()}
         for key in uploading:
@@ -36,7 +38,7 @@ class PublishOrder:
             model, cycle, hour = lead = row["model"], row["cycle"], row["hour"]
             present.add(lead)
             behind = [earlier for earlier,expected in unfinished.get((model,cycle),{}).items()
-                      if earlier < hour and (missing := policy.key(model,cycle,earlier,row["product"],row["domain"]))
+                      if earlier < hour and (missing := f"{model}/{cycle}/{earlier:03}/{row['product']}/{row['domain']}")
                       in expected and missing not in rows]
             if not behind:
                 continue
