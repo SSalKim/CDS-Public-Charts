@@ -624,6 +624,20 @@ class ArtifactTests(unittest.TestCase):
         self.assertEqual([line["remaining"] for line in lines],[4000,3000,140])
         self.assertEqual((lines[0]["limit"],lines[0]["resource"]),(5000,"core"))
 
+    def test_relaunched_session_artifact_names_are_accepted(self):
+        transport = GitHubArtifacts("owner/repo","private-token")
+        done = Mock(returncode=0,stdout='CHART_ARTIFACT_RESPONSE {"id": 7}'+chr(10))
+        with patch("public_charts.artifacts.subprocess.run",return_value=done) as run:
+            for name in ("chart-control-123-1-000000","chart-control-123-1-2-000000","chart-result-123-1-3-000012"):
+                with self.subTest(name=name):
+                    self.assertEqual(transport.upload(name,{"kind":"control"}),7)
+            self.assertEqual(run.call_count,3)
+            for name in ("chart-control-123-1-0-000000","chart-control-123-1-2-3-000000","chart-control-123-000000"):
+                with self.subTest(name=name),self.assertRaises(ArtifactError):
+                    transport.upload(name,{"kind":"control"})
+        script = (Path(__file__).parents[1]/"public_charts/transport/upload.cjs").read_text(encoding="utf-8")
+        self.assertIn("[0-9]+-[0-9]+(-[0-9]+)?-[0-9]{6}",script)
+
     def test_malformed_api_artifact_entries_fail_closed(self):
         transport = GitHubArtifacts("owner/repo","private-token")
         for data in ({"artifacts":[None]}, {"artifacts":[{"name":"chart-control-test"}]}, []):

@@ -152,7 +152,8 @@ class GitHubArtifacts:
     def upload(self, name, manifest, files=None):
         if self.created >= 400:
             raise ArtifactError("Artifact production limit reached")
-        if not re.fullmatch(r"chart-(?:control|result)-[1-9][0-9]*-[1-9][0-9]*-[0-9]{6}", name):
+        # The session part follows SESSION_PATTERN, including a relaunched helper's -N suffix.
+        if not re.fullmatch(r"chart-(?:control|result)-[1-9][0-9]*-[1-9][0-9]*(?:-[1-9][0-9]*)?-[0-9]{6}", name):
             raise ArtifactError("Unexpected artifact name")
         with tempfile.TemporaryDirectory(prefix="chart-transfer-") as directory:
             root = Path(directory)
