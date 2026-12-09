@@ -246,6 +246,8 @@ def upper_center_colors(cycle, profile=PUBLIC_PROFILE):
 # Kept in this module so the palette quantizer reserves them exactly.
 KMA_RED = "#ff0000"
 KMA_BLUE = "#0000cd"
+# KMA winter 925 hPa panel: H and C blue, L red, W dark red (unlike the upper-air charts).
+WINTER_925_CENTER_COLORS = {"H": KMA_BLUE, "L": KMA_RED, "W": "#8b0000", "C": KMA_BLUE}
 KMA_BLACK = "#000000"
 KMA_GRAY = "#666666"
 KMA_WET_BULB = "#ffa300"
