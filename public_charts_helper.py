@@ -88,8 +88,16 @@ class ComputeHelper:
                 and time.time() < lease["expires_at"] and time.time() < self.control.get("deadline",0))
 
     def can_schedule(self):
-        if self.transport.created >= 350 or time.time()-self.started >= 28*60:
+        """New leads may start: the coordinator's control is live and fewer than 350 artifacts were made.
+
+        The helper has no clock limit of its own; the control deadline is the coordinator's deadline
+        plus the lease allowance, so it works as long as the coordinator does."""
+        if self.transport.created >= 350:
             return False
+        return self.can_finish()
+
+    def can_finish(self):
+        """Leads the helper already holds may still be rendered and returned."""
         if not self.control:
             return time.time()-self.started < 180
         return not self.control.get("stop") and time.time() < self.control["valid_until"] and time.time() < self.control["deadline"]
@@ -102,7 +110,8 @@ class ComputeHelper:
 
     def heartbeat(self, stopped=False):
         budget = self.memory_budget.snapshot()
-        capacity = 0 if stopped else budget["capacity"]
+        # A helper that takes no new leads reports no capacity, so its waiting leases go back.
+        capacity = 0 if stopped or not self.can_schedule() else budget["capacity"]
         with self.assignment_lock:
             active = list(self.tokens.values())
             waiting = [lease["id"] for lease in self.control.get("leases",[])
@@ -249,7 +258,7 @@ class ComputeHelper:
             execute_leads(self.queue,self.work,self.workers,self.consume,streaming=True,
                           prefetch=not self.smoke, renderer=smoke_renderer if self.smoke else None,
                           refresh=self.targets,refresh_seconds=5,keep_alive=self.can_schedule,
-                          can_schedule=self.can_schedule,on_idle=self.tick,
+                          can_schedule=self.can_schedule,can_finish=self.can_finish,on_idle=self.tick,
                           target_valid=self.target_valid,
                           progress=self.progress,memory_budget=self.memory_budget,
                           helper_memory_wait=30 if self.reclaim else None)
