@@ -464,6 +464,11 @@ class LeadQueue:
                 for pool in ("local","remote")}
 
     @_queue_locked
+    def slowest_lead(self, pool, model):
+        """Seconds of the slowest recent finished lead of model in pool ("local" or "remote"), or None."""
+        return max(self.lead_seconds[pool].get(model) or (),default=None)
+
+    @_queue_locked
     def front_pools(self):
         """{model: pool that takes the front} for tail_models; the other pool takes the latest lead.
 
@@ -668,7 +673,7 @@ def exit_record(pid, process, timeout=5):
 def execute_leads(queue, work, workers, consume, *, force=False, raw_override=None,
                   renderer=None, started=None, refresh=None, refresh_seconds=120,
                   can_schedule=None, idle_seconds=120, streaming=False, prefetch=False,
-                  prefetcher=None, progress=None, on_idle=None, cleanup_staged=True, keep_alive=None,
+                  prefetcher=None, progress=None, on_idle=None, cleanup_staged=True, keep_alive=None, can_finish=None,
                   memory_budget=None, can_prepare=None, target_valid=None, prepare_workers=2,
                   helper_memory_wait=None):
     """consume runs only on the main process, including after renderer failures."""
@@ -851,6 +856,8 @@ def execute_leads(queue, work, workers, consume, *, force=False, raw_override=No
                                         task_flags[task_slots[future]]=1
                             drain_events()
                             scheduling = can_schedule is None or can_schedule()
+                            # can_finish: once no new lead may start, leads already prepared may still render.
+                            finishing = scheduling or bool(can_finish and can_finish())
                             preparation_allowed = scheduling and (can_prepare is None or can_prepare())
                             if refresh and preparation_allowed and time.monotonic() >= next_refresh:
                                 queue.refresh(refresh())
@@ -870,7 +877,8 @@ def execute_leads(queue, work, workers, consume, *, force=False, raw_override=No
                                     any(kind == "prepare" and queue.priority(item)[0] == 0 for kind,item in pending.values())
                                     or any(queue.priority(item)[0] == 0 for item,_ in prepared)
                                     or queue.operational_waiting(active))
-                                slot_open = (not refresh_waits and scheduling and (can_schedule is None or can_schedule())
+                                slot_open = (not refresh_waits and finishing
+                                             and (can_schedule is None or can_schedule() or bool(can_finish and can_finish()))
                                              and sum(kind == "render" for kind,_ in pending.values()) < workers)
                                 if slot_open and memory_budget.can_start("render",target):
                                     submit_render(target, preparation)
@@ -940,7 +948,7 @@ def execute_leads(queue, work, workers, consume, *, force=False, raw_override=No
                                 if keep_alive and keep_alive():
                                     stop.wait(.2)
                                     continue
-                                if not scheduling or (not prepared and
+                                if not finishing or not scheduling and not prepared or (scheduling and not prepared and
                                         (not refresh or time.monotonic() - last_progress >= idle_seconds)):
                                     break
                                 stop.wait(.2)

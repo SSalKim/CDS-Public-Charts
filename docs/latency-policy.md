@@ -42,7 +42,14 @@ minutes, never past 40 minutes from the start of the run, and only if at least
 three minutes of preparation remain. Later leads of cycles already in progress
 never trigger it. The workflow timeout is 55 minutes to cover this.
 The helper admission deadline is updated with the coordinator; existing lease
-hard limits, the helper's 28-minute process limit and workflow timeouts still apply.
+hard limits and workflow timeouts still apply.
+
+The helper has no clock limit of its own. It takes new leads while the coordinator's
+control is live (until the coordinator deadline plus the 8-minute lease allowance) and
+while it has created fewer than 350 artifacts. After that it still renders and returns
+the leads it already holds, reporting no capacity so unstarted leases go back. Within
+20 minutes of the lease limit, a model is leased to the helper only if 1.2 times its
+slowest recent helper lead (or 10 minutes, with none yet) still fits before that limit.
 
 ICON uses its exact-cycle static compressed feed first, retaining v1 fallback.
 The per-request limit is 15 seconds, including transfers, with 5/8-second socket

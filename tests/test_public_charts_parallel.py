@@ -756,6 +756,16 @@ class StagingTests(unittest.TestCase):
             self.assertEqual(starts, [])
             self.assertEqual(received, [])
 
+    def test_a_prepared_lead_still_renders_while_finishing_held_work(self):
+        with tempfile.TemporaryDirectory() as directory:
+            work, received = Path(directory), []
+            execute_leads(LeadQueue([target(), target(hour=6)], set(), 2), work, 1,
+                          lambda item, staged: received.append((item["hour"], staged["error"])),
+                          renderer=every_product_renderer, prefetch=True, prefetcher=prepare_then_stop,
+                          prepare_workers=1, can_schedule=lambda: not (work / "memory-guard").exists(),
+                          can_finish=lambda: True)
+            self.assertEqual(received, [(0, None)])
+
     def test_prepared_lead_returns_when_memory_never_admits_render(self):
         class Budget(WorkerMemoryBudget):
             def can_start(self,phase="render",target=None):

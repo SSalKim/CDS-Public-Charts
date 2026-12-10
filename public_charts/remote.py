@@ -37,10 +37,17 @@ HELPER_MODEL_FAILURES = 2
 # Final helper errors that mean the helper itself could not do the work, as opposed to a
 # source that is simply not posted yet.
 HELPER_FAULT_REASONS = frozenset({"source_transfer_budget","helper_incomplete_output"})
-# A helper stops itself after 28 minutes (or 350 artifacts), while a coordinator with backlog may
-# run up to 45. When the helper stops with at least this much coordinator time left and helper work
-# waiting, the coordinator requests a fresh helper session instead of finishing alone.
+# A helper works until the coordinator's lease limit (below) or until it has created 350 artifacts,
+# and then finishes the leads it already holds. When it stops with at least this much coordinator
+# time left and helper work waiting, the coordinator requests a fresh helper session instead of
+# finishing alone.
 RELAUNCH_MIN_SECONDS = 300
+# Helper leases, and the helper itself, may outlive the coordinator's deadline by this much so
+# leads already handed out can finish.
+AFTER_DEADLINE_SECONDS = 480
+# Near the end of a run a model goes to the helper only if its slowest recent helper lead, with
+# this margin, still fits before the lease limit; a model with no helper lead yet needs LEASE_SECONDS.
+FINISH_MARGIN = 1.2
 
 
 # Models a GitHub-hosted helper may take unless the repository variable says otherwise. AIFS and
@@ -209,6 +216,15 @@ class RemoteCoordinator:
                          if self.model_failures.get(model,0) < (1 if model in self.trial_models else HELPER_MODEL_FAILURES)
                          and not (model in self.trial_models and model in leased))
 
+    def assignable_models(self, now):
+        """helper_models() less the models whose helper leads would not finish before the lease limit."""
+        models = self.helper_models()
+        remaining = self.deadline+AFTER_DEADLINE_SECONDS-now
+        if remaining >= MAX_LEASE_SECONDS:
+            return models
+        return frozenset(model for model in (policy.RETENTION if models is None else models)
+                         if remaining >= FINISH_MARGIN*(self.queue.slowest_lead("remote",model) or LEASE_SECONDS/FINISH_MARGIN))
+
     def proven_models(self):
         """Configured (not trial) models the helper still takes; None configures none."""
         if self.models is None:
@@ -244,7 +260,7 @@ class RemoteCoordinator:
 
     def control_message(self, stop, now):
         return {"schema":SCHEMA,"session":self.session,"code_sha":self.code_sha,"kind":"control",
-                   "generated_at":now,"valid_until":now+120,"deadline":self.deadline+480,
+                   "generated_at":now,"valid_until":now+120,"deadline":self.deadline+AFTER_DEADLINE_SECONDS,
                    "stop":stop,"leases":list(self.leases.values()),
                    "candidates":self.queue.helper_candidates(models=self.helper_models())
                    if not stop and self.can_assign() else []}
@@ -553,7 +569,7 @@ class RemoteCoordinator:
                    and (len(self.leases)+orphaned < self.capacity or use_trial)):
                 active = {identity(lease["target"]) for lease in self.leases.values()}
                 target = self.queue.next(active,preparing=True,remote=True,only=self.trial_target if use_trial else None,
-                                         models=self.helper_models(),shared=self.queue.local_models(active))
+                                         models=self.assignable_models(now),shared=self.queue.local_models(active))
                 if use_trial:
                     self.trial_target = None
                     use_trial = False
@@ -563,8 +579,8 @@ class RemoteCoordinator:
                 self.leases[token] = {"id":token,"target":target,"existing":self.queue.known(target),
                                       "published":sorted(target_keys(target) & self.queue.published),
                                       "assigned_at":now,
-                                      "expires_at":min(now+LEASE_SECONDS,self.deadline+480),
-                                      "hard_expires_at":min(now+MAX_LEASE_SECONDS,self.deadline+480)}
+                                      "expires_at":min(now+LEASE_SECONDS,self.deadline+AFTER_DEADLINE_SECONDS),
+                                      "hard_expires_at":min(now+MAX_LEASE_SECONDS,self.deadline+AFTER_DEADLINE_SECONDS)}
                 self.emit({"event":"helper_lead_assigned",**target,"lease":token,
                            "work_class":"refresh" if self.queue.priority(target)[0] else "operational",
                            **self.queue.discovery_status(target)})

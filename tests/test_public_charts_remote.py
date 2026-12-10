@@ -1,4 +1,5 @@
 import copy
+from collections import deque
 import hashlib
 import io
 import json
@@ -498,6 +499,19 @@ class HelperModelTests(unittest.TestCase):
                        "local_median_seconds":70,"remote_median_seconds":300},self.events)
         self.assertEqual([lease["target"]["hour"] for lease in broker.leases.values()],[18])
         self.assertEqual(self.queue.next(set()),target("aifs",0))
+        broker.close()
+
+    def test_near_the_lease_limit_only_models_that_can_finish_go_to_the_helper(self):
+        broker = self.broker([target("aifs",0),target("ukmo",6)],models={"aifs","ukmo"})
+        self.queue.lead_seconds = {"local":{},"remote":{"aifs":deque([200,240]),"ukmo":deque([300,620])}}
+        self.clock = broker.deadline+480-600
+        self.assertEqual(broker.assignable_models(self.clock),{"aifs"})
+        self.queue.lead_seconds["remote"].pop("aifs")
+        self.assertEqual(broker.assignable_models(self.clock),{"aifs"})
+        self.clock += 1
+        self.assertEqual(broker.assignable_models(self.clock),frozenset())
+        self.clock = broker.deadline+480-1200
+        self.assertEqual(broker.assignable_models(self.clock),{"aifs","ukmo"})
         broker.close()
 
     def test_hosted_helper_model_configuration(self):
