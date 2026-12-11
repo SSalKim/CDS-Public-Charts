@@ -703,9 +703,9 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
         projected,visible=base_grid["projected"],base_grid["visible"]
         rain_grid=(map_grid(arrays["precipitation_latitude"],arrays["precipitation_longitude"])
                    if product in {"surfce","acrain","acptot"} and "precipitation_latitude" in arrays else None)
-        rain_path=None
+        rain_path=rain_cut=None
         def precipitation_region():
-            nonlocal rain_path
+            nonlocal rain_path,rain_cut
             if rain_path is not None:
                 return rain_path
             cumulative=product.startswith("acrain")
@@ -721,6 +721,7 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
             cutoff=precipitation_threshold(cycle)
             value=np.ma.masked_where(~allowed,strict_display_values(rain,cutoff))
             points=grid["projected"]
+            rain_cut=(points,value,cutoff)
             region=ax.contourf(points[:,:,0],points[:,:,1],value,
                                levels=[cutoff,max(float(np.max(rain))+1,1)],colors="none",
                                transform=projection,corner_mask=True)
@@ -731,6 +732,25 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
         def clip_snow_to_rain(artist):
             artist.set_clip_path(precipitation_region(),ax.transData)
             artist.set_clip_box(ax.bbox)
+
+        def outline_rain_cut(fill):
+            # 강수 영역에서 잘려 나간 눈 영역의 가장자리에도 테두리를 긋는다.
+            # 강수 경계선을 눈이 칠해진 곳에만 남긴다. 눈 등치선 자체가 바깥에 있는 작은 영역도 이 선이 두른다.
+            shaded=MplPath.make_compound_path(*fill.get_paths())
+            # Agg 는 빈 클립 경로를 '자르지 않음'으로 처리하므로, 눈이 없으면 긋지 않는다.
+            if not len(shaded.vertices):
+                return
+            precipitation_region()
+            points,value,cutoff=rain_cut
+            line=ax.contour(points[:,:,0],points[:,:,1],value,levels=[cutoff],colors="#282828",
+                            linewidths=.35,transform=projection,zorder=3,corner_mask=True)
+            line.set_gid("precipitation-cut-edge")
+            # 선 반 폭만큼 넓힌 영역으로 자른다. 눈과 비의 경계가 겹치는 곳도 강수 테두리와 같은 굵기가 된다.
+            half=.35/2/72*np.ptp(spec["xlim"])/(ax.get_position().width*figure.get_figwidth())
+            widened=MplPath.make_compound_path(*(MplPath(shaded.vertices+offset,shaded.codes)
+                                                 for offset in ((half,0),(-half,0),(0,half),(0,-half))))
+            line.set_clip_path(widened,ax.transData)
+            line.set_clip_box(ax.bbox)
         if not korea:
             ax.text(120, 70, "70N", transform=plate, fontsize=fs(5.4), color="#555555", ha="center", va="bottom",
                     bbox={"facecolor":"white", "edgecolor":"none", "alpha":.65, "pad":.3}, zorder=7)
@@ -1245,6 +1265,7 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
                     if snow_panel and shared_rain_boundary:
                         clip_snow_to_rain(rain_fill)
                         clip_snow_to_rain(edge)
+                        outline_rain_cut(rain_fill)
                 else:
                     filled(np.maximum(precip, 0), levels, RAIN_COLORS, "#c00000",grid=rain_grid)
             else:
