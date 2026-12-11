@@ -480,7 +480,8 @@ def snow_step(extra,end,cadence):
     rain_values,rain_reference,_=collect_rainfall(extra.provider,extra.cycle,end,cadence)
     rain=interpolate(Decoded(rain_values,rain_reference.latitude,rain_reference.longitude,{}),lat,lon)
     t850=interpolate(extra.get(end,"temperature_850"),lat,lon)-273.15
-    ratio,depth,_=snow_ratio(rain,t-273.15,rh,t850,interval_hours=cadence)
+    cap=policy.winter_rh_cap(extra.cycle)
+    ratio,depth,_=snow_ratio(rain,t-273.15,rh,t850,interval_hours=cadence,cap_humidity=cap)
     if extra.model=="gfs":
         if policy.hourly_gfs_snow(extra.cycle):
             snow=gfs_sampled_snow(extra,end,cadence,lat,lon).values
@@ -489,7 +490,7 @@ def snow_step(extra,end,cadence):
             snow=rain*snow_flag
     elif extra.model=="aigfs":
         # No native snowfall or precipitation type: interval rain where the KMA surface rule allows snow.
-        snow=rain*surface_snow_possible(rain,t-273.15,rh)
+        snow=rain*surface_snow_possible(rain,t-273.15,rh,cap_humidity=cap)
     else:
         if not diagnostic:
             try:

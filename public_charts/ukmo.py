@@ -394,6 +394,8 @@ class WinterDiagnostics(ExtraFields):
         self.native.grid=base["latitude"],base["longitude"]
         self.base,self.hour=base,hour
         self.below_ground=policy.ukmo_below_ground(cycle)
+        # Above 100% is used as 100% (see policy.winter_rh_cap) instead of dropping the cell.
+        self.rh_limit=np.inf if policy.winter_rh_cap(cycle) else 100.2
         self.rain_split=policy.ukmo_snow_rain_split(cycle)
         self.version=(RAIN_SPLIT_DIAGNOSTIC_VERSION if self.rain_split else
                       BELOW_GROUND_DIAGNOSTIC_VERSION if self.below_ground else DIAGNOSTIC_VERSION)
@@ -425,7 +427,7 @@ class WinterDiagnostics(ExtraFields):
         t850=source.field(end,"temperature_on_pressure_levels",(850,),unit="K")[0]
         if not np.isfinite(rh).all(): raise ValueError("Nonfinite UKMO screen RH")
         # Out-of-range cells are already excluded by sr_valid; do not discard the whole lead.
-        humidity_valid=(rh>=-.2)&(rh<=100.2)
+        humidity_valid=(rh>=-.2)&(rh<=self.rh_limit)
         # Below the terrain the UM's extrapolated 850 hPa temperature picks the SR coefficients, as
         # the other models' extrapolated values do; earlier cycles dropped those cells entirely.
         valid=humidity_valid if self.below_ground else humidity_valid&(t850["flag_850"]==0)
@@ -474,7 +476,7 @@ class WinterDiagnostics(ExtraFields):
                 "total_snowfall_water_equivalent":total["swe"],"total_snowfall_depth_diagnostic":total["depth"],
                 "wet_bulb_2m":wet}
         masks={"snowfall_depth_diagnostic":window["sr_valid"],
-               "total_snowfall_depth_diagnostic":total["sr_valid"],"wet_bulb_2m":(rh>=-.2)&(rh<=100.2)}
+               "total_snowfall_depth_diagnostic":total["sr_valid"],"wet_bulb_2m":(rh>=-.2)&(rh<=self.rh_limit)}
         if not self.below_ground: masks[925]=self.base["valid_925"]
         return arrays,total["rain"],masks
 
