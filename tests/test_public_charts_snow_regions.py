@@ -137,6 +137,35 @@ class SnowRegionTests(unittest.TestCase):
                 np.testing.assert_array_equal(hatch.vertices,shaded.vertices)
                 np.testing.assert_array_equal(hatch.codes,shaded.codes)
 
+    def test_snow_cut_by_the_rain_area_is_outlined_only_where_shaded(self):
+        latitude,longitude=np.linspace(29,45,35),np.linspace(115,138,45)
+        x,y=np.meshgrid(longitude,latitude)
+        rain=np.maximum(.25+.07*(x-125),0)
+        arrays={"latitude":latitude,"longitude":longitude,"pressure_msl":101000+10*y,"precipitation":rain}
+        close=plt.close
+        captured={}
+        def capture(figure):
+            if hasattr(figure,"axes"):
+                for artist in figure.axes[0].collections:
+                    if artist.get_gid() in {"shaded-field","precipitation-cut-edge"}:
+                        captured[artist.get_gid()]=(artist.get_paths(),artist.get_clip_path())
+            close(figure)
+        for snow,shaded in ((np.full_like(x,8.),True),(np.zeros_like(x),False)):
+            with self.subTest(shaded=shaded), \
+                 patch("cartopy.mpl.geoaxes.GeoAxes.add_feature"), \
+                 patch.object(plotter,"korean_admin_boundaries",return_value=[]), \
+                 patch.object(plotter.plt,"close",side_effect=capture):
+                captured.clear()
+                plotter.render({**arrays,"total_snowfall_water_equivalent":snow},"2026111812",24,"acrain_snow","hkor",None,
+                               accumulation=rain,precipitation_field="precipitation",profile=PUBLIC_PROFILE,return_frame=True)
+                if not shaded:
+                    self.assertNotIn("precipitation-cut-edge",captured)
+                    continue
+                paths,clip=captured["precipitation-cut-edge"]
+                self.assertGreater(sum(len(path.vertices) for path in paths),1)
+                self.assertIsNotNone(clip)
+                self.assertGreater(len(clip.get_transformed_path_and_affine()[0].vertices),0)
+
     def test_hatch_and_snow_shading_share_rain_clip_including_holes_and_october(self):
         try:
             from cartopy.mpl.path import path_to_shapely
