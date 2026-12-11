@@ -92,7 +92,7 @@ def ukmo_snow_rain_split(cycle):
 # From this cycle, screen humidity above 100% counts as 100% when deciding the winter precipitation
 # type and wet bulb. Before it, such cells were dropped (CMC/ICON: SR depth 0; UKMO: masked SR depth
 # and wet bulb). Only these decisions see the capped value; stored humidity is left as published.
-WINTER_RH_CAP_CUTOVER = "2026121106"
+WINTER_RH_CAP_CUTOVER = "2026121100"
 
 
 def winter_rh_cap(cycle):

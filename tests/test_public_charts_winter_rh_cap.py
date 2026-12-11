@@ -10,7 +10,7 @@ from public_charts.extended_sources import ExtraFields,snow_step
 from public_charts.sources import Decoded
 from public_charts.ukmo import WinterDiagnostics
 
-AFTER,BEFORE=policy.WINTER_RH_CAP_CUTOVER,"2026121100"
+AFTER,BEFORE=policy.WINTER_RH_CAP_CUTOVER,"2026121018"
 
 
 class Supersaturated:
@@ -72,6 +72,19 @@ class WinterHumidityCapTests(unittest.TestCase):
                 _,_,masks=diagnostics.fields(3,cumulative=False)
                 self.assertEqual(bool(masks["wet_bulb_2m"].all()),kept)
                 self.assertEqual(bool(masks["snowfall_depth_diagnostic"].all()),kept)
+
+    def test_ukmo_masks_saved_before_the_cap_are_dropped(self):
+        ones=np.ones((2,2))
+        base={"latitude":np.array([35.,36.]),"longitude":np.array([127.,128.]),"temperature_2m":ones*268.15,
+              "relative_humidity_2m":ones*90,"surface_pressure":ones*100000,"pressure_msl":ones*101000}
+        masked={"rain":ones,"swe":ones,"raw_swe":ones,"depth":ones,"sr_valid":np.zeros((2,2),dtype=bool)}
+        with tempfile.TemporaryDirectory() as root:
+            diagnostics=WinterDiagnostics(root,AFTER,base,3)
+            diagnostics.native=Supersaturated()
+            diagnostics.save_checkpoint(f"{diagnostics.version}/steps/003.npz",masked)
+            _,_,masks=diagnostics.fields(3,cumulative=True)
+            self.assertTrue(masks["snowfall_depth_diagnostic"].all())
+            self.assertTrue(masks["total_snowfall_depth_diagnostic"].all())
 
 
 if __name__=="__main__":

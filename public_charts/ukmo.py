@@ -475,8 +475,11 @@ class WinterDiagnostics(ExtraFields):
                 "snowfall_water_equivalent":window["swe"],"snowfall_depth_diagnostic":window["depth"],
                 "total_snowfall_water_equivalent":total["swe"],"total_snowfall_depth_diagnostic":total["depth"],
                 "wet_bulb_2m":wet}
-        masks={"snowfall_depth_diagnostic":window["sr_valid"],
-               "total_snowfall_depth_diagnostic":total["sr_valid"],"wet_bulb_2m":(rh>=-.2)&(rh<=self.rh_limit)}
+        # Steps and totals saved before the cap reached their cycle still carry the humidity mask.
+        # Their depth was already computed at no more than 100%, so the mask is simply dropped.
+        capped=np.isinf(self.rh_limit)
+        masks={"snowfall_depth_diagnostic":window["sr_valid"]|capped,
+               "total_snowfall_depth_diagnostic":total["sr_valid"]|capped,"wet_bulb_2m":(rh>=-.2)&(rh<=self.rh_limit)}
         if not self.below_ground: masks[925]=self.base["valid_925"]
         return arrays,total["rain"],masks
 
