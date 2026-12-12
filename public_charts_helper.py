@@ -18,6 +18,10 @@ from public_charts.resources import LaptopLease, ResourceSampler, WorkerMemoryBu
 # Each control check is a GitHub API listing on the helper's default Actions token, which allows
 # 1,000 requests per hour per repository; every 10 s keeps a full-length session well inside it.
 CONTROL_POLL_SECONDS = 10
+# A result bundle is uploaded up to this many times, waiting these seconds between attempts. A lead
+# whose bundle still fails goes back to the main runner. Heartbeats try once: the next poll retries.
+UPLOAD_ATTEMPTS = 3
+UPLOAD_RETRY_SECONDS = (5, 15)
 
 
 def smoke_renderer(model, cycle, hour, root, existing, publish, **kwargs):
@@ -82,9 +86,11 @@ class ComputeHelper:
             host_refresh=(lambda: laptop.windows_available_memory(force=True)) if use_laptop else None)
         self.reclaim = laptop.LaptopReclaim(input_cache.storage_work(work),self.memory_budget) if use_laptop else None
         self.transport_failures = 0
+        self.returned = set()  # leases handed back after a failed upload; never taken up again
 
     def valid_lease(self, lease):
-        return (not self.control.get("stop") and time.time() < self.control.get("valid_until",0)
+        return (lease["id"] not in self.returned
+                and not self.control.get("stop") and time.time() < self.control.get("valid_until",0)
                 and time.time() < lease["expires_at"] and time.time() < self.control.get("deadline",0))
 
     def can_schedule(self):
@@ -102,11 +108,23 @@ class ComputeHelper:
             return time.time()-self.started < 180
         return not self.control.get("stop") and time.time() < self.control["valid_until"] and time.time() < self.control["deadline"]
 
-    def upload(self, message, files=None):
+    def upload(self, message, files=None, attempts=1):
         payload = {"schema":SCHEMA,"session":self.session,"code_sha":self.code_sha,**message}
-        name = f"chart-result-{self.session}-{self.sequence:06}"
-        self.transport.upload(name,payload,files)
-        self.sequence += 1
+        for attempt in range(1,attempts+1):
+            # A failed or timed-out attempt may still have created its artifact, so each attempt takes a
+            # new name; the coordinator reads every result name and ignores a bundle for a closed lease.
+            name = f"chart-result-{self.session}-{self.sequence:06}"
+            self.sequence += 1
+            try:
+                self.transport.upload(name,payload,files)
+                return
+            except (ArtifactError,OSError) as error:
+                if attempt == attempts:
+                    raise
+                print(json.dumps({"event":"helper_upload_retry","kind":message.get("kind"),"attempt":attempt,
+                                  "error":type(error).__name__,
+                                  **(error.details if isinstance(error,ArtifactError) else {})}),flush=True)
+                time.sleep(UPLOAD_RETRY_SECONDS[min(attempt,len(UPLOAD_RETRY_SECONDS))-1])
 
     def heartbeat(self, stopped=False):
         budget = self.memory_budget.snapshot()
@@ -180,15 +198,37 @@ class ComputeHelper:
                     self.queue.mark_published(lease.get("published",lease["existing"]))
 
     def flush(self, key):
-        target, staged, at = self.waiting[key]
+        target, staged, at = self.waiting.pop(key)
         token = self.tokens.get(key)
         lease = next((lease for lease in self.control.get("leases",[]) if lease["id"] == token),None)
         if lease is not None and self.valid_lease(lease):
             message, files = pack_bundle(token,target,staged)
-            self.upload(message,files)
-        self.waiting.pop(key)
+            try:
+                self.upload(message,files,attempts=UPLOAD_ATTEMPTS)
+            except (ArtifactError,OSError) as error:
+                self.return_lead(key,token,target,error)
+                return
         if not staged.get("partial"):
             self.tokens.pop(key,None)
+
+    def return_lead(self, key, token, target, error):
+        """Hand a lead whose bundle could not be uploaded back to the main runner.
+
+        The helper drops the lead, so later bundles for it are not sent. If even the small return
+        message fails, the transport is down: the helper takes no new leads, and the coordinator
+        reclaims its leases when the heartbeats stop."""
+        with self.assignment_lock:
+            self.tokens.pop(key,None)
+            self.returned.add(token)
+        print(json.dumps({"event":"helper_bundle_upload_failed",**target,"lease":token,"error":type(error).__name__,
+                          **(error.details if isinstance(error,ArtifactError) else {})}),flush=True)
+        message = {"kind":"bundle","lease":token,"target":target,"artifacts":[],"partial":False,
+                   "error":{"type":"NotReady","pending":True,"reason":"helper_upload_failed"},
+                   "result":{},"render_seconds":0,"prefetch_seconds":0}
+        try:
+            self.upload(message,attempts=UPLOAD_ATTEMPTS)
+        except (ArtifactError,OSError):
+            self.control = {"stop":True}
 
     def consume(self, target, staged):
         if staged["artifacts"]:
@@ -265,7 +305,11 @@ class ComputeHelper:
             for key in list(self.waiting):
                 self.flush(key)
             if self.control:
-                self.heartbeat(stopped=True)
+                try:
+                    self.heartbeat(stopped=True)
+                except (ArtifactError,OSError) as error:
+                    # The coordinator reclaims the leases when it stops hearing from the helper.
+                    print(json.dumps({"event":"helper_final_heartbeat_failed","error":type(error).__name__}),flush=True)
         finally:
             lease.close()
             if self.profile_path:

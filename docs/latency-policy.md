@@ -12,6 +12,7 @@ The `20261117-v1` policy keeps the chart catalog, styling and scientific calcula
 - A helper lease initially lasts ten minutes. New verified images or increasing progress counters can extend it by six minutes from the latest progress, capped at twenty minutes and the coordinator session limit. Host heartbeats alone cannot extend a lease. Revoked work stops cooperatively at transfer, diagnostic and image-publication boundaries.
 - `source_received` records the locally observed successful receipt, source host, forecast identity, byte count and transfer duration. It is not proof of the supplier's first publication time. `prefetch_ready` reports whether regional inputs were reused. Window and total diagnostics have separate readiness events.
 - Helper transport errors include a sanitized operation and HTTP status when available; credentials, signed URLs and response bodies are not logged.
+- The helper uploads a result bundle up to three times, waiting 5 s and then 15 s, under a new artifact name each time. An upload that runs past 120 s counts as a failed attempt. If a bundle still fails, the helper drops that lead and sends a small return message. The coordinator then gives the lead to the main runner next (`helper_upload_lease_returned`), and the model keeps its helper record. If the return message also fails, the helper takes no new leads, and the coordinator reclaims its leases when the heartbeats stop.
 
 Deployment does not invalidate already published charts. Ongoing jobs finish on their checked-out revision; subsequent jobs use the new revision.
 
