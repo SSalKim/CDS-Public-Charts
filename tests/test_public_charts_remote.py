@@ -160,6 +160,22 @@ class RemoteCoordinatorTests(unittest.TestCase):
         self.assertIsNone(self.queue.next(set(),remote=True))
         self.assertEqual(self.queue.next(set()),lead)
 
+    def test_a_bundle_the_helper_could_not_upload_returns_its_lead_to_github(self):
+        self.heartbeat()
+        lease = next(iter(self.broker.leases.values()))
+        lead = lease["target"]
+        staged = {"artifacts":[],"partial":False,"result":{},"error":{
+            "type":"NotReady","pending":True,"reason":"helper_upload_failed"}}
+        bundle, files = pack_bundle(lease["id"],lead,staged)
+        self.transport.push(message("bundle",**{key:value for key,value in bundle.items() if key != "kind"}),files)
+        self.clock += 5
+        self.broker.tick()
+        self.assertNotIn(lease["id"],self.broker.leases)
+        self.assertEqual(self.broker.model_failures,{})
+        self.assertIn({"event":"helper_upload_lease_returned",**lead},self.events)
+        self.assertIsNone(self.queue.next(set(),remote=True))
+        self.assertEqual(self.queue.next(set()),lead)
+
     def test_helper_receives_operational_work_before_existing_image_refresh(self):
         self.queue.mark_published(policy.expected_keys("gfs","2026111612",0))
         self.heartbeat()
@@ -603,6 +619,15 @@ class ArtifactTests(unittest.TestCase):
         self.assertEqual(files,{})
         self.assertNotIn("headers",get.call_args.kwargs)
 
+    def test_an_upload_past_its_time_limit_is_an_artifact_error(self):
+        import subprocess
+        transport = GitHubArtifacts("owner/repo","private-token")
+        with patch("public_charts.artifacts.subprocess.run",side_effect=subprocess.TimeoutExpired(["node"],120)), \
+                self.assertRaises(ArtifactError) as raised:
+            transport.upload(f"chart-result-{SESSION}-000001",{"kind":"heartbeat"})
+        self.assertEqual(raised.exception.details["operation"],"artifact_upload")
+        self.assertEqual(transport.created,0)
+
     def test_wrong_download_host_is_rejected_before_network_call(self):
         transport = GitHubArtifacts("owner/repo","private-token")
         with patch.object(transport,"api",return_value=Mock(headers={"Location":"https://127.0.0.1/private"})), \
@@ -755,6 +780,69 @@ class ActionRoleTests(unittest.TestCase):
                     clock.return_value=100.+index*6
                     helper.tick()
                 self.assertFalse(helper.can_schedule())
+
+    def helper_with_lease(self, failures):
+        """A helper holding one valid gfs lease whose transport fails the next `failures` uploads."""
+        from public_charts_helper import ComputeHelper
+        transport=FakeArtifacts()
+        names=[]
+        upload=transport.upload
+        def flaky(name,payload,files=None):
+            names.append(name)
+            if failures:
+                failures.pop(0)
+                raise ArtifactError("Actions artifact upload timed out",operation="artifact_upload")
+            return upload(name,payload,files)
+        transport.upload=flaky
+        helper=ComputeHelper(transport,SESSION,SHA,"unused",4)
+        token="b"*32
+        helper.control={"stop":False,"valid_until":220.,"deadline":1300.,
+                        "leases":[{"id":token,"target":target(),"existing":[],"expires_at":300.}]}
+        helper.tokens[identity(target())]=token
+        helper.waiting[identity(target())]=(target(),{"artifacts":[],"partial":False,"result":{},"error":None},100.)
+        return helper,transport,names,token
+
+    def test_helper_retries_a_failed_bundle_upload_under_a_new_name(self):
+        helper,transport,names,token=self.helper_with_lease([True])
+        with patch("public_charts_helper.time.time",return_value=100.),patch("public_charts_helper.time.sleep") as sleep, \
+                patch("sys.stdout",new_callable=io.StringIO) as output:
+            helper.flush(identity(target()))
+        self.assertEqual(len(names),2)
+        self.assertNotEqual(names[0],names[1])
+        sleep.assert_called_once_with(5)
+        self.assertEqual(transport.controls[-1]["lease"],token)
+        self.assertIsNone(transport.controls[-1]["error"])
+        self.assertIn('"helper_upload_retry"',output.getvalue())
+        self.assertNotIn(identity(target()),helper.tokens)
+
+    def test_helper_returns_a_lead_whose_bundle_cannot_be_uploaded(self):
+        helper,transport,names,token=self.helper_with_lease([True]*3)
+        with patch("public_charts_helper.time.time",return_value=100.),patch("public_charts_helper.time.sleep"), \
+                patch("sys.stdout",new_callable=io.StringIO) as output:
+            helper.flush(identity(target()))
+            self.assertEqual(len(names),4)
+            returned=transport.controls[-1]
+            self.assertEqual((returned["kind"],returned["lease"],returned["artifacts"],returned["partial"]),
+                             ("bundle",token,[],False))
+            self.assertEqual(returned["error"]["reason"],"helper_upload_failed")
+            self.assertTrue(returned["error"]["pending"])
+            self.assertNotIn(identity(target()),helper.tokens)
+            self.assertEqual(helper.targets(),[])
+            self.assertFalse(helper.target_valid(target()))
+            self.assertTrue(helper.can_schedule())
+            self.assertIn('"helper_bundle_upload_failed"',output.getvalue())
+            # A later bundle for the returned lead is not sent.
+            helper.consume(target(),{"artifacts":[],"partial":False,"result":{},"error":None})
+            self.assertEqual(len(names),4)
+
+    def test_helper_stops_taking_leads_when_even_the_return_cannot_be_sent(self):
+        helper,transport,names,token=self.helper_with_lease([True]*6)
+        with patch("public_charts_helper.time.time",return_value=100.),patch("public_charts_helper.time.sleep"), \
+                patch("sys.stdout",new_callable=io.StringIO):
+            helper.flush(identity(target()))
+            self.assertEqual(len(names),6)
+            self.assertFalse(helper.can_schedule())
+            self.assertFalse(helper.can_finish())
 
     def test_korea_and_both_winter_composites_pass_the_transport_contract(self):
         from public_charts_helper import smoke_renderer

@@ -37,6 +37,9 @@ HELPER_MODEL_FAILURES = 2
 # Final helper errors that mean the helper itself could not do the work, as opposed to a
 # source that is simply not posted yet.
 HELPER_FAULT_REASONS = frozenset({"source_transfer_budget","helper_incomplete_output"})
+# Final helper errors that hand a lead back to the main runner, and the event each one reports.
+HELPER_RETURN_EVENTS = {"helper_memory_pressure":"helper_memory_lease_returned",
+                        "helper_upload_failed":"helper_upload_lease_returned"}
 # A helper works until the coordinator's lease limit (below) or until it has created 350 artifacts,
 # and then finishes the leads it already holds. When it stops with at least this much coordinator
 # time left and helper work waiting, the coordinator requests a fresh helper session instead of
@@ -478,12 +481,14 @@ class RemoteCoordinator:
                         lease["expires_at"]=min(max(lease["expires_at"],now+360),lease["hard_expires_at"])
                         changed=True
                         self.emit({"event":"helper_source_retry",**lease["target"],"lease":lease["id"]})
-                    elif error.get("pending") and error.get("reason") == "helper_memory_pressure":
+                    elif error.get("pending") and error.get("reason") in HELPER_RETURN_EVENTS:
+                        # The helper gave the lead back (memory pressure, or a bundle it could not upload):
+                        # the main runner takes it next, and the model keeps its helper record.
                         self.queue.reclaim(lease["target"],unstarted=True)
                         self.queue.prefer_local_retry(lease["target"],seconds=120)
                         self.leases.pop(lease["id"])
                         self.capacity = min(self.capacity,len(self.leases))
-                        self.emit({"event":"helper_memory_lease_returned",**lease["target"]})
+                        self.emit({"event":HELPER_RETURN_EVENTS[error["reason"]],**lease["target"]})
                         changed = True
                     else:
                         if not staged["artifacts"] and (error and (not error.get("pending")

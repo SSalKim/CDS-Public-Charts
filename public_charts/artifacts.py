@@ -172,7 +172,10 @@ class GitHubArtifacts:
                 target.write_bytes(Path(source).read_bytes())
             script=os.environ.get("PUBLIC_CHARTS_TRANSPORT_SCRIPT",str(Path(__file__).parent / "transport/upload.cjs"))
             command = ["node", script, name, str(root)]
-            result = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", timeout=120)
+            try:
+                result = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", timeout=120)
+            except subprocess.TimeoutExpired:
+                raise ArtifactError("Actions artifact upload timed out",operation="artifact_upload") from None
             if result.returncode:
                 raise ArtifactError("Actions artifact upload failed",operation="artifact_upload")
             marker = next((line for line in result.stdout.splitlines() if line.startswith("CHART_ARTIFACT_RESPONSE ")), None)
