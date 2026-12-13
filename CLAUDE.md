@@ -74,7 +74,7 @@
    - `stations`를 dry_run으로 돌려 78개 지점 좌표·고도와 `missing` 목록을 확인한 뒤 실제로 올린다.
    - `dem`을 한 번 올린다(약 14 MB).
    - `collect`를 dry_run으로 돌려 CMC 육지 마스크 파일 이름(`land_source`가 `gfs LAND nearest`면 대체됨)을 확인한 뒤 실제로 돌린다.
-   - `probe-kma-ecmwf`로 APIHUB ECMWF의 해상도(e010?), 요소, 공개 시각을 확인한다.
+   - (12-13 완료) APIHUB ECMWF 탐색: 일반 키로는 GRIB를 받을 수 없다(8장). 사용자가 APIHUB 활용신청 상태를 확인하면 다시 시도한다.
    - Worker에 10~15분 간격 meteogram dispatch 대상을 추가하고 배포한다. R2 CORS가 뷰어 출처의 `Range` 요청 헤더를 허용하는지 확인한다.
 
 ### 클라우드 프로젝트
@@ -89,7 +89,7 @@
    - 등온선·등고선 라벨 간격을 층후 라벨 수준으로 좁히기.
    - 성능: wnd가 #65/#69 이후 약 3배 느리다(GFS Asia 2.3→7.3 s, ICON 4~5→14 s). `STREAM_REGRID_FACTOR`/`STREAM_STEP_SCALE`과 화살표 배치부터 프로파일링한다. 한반도 유선을 촘촘히 하면 더 느려지므로 함께 맞춘다.
 3. **겨울 산출물 후속** (각각 승인 필요, 낮은 우선순위): GFS 눈을 KMA 규칙으로 산출, 0.25 mm/3h 표시 하한, 6시간 리드 검증.
-4. **Meteogram 2단계**: UKMO(10 m 바람 추가)·ICON·AIGFS(추정 이슬점)·KIM 수집. KMA APIHUB ECMWF(0~240h)는 로컬 확인(해상도, 공개 시각) 결과를 보고 정한다. 오픈 데이터보다 빠르거나 촘촘하면 240h까지 이것을 쓰고 이후는 오픈 데이터로 잇는다.
+4. **Meteogram 2단계**: UKMO(10 m 바람 추가)·ICON·AIGFS(추정 이슬점)·KIM 수집. ECMWF는 오픈 데이터 0.1°(`ifs/0p1`, sfc 파일)로 바꾼다(8장).
 5. **Meteogram 3단계 (뷰어 SSalKim/CDS)**: `meteogram.html/js`, SVG 그래프, 지점·위경도 선택. 격자 선택 규칙은 `public_charts/meteogram/grid.py`의 `select_point`와 똑같이 구현한다.
 
 ## 8. Meteogram 결정 사항 (12-13)
@@ -98,4 +98,6 @@
 - 격자 선택(기상청 지점 기준): 둘러싼 4개 격자 중 육지만 후보로 두고, 최소 고도차에서 50 m(`METEOGRAM_TIE_M`) 안이면 같다고 보아 가장 가까운 격자를 고른다. 모두 바다면 가장 가까운 격자. 기본 표출에 고도 보정은 하지 않는다.
 - 기본 지점은 모델·사이클별 지점 묶음 JSON 1개(R2 쓰기 절약). 사용자 위경도는 브라우저가 격자 파일을 Range로 읽고, 고도는 DEM(Copernicus GLO-90, 9″ 평균)에서 읽는다.
 - KMA APIHUB ECMWF 사용은 사이트가 내부 운영(비공개) 목적이라 괜찮다고 사용자가 판단했다(12-13).
+- APIHUB ECMWF 탐색 결과(12-13): 우리 키는 일반사용자용이라 `apihub.kma.go.kr`은 403("일반사용자용 도메인"), `apihub-pub.kma.go.kr`은 파일 목록(eaph `e010_v025_hfp_asia` 0~240h 1시간 등)만 주고 헤더·필드·지점값은 모두 "file is not exist"다. 목록은 실제 파일이 아니라 이름 틀로 보인다. 활용신청(기관 권한)이 없으면 쓸 수 없다.
+- ECMWF 오픈 데이터 0.1°가 2026-10-20부터 공개된다(`ecmwf-forecasts` S3의 `{date}/{hh}z/ifs/0p1/oper/`, 리드마다 `-sfc`/`-pl` 파일). 0.25°보다 약 2시간 늦고, 리드 간격과 지상 요소는 0.25°와 같다. Meteogram ECMWF는 0.1° sfc를 쓴다(2단계).
 - 보관 기본 14일(`METEOGRAM_KEEP_DAYS`). index.json이 유일한 상태이고, 격자·묶음은 rev가 붙은 immutable 객체다.

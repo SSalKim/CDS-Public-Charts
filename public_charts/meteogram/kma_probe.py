@@ -11,7 +11,8 @@ import time
 
 from .stations import decode_text
 
-HOST = "https://apihub.kma.go.kr/api/typ06"
+# A general-user key gets 403 on apihub.kma.go.kr ("domain for general users"); use the pub host.
+HOST = "https://apihub-pub.kma.go.kr/api/typ06"
 LIST = f"{HOST}/url/nwp_ecmw_lst.php"
 INFO = f"{HOST}/cgi-bin/url/nph-nwp_grb1_inf"
 FIELD = f"{HOST}/cgi-bin/url/nph-nwp_grb1_xy_txt1"
@@ -57,7 +58,7 @@ def describe_binary(blob, emit, label):
                              "first": [round(v, 3) for v in values[:4]], "last": [round(v, 3) for v in values[-4:]]}))
             return
     emit(json.dumps({"event": "kma_ecmwf_field", "request": label, "bytes": len(blob),
-                     "head_hex": blob[:32].hex()}))
+                     "head": blob[:300].decode("latin-1")}))
 
 
 def probe(session, auth_key, *, now=None, emit=print, sleep=time.sleep):
