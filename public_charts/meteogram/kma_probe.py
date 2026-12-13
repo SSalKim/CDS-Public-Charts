@@ -35,7 +35,7 @@ def _get(session, url, params, auth_key, emit, label, *, binary=False, lines=MAX
         return None
     emit(json.dumps({"event": "kma_ecmwf_probe", "request": label, "status": response.status_code,
                      "bytes": len(response.content)}))
-    if binary and response.status_code == 200 and not response.content[:200].lstrip().startswith((b"<", b"#")):
+    if binary and response.status_code == 200 and grid_size(response.content):
         return response.content
     text = decode_text(response.content).replace(auth_key, "***")
     rows = text.splitlines()
@@ -45,20 +45,25 @@ def _get(session, url, params, auth_key, emit, label, *, binary=False, lines=MAX
     return text
 
 
-def describe_binary(blob, emit, label):
+def grid_size(blob):
     """disp=B: grid size (ni, nj) as 4-byte integers, then 4-byte reals. Endianness is not documented."""
     for order in ("<", ">"):
+        if len(blob) < 8:
+            return None
         ni, nj = struct.unpack(order + "2i", blob[:8])
         if 0 < ni < 100000 and 0 < nj < 100000 and 8 + 4 * ni * nj <= len(blob) <= 16 + 4 * ni * nj:
-            values = struct.unpack(f"{order}{ni * nj}f", blob[8:8 + 4 * ni * nj])
-            finite = [v for v in values if abs(v) < 1e20]
-            emit(json.dumps({"event": "kma_ecmwf_field", "request": label, "endian": order, "ni": ni, "nj": nj,
-                             "bytes": len(blob), "min": min(finite) if finite else None,
-                             "max": max(finite) if finite else None,
-                             "first": [round(v, 3) for v in values[:4]], "last": [round(v, 3) for v in values[-4:]]}))
-            return
-    emit(json.dumps({"event": "kma_ecmwf_field", "request": label, "bytes": len(blob),
-                     "head": blob[:300].decode("latin-1")}))
+            return order, ni, nj
+    return None
+
+
+def describe_binary(blob, emit, label):
+    order, ni, nj = grid_size(blob)
+    values = struct.unpack(f"{order}{ni * nj}f", blob[8:8 + 4 * ni * nj])
+    finite = [v for v in values if abs(v) < 1e20]
+    emit(json.dumps({"event": "kma_ecmwf_field", "request": label, "endian": order, "ni": ni, "nj": nj,
+                     "bytes": len(blob), "min": min(finite) if finite else None,
+                     "max": max(finite) if finite else None,
+                     "first": [round(v, 3) for v in values[:4]], "last": [round(v, 3) for v in values[-4:]]}))
 
 
 def probe(session, auth_key, *, now=None, emit=print, sleep=time.sleep):
