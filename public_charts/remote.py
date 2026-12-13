@@ -192,7 +192,7 @@ class RemoteCoordinator:
         self.started, self.deadline = clock(), clock()+minutes*60
         self.leases, self.seen = {}, set()
         self.progress_sequences = {}
-        self.helper_id, self.last_heartbeat = None, None
+        self.helper_id, self.last_heartbeat, self.last_upload = None, None, None
         self.capacity, self.heavy_capacity, self.reported_active = 0, 0, set()
         self.reported_waiting = set()
         self.trial_target = None
@@ -279,6 +279,26 @@ class RemoteCoordinator:
         if thread is not None and thread is not threading.current_thread():
             thread.join(timeout=10)
 
+    def note_uploads(self, entries, session):
+        """Record when the helper last created a result artifact, from the artifact listing.
+
+        In a burst the coordinator reads results one at a time and can fall more than a minute
+        behind, so the newest heartbeat it has read looks stale while the helper is still uploading.
+        A result the helper created recently shows it is alive even before it is read."""
+        if session != self.session:
+            return
+        now = self.clock()
+        for item in entries:
+            try:
+                created = datetime.fromisoformat(str(item.get("created_at")))
+            except ValueError:
+                continue
+            if created.tzinfo is None:
+                continue
+            created = created.timestamp()
+            if created >= self.started-30:
+                self.last_upload = max(self.last_upload or 0,min(now,created))
+
     def transport_loop(self):
         next_list = 0.
         while not self.io_stop.is_set():
@@ -301,7 +321,9 @@ class RemoteCoordinator:
                         if run:
                             self.helper_id = int(run["id"])
                     if self.helper_id:
-                        entries = self.transport.list(self.helper_id,f"chart-result-{self.session}-")
+                        session = self.session
+                        entries = self.transport.list(self.helper_id,f"chart-result-{session}-")
+                        self.note_uploads(entries,session)
                         for item in sorted(entries,key=lambda item:item["name"]):
                             if self.io_stop.is_set():
                                 break
@@ -368,7 +390,7 @@ class RemoteCoordinator:
         self.generation += 1
         self.session = validate_session(f"{self.base_session}-{self.generation}")
         self.io_stop, self.outbox = threading.Event(), None
-        self.helper_id, self.last_heartbeat, self.started = None, None, now
+        self.helper_id, self.last_heartbeat, self.last_upload, self.started = None, None, None, now
         self.capacity, self.heavy_capacity = 0, 0
         self.reported_active, self.reported_waiting = set(), set()
         self.progress_sequences, self.trial_target, self.sequence = {}, None, 0
@@ -520,6 +542,7 @@ class RemoteCoordinator:
                     self.helper_id = int(run["id"])
                 if self.helper_id:
                     entries = self.transport.list(self.helper_id,f"chart-result-{self.session}-")
+                    self.note_uploads(entries,self.session)
                     for item in sorted(entries,key=lambda item:item["name"]):
                         if item["id"] in self.seen:
                             continue
@@ -539,7 +562,8 @@ class RemoteCoordinator:
             if self.last_heartbeat is None and now-self.started > STARTUP_SECONDS:
                 self.disable("helper_start_timeout")
                 return
-            if self.last_heartbeat is not None and now-self.last_heartbeat > LOST_HELPER_SECONDS:
+            if (self.last_heartbeat is not None
+                    and now-max(self.last_heartbeat,self.last_upload or 0) > LOST_HELPER_SECONDS):
                 self.disable("helper_heartbeat_lost")
                 return
             for token, lease in list(self.leases.items()):

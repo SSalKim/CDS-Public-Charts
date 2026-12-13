@@ -122,6 +122,31 @@ class RemoteCoordinatorTests(unittest.TestCase):
                          {identity(target()),identity(target("aifs"))})
         self.assertEqual(self.transport.cancelled,[42])
 
+    def test_a_helper_still_uploading_is_not_lost_while_its_results_wait_to_be_read(self):
+        from datetime import datetime, timezone
+        def created(at):
+            return datetime.fromtimestamp(at,timezone.utc).isoformat().replace("+00:00","Z")
+        self.heartbeat()
+        leased = set(self.broker.leases)
+        self.clock += 91
+        # The coordinator only now reads a heartbeat made 91 s ago, but the listing shows a result created 6 s ago.
+        self.transport.push(message("heartbeat",generated_at=100.,capacity=2,heavy_capacity=1,active=[]))
+        self.transport.entries[-1]["created_at"] = created(185.)
+        self.broker.tick()
+        self.assertFalse(self.broker.disabled)
+        self.assertEqual(set(self.broker.leases),leased)
+        self.clock += 90
+        self.broker.tick()
+        self.assertTrue(self.broker.disabled)
+        self.assertIn({"event":"helper_disabled","reason":"helper_heartbeat_lost","session":SESSION},self.events)
+
+    def test_upload_times_count_only_for_the_current_session_and_with_a_time_zone(self):
+        self.broker.note_uploads([{"created_at":"1970-01-01T00:02:30Z"}],"12345-1-2")
+        self.broker.note_uploads([{"created_at":"1970-01-01T00:02:30"},{"created_at":None},{}],SESSION)
+        self.assertIsNone(self.broker.last_upload)
+        self.broker.note_uploads([{"created_at":"1970-01-01T00:02:30Z"},{"created_at":"1970-01-01T00:59:00Z"}],SESSION)
+        self.assertEqual(self.broker.last_upload,100.)  # never later than the coordinator's own clock
+
     def test_never_started_helper_does_not_reserve_local_work(self):
         self.clock += 181
         self.broker.tick()
