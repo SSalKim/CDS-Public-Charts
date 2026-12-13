@@ -89,7 +89,7 @@
    - 등온선·등고선 라벨 간격을 층후 라벨 수준으로 좁히기.
    - 성능: wnd가 #65/#69 이후 약 3배 느리다(GFS Asia 2.3→7.3 s, ICON 4~5→14 s). `STREAM_REGRID_FACTOR`/`STREAM_STEP_SCALE`과 화살표 배치부터 프로파일링한다. 한반도 유선을 촘촘히 하면 더 느려지므로 함께 맞춘다.
 3. **겨울 산출물 후속** (각각 승인 필요, 낮은 우선순위): GFS 눈을 KMA 규칙으로 산출, 0.25 mm/3h 표시 하한, 6시간 리드 검증.
-4. **Meteogram 2단계**: UKMO(10 m 바람 추가)·ICON·AIGFS(추정 이슬점)·KIM 수집. ECMWF는 오픈 데이터 0.1°(`ifs/0p1`, sfc 파일)로 바꾼다(8장).
+4. **Meteogram 2단계**: UKMO(10 m 바람 추가)·ICON·AIGFS(추정 이슬점)·KIM 수집. ECMWF는 0.25°를 먼저 올리고 0.1°(`ifs/0p1`, sfc 파일)가 나오면 같은 사이클을 교체한다(8장).
 5. **Meteogram 3단계 (뷰어 SSalKim/CDS)**: `meteogram.html/js`, SVG 그래프, 지점·위경도 선택. 격자 선택 규칙은 `public_charts/meteogram/grid.py`의 `select_point`와 똑같이 구현한다.
 
 ## 8. Meteogram 결정 사항 (12-13)
@@ -99,5 +99,5 @@
 - 기본 지점은 모델·사이클별 지점 묶음 JSON 1개(R2 쓰기 절약). 사용자 위경도는 브라우저가 격자 파일을 Range로 읽고, 고도는 DEM(Copernicus GLO-90, 9″ 평균)에서 읽는다.
 - KMA APIHUB ECMWF 사용은 사이트가 내부 운영(비공개) 목적이라 괜찮다고 사용자가 판단했다(12-13).
 - APIHUB ECMWF 탐색 결과(12-13): 우리 키는 일반사용자용이라 `apihub.kma.go.kr`은 403("일반사용자용 도메인"), `apihub-pub.kma.go.kr`은 파일 목록(eaph `e010_v025_hfp_asia` 0~240h 1시간 등)만 주고 헤더·필드·지점값은 모두 "file is not exist"다. 목록은 실제 파일이 아니라 이름 틀로 보인다. 활용신청(기관 권한)이 없으면 쓸 수 없다.
-- ECMWF 오픈 데이터 0.1°가 2026-10-20부터 공개된다(`ecmwf-forecasts` S3의 `{date}/{hh}z/ifs/0p1/oper/`, 리드마다 `-sfc`/`-pl` 파일). 0.25°보다 약 2시간 늦고, 리드 간격과 지상 요소는 0.25°와 같다. Meteogram ECMWF는 0.1° sfc를 쓴다(2단계).
+- ECMWF 오픈 데이터 0.1°가 2026-10-20부터 공개된다(`ecmwf-forecasts` S3의 `{date}/{hh}z/ifs/0p1/oper/`, 리드마다 `-sfc`/`-pl` 파일). 0.25°보다 약 2시간 늦고, 리드 간격과 지상 요소는 0.25°와 같다. Meteogram ECMWF는 0.25°를 먼저 올리고 약 2시간 뒤 0.1° sfc가 나오면 같은 사이클을 새 rev로 교체하며, 화면에 해상도를 표시한다(사용자 결정 12-13, 2단계). S3 미러는 사이클 전 리드를 한꺼번에 올린다(12-13 00Z: 0.25° 07:34Z, 0.1° 09:34Z).
 - 보관 기본 14일(`METEOGRAM_KEEP_DAYS`). index.json이 유일한 상태이고, 격자·묶음은 rev가 붙은 immutable 객체다.
