@@ -1,0 +1,112 @@
+"""Meteogram data jobs: collect model leads, build the station list, build the DEM.
+
+  python public_charts_meteogram.py collect  [--models ecmwf,aifs,gfs,cmc] [--dry-run --out DIR]
+  python public_charts_meteogram.py stations [--dry-run --out DIR]    (needs KMA_APIHUB_AUTH_KEY)
+  python public_charts_meteogram.py dem      [--dry-run --out DIR]
+  python public_charts_meteogram.py probe-kma-ecmwf                 (needs KMA_APIHUB_AUTH_KEY; prints only)
+
+Without --dry-run objects go to the R2 bucket named by PUBLIC_CHARTS_R2_* (the chart bucket);
+with it they are written under --out so the workflow can upload them as an artifact.
+"""
+import argparse
+from datetime import datetime, timezone
+import hashlib
+import json
+import os
+import sys
+import time
+
+import requests
+
+from public_charts import r2
+from public_charts.meteogram import collector, dem, grid, kma_probe, stations
+from public_charts.meteogram.sources import MODELS
+
+
+def emit(event):
+    print(json.dumps(event, ensure_ascii=False), flush=True)
+
+
+def storage_for(args):
+    if args.dry_run:
+        return collector.LocalStorage(args.out)
+    return collector.R2Storage(r2.client_from_env())
+
+
+def float_env(name, default):
+    value = (os.environ.get(name) or "").strip()
+    return float(value) if value else default
+
+
+def run_collect(args, storage):
+    models = [model.strip() for model in args.models.split(",") if model.strip()]
+    unknown = set(models) - set(MODELS)
+    if unknown:
+        raise SystemExit(f"Unsupported meteogram models: {sorted(unknown)}")
+    job = collector.Collector(storage, source_factory=collector.http_source_factory(args.work),
+                              deadline=time.monotonic() + args.minutes * 60, workers=args.workers,
+                              keep_days=int(float_env("METEOGRAM_KEEP_DAYS", collector.KEEP_DAYS)),
+                              tie_m=float_env("METEOGRAM_TIE_M", grid.TIE_TOLERANCE_M), emit=emit)
+    job.run(models)
+    return 1 if job.summary["errors"] and not job.summary["published"] else 0
+
+
+def run_stations(args, storage):
+    key = (os.environ.get("KMA_APIHUB_AUTH_KEY") or "").strip()
+    if not key:
+        raise SystemExit("KMA_APIHUB_AUTH_KEY is not set")
+    with requests.Session() as session:
+        info = stations.fetch_stn_inf(session, key, emit=lambda line: print(line, flush=True))
+    built = stations.build_stations(info, datetime.now(timezone.utc).isoformat(timespec="seconds"))
+    emit({"event": "meteogram_stations", "stations": len(built["stations"]), "missing": built["missing"]})
+    if not built["stations"]:
+        return 1
+    collector.put_json(storage, collector.STATIONS_KEY, built, collector.FRESH)
+    return 0
+
+
+def run_probe(args, storage):
+    key = (os.environ.get("KMA_APIHUB_AUTH_KEY") or "").strip()
+    if not key:
+        raise SystemExit("KMA_APIHUB_AUTH_KEY is not set")
+    with requests.Session() as session:
+        kma_probe.probe(session, key, emit=lambda line: print(line, flush=True))
+    return 0
+
+
+def run_dem(args, storage):
+    with requests.Session() as session:
+        blob, header = dem.build(dem.http_tile_reader(session))
+    rev = hashlib.sha256(blob).hexdigest()[:12]
+    key = f"{collector.PREFIX}dem.{rev}.bin"
+    storage.put(key, blob, cache_control=collector.IMMUTABLE, content_type="application/octet-stream")
+    index = collector.load_json(storage, collector.INDEX_KEY) or {"format": 1, "models": {}}
+    old = (index.get("dem") or {}).get("key")
+    index["dem"] = {"key": key, "bytes": len(blob), "nlat": header["nlat"], "nlon": header["nlon"],
+                    "step_deg": header["step_deg"], "attribution": header["attribution"]}
+    collector.put_json(storage, collector.INDEX_KEY, index, collector.FRESH)
+    if old and old != key:
+        storage.delete(old)
+    emit({"event": "meteogram_dem", "key": key, "bytes": len(blob), "tiles": len(header["tiles"]),
+          "nlat": header["nlat"], "nlon": header["nlon"]})
+    return 0
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("command", choices=("collect", "stations", "dem", "probe-kma-ecmwf"))
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--out", default="meteogram-out")
+    parser.add_argument("--work", default=os.environ.get("RUNNER_TEMP", "/tmp") + "/meteogram-work")
+    parser.add_argument("--models", default=",".join(MODELS))
+    parser.add_argument("--minutes", type=float, default=20.0, help="collection time budget")
+    parser.add_argument("--workers", type=int, default=collector.WORKERS)
+    args = parser.parse_args(argv)
+    if args.command == "probe-kma-ecmwf":
+        return run_probe(args, None)
+    storage = storage_for(args)
+    return {"collect": run_collect, "stations": run_stations, "dem": run_dem}[args.command](args, storage)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

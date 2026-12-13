@@ -358,7 +358,8 @@ def decode(message, cycle, hour, key):
             raise ValueError(f"Wrong cycle in {key}: {meta}")
         if int(meta["endStep"]) != hour or meta["stepUnits"] not in (1, "h"):
             raise ValueError(f"Wrong forecast step in {key}: {meta}")
-        gaussian_keys={"precipitation_rate","temperature_2m","specific_humidity_2m","surface_pressure","wind_u_10m","wind_v_10m"}
+        gaussian_keys={"precipitation_rate","temperature_2m","specific_humidity_2m","surface_pressure","wind_u_10m","wind_v_10m",
+                       "terrain_height","land_mask"}
         if meta["gridType"] != "regular_ll" and not (key in gaussian_keys and meta["gridType"]=="regular_gg"):
             raise ValueError(f"Unsupported source grid: {meta}")
         if key.startswith("wind_") and meta["uvRelativeToGrid"] not in (0, None):
@@ -515,7 +516,8 @@ class Provider:
             parameter = item.get("param")
             key = {"msl": "pressure_msl", "tp": "precipitation","sp":"surface_pressure",
                    "2t":"temperature_2m","2d":"dewpoint_2m","10u":"wind_u_10m","10v":"wind_v_10m",
-                   "sf":"snowfall_water_equivalent","ptype":"precipitation_type"}.get(parameter)
+                   "sf":"snowfall_water_equivalent","ptype":"precipitation_type",
+                   "lsm":"land_mask"}.get(parameter)
             if parameter=="z" and item.get("levtype")=="sfc":
                 key="terrain_height"
             if item.get("levtype") == "pl" and parameter in FAMILIES:
