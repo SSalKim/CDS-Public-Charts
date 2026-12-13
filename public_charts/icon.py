@@ -37,6 +37,7 @@ FIELD_CONNECTIONS = 4
 SURFACE = {"pressure_msl": "PMSL", "surface_pressure": "PS", "terrain_height": "HSURF",
            "temperature_2m": "T_2M", "dewpoint_2m": "TD_2M", "relative_humidity_2m": "RELHUM_2M",
            "wind_u_10m": "U_10M", "wind_v_10m": "V_10M", "precipitation": "TOT_PREC"}
+CONSTANT = {"HSURF", "FR_LAND"}
 PRESSURE = {"geopotential": "FI", "temperature": "T", "wind_u": "U", "wind_v": "V",
             "relative_humidity": "RELHUM"}
 
@@ -206,8 +207,9 @@ def field_tokens(wanted):
 
 
 class IconProvider:
-    def __init__(self, client, grid_root=None):
+    def __init__(self, client, grid_root=None, *, bounds=None):
         self.client = client
+        self.bounds = tuple(BOUNDS if bounds is None else bounds)
         self.grid_root = Path(grid_root or os.environ.get("PUBLIC_CHARTS_ICON_GRID_DIR", client.root.parent / "icon-grid"))
         self.field_cache_root = os.environ.get("PUBLIC_CHARTS_FIELD_CACHE_DIR")
 
@@ -236,7 +238,7 @@ class IconProvider:
     def field(self, cycle, hour, parameter, level=None):
         from . import field_cache
         signature = {"version":1,"grid_version":GRID_VERSION,"cycle":cycle,"hour":hour,
-                     "parameter":parameter,"level":level,"bounds":list(BOUNDS),"spacing":.125}
+                     "parameter":parameter,"level":level,"bounds":list(self.bounds),"spacing":.125}
         if self.field_cache_root:
             cached = field_cache.read(self.field_cache_root,signature)
             if cached is not None:
@@ -245,12 +247,13 @@ class IconProvider:
                 self.client.field_cache_hits = getattr(self.client,"field_cache_hits",0)+1
                 return Decoded(data,lat,lon,meta)
         record_start = len(self.client.records)
-        constant = parameter == "HSURF"
+        constant = parameter in CONSTANT
         values, meta = native(self.client, cycle, hour, parameter, level, constant=constant)
-        identity = (str(self.grid_root.resolve()), meta["uuidOfHGrid"], len(values))
+        identity = (str(self.grid_root.resolve()), meta["uuidOfHGrid"], len(values), self.bounds)
         with _GRID_LOCK:
             if identity not in _REMAPPERS:
-                _REMAPPERS[identity] = IconRemapper(self.client, cycle, meta["uuidOfHGrid"], len(values), self.grid_root)
+                _REMAPPERS[identity] = IconRemapper(self.client, cycle, meta["uuidOfHGrid"], len(values), self.grid_root,
+                                                    bounds=self.bounds)
             remap = _REMAPPERS[identity]
         data = remap(values)
         unit = meta["units"]

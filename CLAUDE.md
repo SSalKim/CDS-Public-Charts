@@ -8,7 +8,7 @@
 - **뷰어**: SSalKim/CDS. Pages는 `pages.yml`/`pages_deploy.py`로 배포되며, `?v=`는 배포 때 해시로 바뀐다.
 - **도메인**: 뷰어는 `cds3.uzo1o1.party`, R2 이미지는 `cds.uzo1o1.party`(버킷 cds-public-charts). cds4와 github.io는 12월 중순까지 레거시로 유지한다.
 - **스케줄러**: Cloudflare Worker(`cloudflare/worker.js`)가 1분마다 생산 런을 dispatch한다. **GitHub push로는 배포되지 않는다.** 사용자가 대시보드에 코드를 붙여 넣어 배포한다.
-- **Meteogram**: `meteogram.yml`(GitHub 호스팅, 수동 dispatch, `dry_run` 기본 true, 명령 collect/stations/dem/probe-kma-ecmwf)이 R2 `meteogram/`에 쓴다. 생산 런과 분리되어 있다. 결정 사항은 8장.
+- **Meteogram**: `meteogram.yml`(GitHub 호스팅, 수동 dispatch, `dry_run` 기본 true, 명령 collect/stations/dem/probe-kma-ecmwf/probe-kma-kim)이 R2 `meteogram/`에 쓴다. 생산 런과 분리되어 있다. 결정 사항은 8장.
 - **현재 운영 변수**: R2_IMAGES/STATE=only, R2_MODE=required, WORKERS=4, HOSTED_HELPER=true, 보조 모델 `aifs,ukmo,gfs,cmc,aigfs`, 노트북 헬퍼(DUAL_COMPUTE)=false.
 
 ## 2. 소통 규칙
@@ -57,6 +57,7 @@
 | 12-06 | wnd 기상청 스타일(#64~#70, #72). 화살표 수렴점 멈춤 긴급수정(#71). 뷰어 3.7 |
 | 12-07~08 | R2 상태 행 누적으로 예산 차단 긴급수정(#73). 좀비 queued 런으로 스케줄러 정지 긴급수정(#74) |
 | 12-13 | Meteogram 1단계: ECMWF·AIFS·GFS·CMC 한반도 격자 시계열 수집기, 지점 묶음, DEM, `meteogram.yml` |
+| 12-13 | Meteogram 2단계: ICON·UKMO·AIGFS 수집기, ECMWF 0.25°→0.1° 교체, KIM 탐색 명령 `probe-kma-kim` |
 
 ## 7. 앞으로 할 일
 기준: 실제 런, 비밀값, 브라우저 확인이 필요하면 **로컬**, 코드와 테스트로 끝나면 **클라우드**. 항목이 끝나면 그 PR에서 이 목록을 고친다.
@@ -74,6 +75,8 @@
    - `stations`를 dry_run으로 돌려 78개 지점 좌표·고도와 `missing` 목록을 확인한 뒤 실제로 올린다.
    - `dem`을 한 번 올린다(약 14 MB).
    - `collect`를 dry_run으로 돌려 CMC 육지 마스크 파일 이름(`land_source`가 `gfs LAND nearest`면 대체됨)을 확인한 뒤 실제로 돌린다.
+   - 2단계 모델(`icon,ukmo,aigfs`)도 dry_run으로 한 번 돌린다. ICON은 클라우드에서 DWD에 접속할 수 없어 실제 자료로 확인하지 못했다. `land_source`가 `icon FR_LAND`인지, 런 시간이 20분 예산 안인지 본다.
+   - `probe-kma-kim`으로 KIM 서비스(도움말, 지점 1개 요청)의 응답을 확인한다. ECMWF처럼 일반 키로 자료가 안 나오면 KIM은 활용신청 후로 미룬다.
    - `probe-kma-ecmwf`로 APIHUB ECMWF의 해상도(e010?), 요소, 공개 시각을 확인한다.
    - Worker에 10~15분 간격 meteogram dispatch 대상을 추가하고 배포한다. R2 CORS가 뷰어 출처의 `Range` 요청 헤더를 허용하는지 확인한다.
 
@@ -89,7 +92,8 @@
    - 등온선·등고선 라벨 간격을 층후 라벨 수준으로 좁히기.
    - 성능: wnd가 #65/#69 이후 약 3배 느리다(GFS Asia 2.3→7.3 s, ICON 4~5→14 s). `STREAM_REGRID_FACTOR`/`STREAM_STEP_SCALE`과 화살표 배치부터 프로파일링한다. 한반도 유선을 촘촘히 하면 더 느려지므로 함께 맞춘다.
 3. **겨울 산출물 후속** (각각 승인 필요, 낮은 우선순위): GFS 눈을 KMA 규칙으로 산출, 0.25 mm/3h 표시 하한, 6시간 리드 검증.
-4. **Meteogram 2단계**: UKMO(10 m 바람 추가)·ICON·AIGFS(추정 이슬점)·KIM 수집. KMA APIHUB ECMWF(0~240h)는 로컬 확인(해상도, 공개 시각) 결과를 보고 정한다. 오픈 데이터보다 빠르거나 촘촘하면 240h까지 이것을 쓰고 이후는 오픈 데이터로 잇는다.
+4. **Meteogram KIM 수집기**: `probe-kma-kim` 결과(변수명, 사이클, 권한)를 보고 만든다. 나머지 2단계 모델은 끝났다(8장).
+   - 뷰어(CDS #40 후속): index 사이클 항목의 `grid_note`·`variant`로 해상도(ECMWF 0.25°/0.1°)를 표시하고, `estimated`(AIGFS `td2m`)는 점선과 "추정"으로 그린다.
 5. **Meteogram 3단계 (뷰어 SSalKim/CDS)**: `meteogram.html/js`, SVG 그래프, 지점·위경도 선택. 격자 선택 규칙은 `public_charts/meteogram/grid.py`의 `select_point`와 똑같이 구현한다.
 
 ## 8. Meteogram 결정 사항 (12-13)
@@ -98,4 +102,6 @@
 - 격자 선택(기상청 지점 기준): 둘러싼 4개 격자 중 육지만 후보로 두고, 최소 고도차에서 50 m(`METEOGRAM_TIE_M`) 안이면 같다고 보아 가장 가까운 격자를 고른다. 모두 바다면 가장 가까운 격자. 기본 표출에 고도 보정은 하지 않는다.
 - 기본 지점은 모델·사이클별 지점 묶음 JSON 1개(R2 쓰기 절약). 사용자 위경도는 브라우저가 격자 파일을 Range로 읽고, 고도는 DEM(Copernicus GLO-90, 9″ 평균)에서 읽는다.
 - KMA APIHUB ECMWF 사용은 사이트가 내부 운영(비공개) 목적이라 괜찮다고 사용자가 판단했다(12-13).
+- 2단계(12-13): ICON은 공개 위경도 격자가 없어 차트와 같은 방식(4점 역거리)으로 0.125°에 재격자화하되 한반도 주변만 한다. UKMO는 ASDI NetCDF 원격자(이슬점·10 m 바람 직접 제공). AIGFS 이슬점은 차트 파이프라인의 1000/925/850 hPa 습도 추정이며 index·헤더에 `estimated: ["td2m"]`로 표시한다. AIGFS 지형·육지는 같은 사이클 GFS 0.25°. UKMO는 육지 마스크가 없어 GFS LAND 최근접으로 대체하고, ICON은 FR_LAND를 먼저 시도한다.
+- ECMWF 교체 규칙(구현 12-13): 0.25°로 사이클을 올린 뒤 같은 사이클의 0.1° sfc 파일이 보이면 0.25° 수집을 멈추고 0.1°를 모은다. 0.1° 리드 수가 0.25° 이상이 될 때까지는 격자 파일만 index 항목의 `upgrade`에 두고(뷰어는 무시), 그 뒤 새 rev로 교체하고 이전 객체를 지운다. 사이클 항목의 `variant`가 `0p25`/`0p1`이다.
 - 보관 기본 14일(`METEOGRAM_KEEP_DAYS`). index.json이 유일한 상태이고, 격자·묶음은 rev가 붙은 immutable 객체다.

@@ -8,7 +8,7 @@ import numpy as np
 
 from public_charts import r2
 from public_charts import sources as base
-from public_charts.meteogram import collector, dem, grid, kma_probe, stations
+from public_charts.meteogram import collector, dem, grid, kim_probe, kma_probe, stations
 from public_charts.meteogram import sources as mg
 
 
@@ -109,6 +109,10 @@ class PlanTest(unittest.TestCase):
         self.assertEqual(mg.leads("aifs", "2026121300")[:3], [0, 6, 12])
         self.assertEqual(mg.leads("cmc", "2026121312")[-1], 240)
         self.assertEqual(mg.previous_lead("ecmwf", "2026121300", 150), 144)
+        self.assertEqual((len(mg.leads("icon", "2026121300")), mg.leads("icon", "2026121306")[-1]), (61, 120))
+        self.assertEqual((len(mg.leads("ukmo", "2026121312")), mg.leads("ukmo", "2026121318")[-1]), (53, 69))
+        self.assertEqual(mg.leads("ukmo", "2026121300")[48:51], [144, 150, 156])
+        self.assertEqual(mg.leads("aigfs", "2026121300")[-1], 360)
         self.assertIsNone(mg.previous_lead("gfs", "2026121300", 0))
 
     def test_candidate_cycles_respect_delay_lookback_and_cycle_hours(self):
@@ -124,6 +128,28 @@ class PlanTest(unittest.TestCase):
         np.testing.assert_allclose(mg.bilinear(field, np.array([0.5, 1.5]), np.array([0.25, 2.5])),
                                    [[3.0, 25.5], [4.0, 26.5]])
 
+    def test_ukmo_rain_windows_tile_the_previous_lead_interval(self):
+        from public_charts.ukmo import native_interval
+        for cycle in ("2026121300", "2026121306"):
+            plan = mg.leads("ukmo", cycle)
+            for previous, lead in zip(plan, plan[1:]):
+                windows = [(hour - native_interval(hour), hour) for hour in mg.ukmo_rain_hours(lead)]
+                self.assertEqual(windows[0][0], previous, lead)
+                self.assertEqual(windows[-1][1], lead)
+                self.assertTrue(all(a[1] == b[0] for a, b in zip(windows, windows[1:])))
+
+    def test_dewpoint_from_relative_humidity(self):
+        self.assertAlmostEqual(float(mg.dewpoint_from_relative_humidity(293.15, 100)), 293.15, places=6)
+        self.assertAlmostEqual(float(mg.dewpoint_from_relative_humidity(293.15, 50)) - 273.15, 9.3, delta=0.1)
+
+    def test_variants_and_grid_notes(self):
+        self.assertEqual((mg.base_variant("ecmwf"), mg.UPGRADES), ("0p25", {"ecmwf": "0p1"}))
+        self.assertIsNone(mg.base_variant("gfs"))
+        self.assertIn("0.1 deg", mg.grid_note("ecmwf", "0p1"))
+        self.assertIn("0.25 deg", mg.grid_note("ecmwf", "0p25"))
+        with self.assertRaises(ValueError):
+            mg.MeteogramSource("gfs", None, "0p1")
+
     def test_physical_units(self):
         boxed = {"temperature_2m": np.array([273.15]), "dewpoint_2m": np.array([263.15]),
                  "wind_u_10m": np.array([1.0]), "wind_v_10m": np.array([-2.0]),
@@ -137,11 +163,14 @@ class PlanTest(unittest.TestCase):
 
 
 class FakeSource:
-    def __init__(self, model, ready_until, fail=None):
+    def __init__(self, model, ready_until, fail=None, variant=None, absent=False):
         self.model, self.ready_until, self.fail = model, ready_until, fail or set()
+        self.variant, self.absent = variant, absent
         self.cleaned = 0
 
     def static(self, cycle):
+        if self.absent:
+            raise base.NotReady("variant not published yet")
         lat, lon = axes()
         terrain = np.full((len(lat), len(lon)), 100.0)
         return lat, lon, terrain, np.ones_like(terrain), "fake"
@@ -152,7 +181,8 @@ class FakeSource:
         if lead > self.ready_until:
             raise base.NotReady("not yet")
         lat, lon = axes()
-        return {name: np.full((len(lat), len(lon)), float(lead)) for name in grid.FIELD_NAMES}
+        value = float(lead) + (0.5 if self.variant == "0p1" else 0.0)
+        return {name: np.full((len(lat), len(lon)), value) for name in grid.FIELD_NAMES}
 
     def cleanup(self):
         self.cleaned += 1
@@ -229,6 +259,71 @@ class CollectorTest(unittest.TestCase):
         job = collector.Collector(self.storage, source_factory=None, now=datetime(2026, 12, 13, 7, tzinfo=timezone.utc))
         order = job.order(["gfs", "cmc"])
         self.assertEqual(order[:3], [("gfs", "2026121300"), ("cmc", "2026121300"), ("gfs", "2026121218")])
+
+    def run_ecmwf(self, base_until, fine_until=None):
+        """ECMWF with the 0.25 deg grid ready to ``base_until`` and the 0.1 deg grid to ``fine_until``
+        (None: not published)."""
+        sources = []
+
+        def factory(model, variant=None):
+            fine = variant == "0p1"
+            sources.append(FakeSource(model, fine_until if fine else base_until, variant=variant,
+                                      absent=fine and fine_until is None))
+            return sources[-1]
+        job = collector.Collector(self.storage, source_factory=factory, now=datetime(2026, 12, 13, 7, tzinfo=timezone.utc),
+                                  emit=self.events.append)
+        index = job.run(["ecmwf"])
+        return index["models"]["ecmwf"]["cycles"]["2026121300"], sources
+
+    def test_ecmwf_publishes_0p25_then_swaps_in_0p1(self):
+        entry, _ = self.run_ecmwf(360)
+        self.assertEqual((entry["variant"], entry["complete"]), ("0p25", True))
+        self.assertIn("0.25", entry["grid_note"])
+        first = dict(entry)
+
+        # 0.1 deg is published but only partly collected: a pending grid, the 0.25 deg cycle stays.
+        entry, sources = self.run_ecmwf(360, fine_until=30)
+        self.assertEqual((entry["grid"], entry["variant"]), (first["grid"], "0p25"))
+        pending = entry["upgrade"]
+        self.assertEqual((pending["variant"], pending["filled"]), ("0p1", 11))
+        self.assertIsNotNone(self.storage.get(pending["grid"]))
+        self.assertTrue(all(source.cleaned for source in sources))
+
+        entry, _ = self.run_ecmwf(360, fine_until=360)
+        self.assertEqual((entry["variant"], entry["complete"]), ("0p1", True))
+        self.assertIn("0.1", entry["grid_note"])
+        self.assertNotIn("upgrade", entry)
+        for key in (first["grid"], first["stations"], pending["grid"]):
+            self.assertIsNone(self.storage.get(key), key)
+        series = grid.GridSeries.decode(self.storage.get(entry["grid"]))
+        self.assertEqual(series.meta["variant"], "0p1")
+        pack = collector.load_json(self.storage, entry["stations"])
+        self.assertEqual(pack["stations"]["47108"]["t2m"][1], 3.5)
+        self.assertTrue(any(event.get("event") == "meteogram_upgraded" for event in self.events))
+
+        # Once swapped, nothing more is fetched for the cycle.
+        writes = self.storage.writes
+        _, sources = self.run_ecmwf(360, fine_until=360)
+        self.assertEqual(self.storage.writes - writes, 1)
+
+    def test_retention_also_drops_a_pending_upgrade(self):
+        self.run_ecmwf(360)
+        entry, _ = self.run_ecmwf(360, fine_until=6)
+        pending = entry["upgrade"]["grid"]
+        job = collector.Collector(self.storage, source_factory=lambda model, variant=None: FakeSource(model, -1),
+                                  now=datetime(2026, 12, 28, 7, tzinfo=timezone.utc), emit=self.events.append)
+        index = job.run([])
+        self.assertNotIn("2026121300", index["models"]["ecmwf"]["cycles"])
+        self.assertIsNone(self.storage.get(pending))
+
+    def test_estimated_fields_are_marked(self):
+        def factory(model, variant=None):
+            return FakeSource(model, 12)
+        job = collector.Collector(self.storage, source_factory=factory, now=self.now, emit=self.events.append)
+        index = job.run(["aigfs"])
+        entry = index["models"]["aigfs"]["cycles"]["2026121300"]
+        self.assertEqual(entry["estimated"], ["td2m"])
+        self.assertEqual(grid.GridSeries.decode(self.storage.get(entry["grid"])).meta["estimated"], ["td2m"])
 
     def test_deadline_stops_before_fetching(self):
         index, job, _ = self.run_once(360, deadline=0, clock=lambda: 1)
@@ -313,6 +408,24 @@ class KmaProbeTest(unittest.TestCase):
         text = "\n".join(lines)
         self.assertNotIn("SECRET-KEY", text)
         self.assertIn("file e010 ***", text)
+
+
+class KimProbeTest(unittest.TestCase):
+    def test_probe_asks_both_hosts_and_never_prints_the_key(self):
+        urls = []
+
+        class Response:
+            status_code, content = 200, b"help SECRET-KEY\nvars T2m"
+
+        class Session:
+            def get(self, url, params, timeout):
+                urls.append(url)
+                return Response()
+        lines = []
+        kim_probe.probe(Session(), "SECRET-KEY", now=datetime(2026, 12, 13, tzinfo=timezone.utc), emit=lines.append,
+                        sleep=lambda seconds: None)
+        self.assertNotIn("SECRET-KEY", "\n".join(lines))
+        self.assertTrue(any("apihub-pub" in url for url in urls) and any("//apihub.kma" in url for url in urls))
 
 
 class R2KeyTest(unittest.TestCase):

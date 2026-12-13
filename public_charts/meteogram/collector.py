@@ -3,6 +3,10 @@
 Each run reads ``meteogram/index.json`` (the only state), fetches the leads each recent cycle still
 lacks, rewrites that cycle's grid file and station pack under a new content revision, updates the
 index, then deletes the replaced objects and cycles past the retention window.
+
+A model with a finer grid that arrives later (ECMWF 0.1 deg, ``sources.UPGRADES``) is published from
+its first grid, then collected again from the finer one; the finer grid is kept as a pending
+``upgrade`` (grid file only) until it has at least as many leads, and then replaces the cycle.
 """
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
@@ -30,7 +34,9 @@ LOOKBACK_HOURS = 30
 WORKERS = 4
 MAX_GRID_BYTES = 32 * 1024 * 1024
 ATTRIBUTION = {"ecmwf": "Data Sourced from ECMWF (CC BY 4.0)", "aifs": "Data Sourced from ECMWF (CC BY 4.0)",
-               "gfs": "Data Sourced from NOAA NCEP", "cmc": "Data Sourced from ECCC MSC"}
+               "gfs": "Data Sourced from NOAA NCEP", "cmc": "Data Sourced from ECCC MSC",
+               "icon": "Data sourced from DWD (CC BY 4.0)", "ukmo": "Data sourced from UK Met Office",
+               "aigfs": "Data Sourced from NOAA NCEP"}
 
 
 class LocalStorage:
@@ -164,33 +170,89 @@ class Collector:
     def cycle(self, index, model, cycle):
         cycles = index["models"].setdefault(model, {"cycles": {}})["cycles"]
         entry = cycles.get(cycle)
+        upgrade = mg.UPGRADES.get(model)
+        if upgrade and entry and entry.get("variant") != upgrade and self.upgrade(cycles, entry, model, cycle, upgrade):
+            return
         if entry and entry.get("complete"):
             return
-        source = self.source_factory(model)
+        source = self.source(model, entry.get("variant") if entry else mg.base_variant(model))
         try:
-            grid = None
-            if entry:
-                blob = self.storage.get(entry["grid"])
-                grid = None if blob is None else GridSeries.decode(blob)
+            grid = self.load(entry and entry.get("grid"))
             if grid is None:
-                try:
-                    lat, lon, terrain, land, land_source = source.static(cycle)
-                except base.NotReady:
+                grid = self.new_grid(source, model, cycle, mg.base_variant(model))
+                if grid is None:
                     return
-                grid = GridSeries(model, cycle, lat, lon, mg.leads(model, cycle), terrain, land,
-                                  meta={"land_source": land_source, "attribution": ATTRIBUTION[model], "grid_note": mg.GRID_NOTE[model],
-                                        "tie_tolerance_m": self.tie_m, "box": BOX})
             added = self.fill(source, grid)
         except Exception as error:  # one model's failure must not stop the others
             self.failed(model, cycle, error)
             return
         finally:
-            cleanup = getattr(source, "cleanup", None)
-            if cleanup:
-                cleanup()
+            self.close(source)
         if not added:
             return
         self.publish(cycles, entry, grid)
+
+    def upgrade(self, cycles, entry, model, cycle, variant):
+        """Collect ``variant`` once it exists; True while it does (the first grid then stops)."""
+        pending = entry.get("upgrade")
+        source = self.source(model, variant)
+        try:
+            grid = self.load(pending and pending.get("grid"))
+            if grid is None:
+                grid = self.new_grid(source, model, cycle, variant)
+                if grid is None:
+                    return False
+            added = self.fill(source, grid)
+        except Exception as error:
+            self.failed(model, cycle, error)
+            return True
+        finally:
+            self.close(source)
+        filled = grid.filled()
+        if filled and len(filled) >= entry.get("filled", 0):
+            self.publish(cycles, entry, grid)
+            if pending:
+                self.drop(pending.get("grid"))
+            self.emit({"event": "meteogram_upgraded", "model": model, "cycle": cycle, "variant": variant,
+                       "filled": len(filled)})
+        elif added:
+            blob = grid.encode()
+            rev = hashlib.sha256(blob).hexdigest()[:12]
+            key = grid_key(model, cycle, rev)
+            self.storage.put(key, blob, cache_control=IMMUTABLE, content_type="application/octet-stream")
+            entry["upgrade"] = {"variant": variant, "grid": key, "filled": len(filled),
+                                "updated_at": self.now.isoformat(timespec="seconds")}
+            if pending and pending.get("grid") != key:
+                self.drop(pending.get("grid"))
+        return True
+
+    def source(self, model, variant):
+        return self.source_factory(model) if variant is None else self.source_factory(model, variant)
+
+    @staticmethod
+    def close(source):
+        cleanup = getattr(source, "cleanup", None)
+        if cleanup:
+            cleanup()
+
+    def load(self, key):
+        if not key:
+            return None
+        blob = self.storage.get(key)
+        return None if blob is None else GridSeries.decode(blob)
+
+    def new_grid(self, source, model, cycle, variant):
+        try:
+            lat, lon, terrain, land, land_source = source.static(cycle)
+        except base.NotReady:
+            return None
+        meta = {"land_source": land_source, "attribution": ATTRIBUTION[model], "grid_note": mg.grid_note(model, variant),
+                "tie_tolerance_m": self.tie_m, "box": BOX}
+        if variant:
+            meta["variant"] = variant
+        if model in mg.ESTIMATED:
+            meta["estimated"] = list(mg.ESTIMATED[model])
+        return GridSeries(model, cycle, lat, lon, mg.leads(model, cycle), terrain, land, meta=meta)
 
     def failed(self, model, cycle, error, lead=None):
         record = {"model": model, "cycle": cycle, "lead": lead, "error": type(error).__name__,
@@ -235,10 +297,14 @@ class Collector:
         self.storage.put(keys["grid"], blob, cache_control=IMMUTABLE, content_type="application/octet-stream")
         put_json(self.storage, keys["stations"], station_pack(grid, self.stations, self.tie_m), IMMUTABLE)
         filled = grid.filled()
-        cycles[grid.cycle] = {"rev": rev, **keys, "leads": len(grid.leads), "filled": len(filled),
-                              "last_lead": max(filled) if filled else None,
-                              "complete": len(filled) == len(grid.leads), "bytes": len(blob),
-                              "updated_at": self.now.isoformat(timespec="seconds")}
+        record = {"rev": rev, **keys, "leads": len(grid.leads), "filled": len(filled),
+                  "last_lead": max(filled) if filled else None,
+                  "complete": len(filled) == len(grid.leads), "bytes": len(blob),
+                  "grid_note": grid.meta.get("grid_note"), "updated_at": self.now.isoformat(timespec="seconds")}
+        for name in ("variant", "estimated"):
+            if grid.meta.get(name):
+                record[name] = grid.meta[name]
+        cycles[grid.cycle] = record
         self.summary["published"].append({"model": grid.model, "cycle": grid.cycle, "filled": len(filled),
                                           "leads": len(grid.leads)})
         self.emit({"event": "meteogram_published", "model": grid.model, "cycle": grid.cycle, "rev": rev,
@@ -250,10 +316,18 @@ class Collector:
         for name in ("grid", "stations"):
             key = entry.get(name)
             if key and (keep is None or key != keep.get(name)):
-                try:
-                    self.storage.delete(key)
-                except Exception as error:
-                    self.emit({"event": "meteogram_delete_failed", "key": key, "error": type(error).__name__})
+                self.drop(key)
+        pending = (entry.get("upgrade") or {}).get("grid")
+        if pending and keep is None:
+            self.drop(pending)
+
+    def drop(self, key):
+        if not key:
+            return
+        try:
+            self.storage.delete(key)
+        except Exception as error:
+            self.emit({"event": "meteogram_delete_failed", "key": key, "error": type(error).__name__})
 
     def retention(self, index):
         limit = self.now - timedelta(days=self.keep_days)
@@ -265,9 +339,9 @@ class Collector:
 
 def http_source_factory(work):
     """Each model cycle gets its own byte cache, removed when the cycle is done."""
-    def factory(model):
+    def factory(model, variant=None):
         root = Path(work) / f"grib-{model}-{time.monotonic_ns()}"
-        source = mg.MeteogramSource(model, base.HttpCache(root))
+        source = mg.MeteogramSource(model, base.HttpCache(root), variant)
         source.cleanup = lambda: shutil.rmtree(root, ignore_errors=True)
         return source
     return factory
