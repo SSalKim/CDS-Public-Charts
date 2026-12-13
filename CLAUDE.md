@@ -22,6 +22,7 @@
 - **비밀값**:
   - KMA API 키는 출력하거나 로그에 남기지 않는다. `raise_for_status()`를 쓰지 않고, 요청 URL(authKey 포함)이 화면에 나오지 않게 한다.
   - 사용자에게 비밀값을 채팅에 붙여 넣으라고 하지 않는다.
+- **검색 노출 차단 (12-13 결정)**: 뷰어의 모든 HTML 페이지에 `<meta name="robots" content="noindex, nofollow">`를 넣는다. 새 페이지(예: 메테오그램)도 반드시 넣으며, 뷰어 테스트(`test_pages_deploy.py`)가 빠진 페이지를 잡는다. `robots.txt`로 Disallow하지 않는다(Google이 noindex를 못 읽게 된다). R2 이미지 도메인은 Cloudflare에서 `X-Robots-Tag: noindex` 헤더로 막는다(사용자가 설정).
 - **커밋하지 않는 것**: `.claude/`, `.wrangler/`, 사용자 WIP 파일. 커밋할 때는 파일을 지정해서 add한다.
 - **테스트**: 테스트를 돌릴 venv에 `requirements-public-charts.txt`를 설치한 뒤 실행한다.
   - `PYTHONPATH=tests python -m unittest discover -s tests -p 'test_public_charts*.py'` (약 3분, 663개)
@@ -55,6 +56,7 @@
 | 12-05 | 게시 순서 게이트(#60), 원격 I/O 백그라운드화(#61), 적응형 front pool(#62/#63) |
 | 12-06 | wnd 기상청 스타일(#64~#70, #72). 화살표 수렴점 멈춤 긴급수정(#71). 뷰어 3.7 |
 | 12-07~08 | R2 상태 행 누적으로 예산 차단 긴급수정(#73). 좀비 queued 런으로 스케줄러 정지 긴급수정(#74) |
+| 12-13 | 뷰어 전 페이지 noindex 메타 태그(뷰어 #39) |
 
 ## 7. 앞으로 할 일
 기준: 실제 런, 비밀값, 브라우저 확인이 필요하면 **로컬**, 코드와 테스트로 끝나면 **클라우드**. 항목이 끝나면 그 PR에서 이 목록을 고친다.
@@ -68,6 +70,7 @@
    - 슬라이더를 드래그해 넘길 때 화면이 새로고침처럼 깜빡이는 문제.
    - 둘 다 브라우저 창(모바일 크기)에서 재현한 뒤 고친다.
 5. **12월 중순 도메인 정리** (사용자가 진행): cds4 커스텀 도메인 제거, R2 CORS와 Worker `ALLOWED_ORIGINS`에서 github.io 제거, `LEGACY_PUBLIC_BASES`에서 cds4 제거.
+6. **R2 이미지 검색 차단** (사용자가 진행): Cloudflare에서 `cds.uzo1o1.party` 응답에 `X-Robots-Tag: noindex` 헤더를 추가하고, 필요하면 Google Search Console에서 이미 색인된 주소 삭제를 요청한다.
 
 ### 클라우드 프로젝트
 1. **듀얼 러너 구현**: 변수로 켜고 끄며, 기본값은 꺼짐.
