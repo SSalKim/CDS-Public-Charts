@@ -1,0 +1,87 @@
+name: Meteogram data
+run-name: Meteogram ${{ inputs.command }}${{ inputs.dry_run && ' (dry run)' || '' }}
+on:
+  workflow_dispatch:
+    inputs:
+      command:
+        description: collect = new model leads; stations = side-panel station list; dem = elevation file; probe-kma-ecmwf = log APIHUB ECMWF file list only
+        type: choice
+        options: [collect, stations, dem, probe-kma-ecmwf]
+        default: collect
+      dry_run:
+        description: Write to a run artifact instead of R2
+        type: boolean
+        default: true
+      models:
+        description: Models to collect
+        type: string
+        default: ecmwf,aifs,gfs,cmc
+      minutes:
+        description: Collection time budget (minutes)
+        type: string
+        default: '20'
+permissions:
+  contents: read
+concurrency:
+  # One writer of meteogram/index.json at a time; a queued dispatch waits instead of cancelling.
+  group: cds-meteogram
+  cancel-in-progress: false
+jobs:
+  meteogram:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      PYTHONUTF8: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+      METEOGRAM_KEEP_DAYS: ${{ vars.METEOGRAM_KEEP_DAYS }}
+      METEOGRAM_TIE_M: ${{ vars.METEOGRAM_TIE_M }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /public_charts/
+            /public_charts_meteogram.py
+            /requirements-public-charts.txt
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12.15'
+          cache: pip
+          cache-dependency-path: requirements-public-charts.txt
+      - name: Install the meteogram runtime (pinned versions from the chart requirements)
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install $(grep -E '^(numpy|requests|eccodes)==' requirements-public-charts.txt)
+          if [[ '${{ inputs.command }}' == dem ]]; then
+            python -m pip install tifffile==2026.12.12 imagecodecs==2026.11.11
+          fi
+      - name: Run
+        shell: bash
+        env:
+          PUBLIC_CHARTS_R2_ACCOUNT_ID: ${{ secrets.PUBLIC_CHARTS_R2_ACCOUNT_ID }}
+          PUBLIC_CHARTS_R2_ACCESS_KEY_ID: ${{ secrets.PUBLIC_CHARTS_R2_ACCESS_KEY_ID }}
+          PUBLIC_CHARTS_R2_SECRET_ACCESS_KEY: ${{ secrets.PUBLIC_CHARTS_R2_SECRET_ACCESS_KEY }}
+          PUBLIC_CHARTS_R2_BUCKET: ${{ secrets.PUBLIC_CHARTS_R2_BUCKET }}
+          KMA_APIHUB_AUTH_KEY: ${{ (inputs.command == 'stations' || inputs.command == 'probe-kma-ecmwf') && secrets.KMA_APIHUB_AUTH_KEY || '' }}
+          COMMAND: ${{ inputs.command }}
+          MODELS: ${{ inputs.models }}
+          MINUTES: ${{ inputs.minutes }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          args=("$COMMAND" --models "$MODELS" --minutes "$MINUTES" --work "$RUNNER_TEMP/meteogram-work")
+          if [[ "$DRY_RUN" == true ]]; then
+            args+=(--dry-run --out "$RUNNER_TEMP/meteogram-out")
+          fi
+          python public_charts_meteogram.py "${args[@]}"
+      - name: Keep dry-run output
+        if: inputs.dry_run && always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: meteogram-dry-run
+          path: ${{ runner.temp }}/meteogram-out
+          if-no-files-found: ignore
+          retention-days: 3

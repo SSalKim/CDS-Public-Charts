@@ -45,7 +45,11 @@ IMAGE_NAME = re.compile(r"(aifs|gfs|aigfs|cmc|ecmwf|icon|ukmo)_(asia|hkor)_([a-z
 KEY_PATTERN = re.compile(r"manifest/(?:index|runs/[a-z]+/\d{10}\.[a-f0-9]{16})\.json\Z"
                          r"|charts/[a-z]+/\d{10}/[a-z0-9_]+\.webp\Z"
                          r"|state/(?:state|manifest)\.json\.gz\Z"
-                         r"|status/releases\.json\Z")
+                         r"|status/releases\.json\Z"
+                         r"|meteogram/(?:index|stations)\.json\Z"
+                         r"|meteogram/dem\.[a-f0-9]{12}\.bin\Z"
+                         r"|meteogram/grid/[a-z]+/\d{10}\.[a-f0-9]{12}\.bin\Z"
+                         r"|meteogram/station/[a-z]+/\d{10}\.[a-f0-9]{12}\.json\Z")
 IMAGE_MODES = ("off", "dual", "only")
 # R2-only images: rows use this storage account and a synthetic file ID; the object is served from
 # the bucket's custom domain. Drive receives an image only when its R2 upload failed.
@@ -144,6 +148,9 @@ class R2Client:
         if len(body) > max_bytes:
             raise R2Error("R2 object exceeds its byte limit", operation="put")
         self._request("PUT", key, body, {"cache-control": cache_control, "content-type": content_type})
+
+    def delete(self, key):
+        self._request("DELETE", key)
 
     def get(self, key, *, max_bytes=MAX_OBJECT_BYTES):
         response = self._request("GET", key)
