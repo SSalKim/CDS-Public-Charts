@@ -28,7 +28,7 @@ class MoistureTests(unittest.TestCase):
         self.assertLessEqual(dew[1], 280.)
 
     def test_catalog_from_the_cutover_with_model_inputs(self):
-        before, after = "2026121518", policy.SURFACE_PRODUCTS_CUTOVER
+        before, after = "2026121506", policy.SURFACE_PRODUCTS_CUTOVER
         self.assertEqual(policy.surface_products(before), ())
         self.assertEqual(policy.surface_products(after), ("anltpw", "anlsfc"))
         keys = policy.expected_keys("gfs", after, 24)
