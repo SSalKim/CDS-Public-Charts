@@ -273,8 +273,11 @@ jobs:
       - name: Limit derived checkpoint cache
         id: prune
         if: always() && env.DRY_RUN != 'true'
-        run: python public_charts_runtime.py --prune-checkpoints "$CHART_WORK/raw-cache/checkpoints"
+        # Each model's three newest cycles cover every cycle still in production; older ones are
+        # recomputed from their sources if a rerender needs them (10 cycles a model reached ~2 GB).
+        run: python public_charts_runtime.py --prune-checkpoints "$CHART_WORK/raw-cache/checkpoints" --checkpoint-cycles 3
       - name: Save verified checkpoints even after a model failure
+        id: prefix-save
         timeout-minutes: 2
         continue-on-error: true
         if: always() && env.DRY_RUN != 'true' && steps.prune.outcome == 'success' && steps.prefix-cache.outputs.cache-primary-key != ''
@@ -290,6 +293,7 @@ jobs:
         if: always() && env.DRY_RUN != 'true'
         run: python public_charts_runtime.py --prune-inputs "$CHART_WORK"
       - uses: actions/cache/save@v4
+        id: input-save
         timeout-minutes: 2
         continue-on-error: true
         if: always() && env.DRY_RUN != 'true' && steps.input-prune.outcome == 'success' && steps.input-cache.outputs.cache-primary-key != ''
@@ -298,6 +302,41 @@ jobs:
             ${{ env.CHART_WORK }}/raw-cache/prepared
             ${{ env.CHART_WORK }}/raw-cache/partial-fields
           key: ${{ steps.input-cache.outputs.cache-primary-key }}
+      # Every run saves its checkpoints and inputs under a new key and the next run restores only the
+      # newest, so older entries just filled the 10 GB repository cache until GitHub evicted them,
+      # pushing out the runtime and map caches too. Once this run's entry is listed, older ones of
+      # the same family go. A save that did not land (e.g. "Unable to reserve cache") deletes nothing.
+      - name: Delete superseded checkpoint and input caches
+        timeout-minutes: 2
+        continue-on-error: true
+        if: always() && env.DRY_RUN != 'true' && (steps.prefix-save.outcome == 'success' || steps.input-save.outcome == 'success')
+        uses: actions/github-script@v8
+        env:
+          PREFIX_CACHE_KEY: ${{ steps.prefix-save.outcome == 'success' && steps.prefix-cache.outputs.cache-primary-key || '' }}
+          INPUT_CACHE_KEY: ${{ steps.input-save.outcome == 'success' && steps.input-cache.outputs.cache-primary-key || '' }}
+        with:
+          script: |
+            const families = [["public-charts-prefix-v1-", process.env.PREFIX_CACHE_KEY],
+                              ["public-charts-input-v2-", process.env.INPUT_CACHE_KEY]];
+            for (const [family, current] of families) {
+              if (!current || !current.startsWith(family)) continue;
+              const {data} = await github.rest.actions.getActionsCacheList({
+                owner: context.repo.owner, repo: context.repo.repo, key: family, ref: context.ref, per_page: 100});
+              const entries = data.actions_caches || [];
+              if (!entries.some(entry => entry.key === current)) {
+                core.info(JSON.stringify({event: "cache_prune_skipped", family, reason: "current entry not listed"}));
+                continue;
+              }
+              let deleted = 0, bytes = 0;
+              for (const entry of entries) {
+                if (entry.key === current || !entry.key.startsWith(family)) continue;
+                await github.rest.actions.deleteActionsCacheById({
+                  owner: context.repo.owner, repo: context.repo.repo, cache_id: entry.id});
+                deleted += 1;
+                bytes += entry.size_in_bytes || 0;
+              }
+              core.info(JSON.stringify({event: "cache_pruned", family, deleted, bytes}));
+            }
       - name: Save initialized maps without holding the next batch
         uses: actions/cache/save@v4
         timeout-minutes: 1

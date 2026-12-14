@@ -516,6 +516,41 @@ class ProductionTests(unittest.TestCase):
         self.assertEqual(len(list(root.iterdir())), 6)
         self.assertEqual(outside.read_text(encoding="utf-8"), "untouched")
 
+    def test_prune_keeps_each_models_newest_cycles_and_reports_bytes(self):
+        root = self.root / "checkpoints"
+        now = datetime(2026, 11, 16, tzinfo=timezone.utc)
+        for model in ("gfs", "cmc"):
+            for cycle in policy.cycle_candidates(model, now, 5):
+                (root / cycle / model).mkdir(parents=True, exist_ok=True)
+                (root / cycle / model / "total.npz").write_bytes(b"x" * 10)
+        events = []
+        prune_checkpoints(root, keep_cycles=3, emit=events.append)
+        for model in ("gfs", "cmc"):
+            kept = sorted(path.parent.name for path in root.glob(f"*/{model}"))
+            self.assertEqual(kept, sorted(policy.cycle_candidates(model, now, 5))[-3:])
+        self.assertEqual(events, [{"event": "checkpoints_pruned", "bytes_before": 100, "bytes_after": 60,
+                                   "removed": 4, "keep_cycles": 3, "max_bytes": None}])
+        with self.assertRaises(ValueError):
+            prune_checkpoints(root, keep_cycles=0)
+
+    def test_coordinator_prunes_checkpoints_and_superseded_caches_after_saving(self):
+        workflow = (Path(__file__).resolve().parents[1]/".github/workflows/public_charts.yml").read_text(encoding="utf-8")
+        steps = workflow.split("\n      - ")
+        def step(name):
+            return next(index for index, item in enumerate(steps) if item.startswith(f"name: {name}"))
+        prune, save = step("Limit derived checkpoint cache"), step("Save verified checkpoints")
+        delete = step("Delete superseded checkpoint and input caches")
+        self.assertIn("--checkpoint-cycles 3", steps[prune])
+        self.assertIn("id: prefix-save", steps[save])
+        input_save = next(index for index, item in enumerate(steps) if "id: input-save" in item)
+        self.assertLess(save, delete)
+        self.assertLess(input_save, delete)
+        body = steps[delete]
+        self.assertIn("steps.prefix-save.outcome == 'success' && steps.prefix-cache.outputs.cache-primary-key", body)
+        self.assertIn("steps.input-save.outcome == 'success' && steps.input-cache.outputs.cache-primary-key", body)
+        self.assertIn("entries.some(entry => entry.key === current)", body, "a save that did not land deletes nothing")
+        self.assertIn("continue-on-error: true", body)
+
 
 class CleanupTests(unittest.TestCase):
     def setUp(self):
