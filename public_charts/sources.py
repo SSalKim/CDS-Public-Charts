@@ -25,8 +25,10 @@ ECMWF_BASES = ("https://ecmwf-forecasts.s3.eu-central-1.amazonaws.com",
                "https://storage.googleapis.com/ecmwf-open-data", "https://data.ecmwf.int/forecasts")
 GFS_BASES = ("https://noaa-gfs-bdp-pds.s3.amazonaws.com",
              "https://nomads.ncep.noaa.gov/pub/data/nccf/com/gfs/prod")
-AIGFS_BASES = ("https://nomads.ncep.noaa.gov/pub/data/nccf/com/aigfs/prod",
-               "https://noaa-nws-graphcastgfs-pds.s3.amazonaws.com")
+# NOMADS only. The noaa-nws-graphcastgfs-pds bucket is not a mirror: on 2026-12-14 its
+# 2026121400 run differed from NOMADS by up to 39 K in 2 m T and posted ~4 h later, so a
+# fallback would silently mix another run into a cycle.
+AIGFS_BASES = ("https://nomads.ncep.noaa.gov/pub/data/nccf/com/aigfs/prod",)
 CANADA_BASES = ("https://dd.weather.gc.ca", "https://hpfx.collab.science.gc.ca")
 MODELS = {
     "aifs": {"name": "ECMWF AIFS-Single (N320)", "grid": .25, "interval": 6, "rain": 6, "max_hour": 360,
