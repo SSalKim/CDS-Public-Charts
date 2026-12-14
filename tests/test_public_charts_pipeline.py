@@ -332,7 +332,10 @@ class ProductionTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
         self.base = {"latitude": np.array([30., 40.]), "longitude": np.array([120., 130.]),
-                     "terrain_height": np.zeros((2, 2)), "pressure_msl": np.full((2, 2), 101000.)}
+                     "terrain_height": np.zeros((2, 2)), "pressure_msl": np.full((2, 2), 101000.),
+                     # anltpw/anlsfc inputs (policy.surface_products) of a native-PW model.
+                     "precipitable_water": np.full((2, 2), 20.), "temperature_2m": np.full((2, 2), 290.),
+                     "dewpoint_2m": np.full((2, 2), 285.)}
 
     @staticmethod
     def picture(*args, **kwargs):

@@ -370,12 +370,45 @@ def aigfs_sea_rh_correction(rh,temperature_2m,temperature_925,temperature_850):
     return np.clip(a+b*(temperature_2m-temperature_925)+c*(temperature_2m-temperature_850)+d*rh,*AIGFS_SEA_RH_LIMITS)
 
 
+def aigfs_carried_rh(cycle,temperature_2m,pressure_msl,terrain,temperature,humidity,*,sea=None,wind_925=None):
+    """2 m RH (%) and surface pressure (Pa) for AIGFS, which publishes no 2 m humidity.
+
+    RH is carried down from 1000/925/850 hPa to a surface pressure estimated from MSLP and the GFS
+    terrain (linear in ln p; at or above 1000 hPa use 1000 hPa). From policy.aigfs_sea_rh sea cells
+    (``sea``: boolean, needed then) get the fitted sea correction; the full correction also needs
+    ``temperature[700]`` and ``wind_925`` (m/s). ``temperature``/``humidity`` map a level to K and
+    kg/kg on the same grid as temperature_2m.
+    """
+    t=np.asarray(temperature_2m,dtype=np.float64)
+    pressure=pressure_msl*np.exp(-9.80665*terrain/(287.04*(t+0.0065*np.maximum(terrain,0)/2)))
+    def level_rh(level):
+        return np.clip(mpcalc.relative_humidity_from_specific_humidity(np.full_like(t,level*100.)*units.Pa,
+                       temperature[level]*units.K,np.maximum(humidity[level],1e-9)*units("kg/kg")).to("percent").m,0,100)
+    r1000,r925,r850=(level_rh(level) for level in AIGFS_PROXY_LEVELS)
+    lp=np.log(pressure/100.);a,b,c=np.log(1000.),np.log(925.),np.log(850.)
+    rh=np.where(lp>=a,r1000,np.where(lp>=b,r925+(r1000-r925)*(lp-b)/(a-b),
+                np.where(lp>=c,r850+(r925-r850)*(lp-c)/(b-c),r850)))
+    if policy.aigfs_sea_rh(cycle):
+        t925,t850=temperature[925],temperature[850]
+        if policy.aigfs_sea_full(cycle):
+            correction=aigfs_sea_rh_full_correction(np.clip(rh,0,100),t,t925,t850,temperature[700],r925,r850,wind_925)
+        else:
+            correction=aigfs_sea_rh_correction(np.clip(rh,0,100),t,t925,t850)
+        if policy.aigfs_sea_ramp(cycle):
+            from scipy.ndimage import binary_dilation
+            low,high=AIGFS_SEA_RAMP_K
+            correction=correction*np.clip((t-t850-low)/(high-low),0,1)
+            sea=binary_dilation(sea,iterations=1)   # plus land cells touching the sea
+        rh=np.where(sea,np.clip(rh+correction,0,100),rh)
+    return np.clip(rh,0,100),pressure
+
+
 def aigfs_surface_fields(extra,end):
-    """AIGFS has no 2 m humidity: carry RH down from 1000/925/850 hPa to a surface pressure
-    estimated from MSLP and the GFS terrain (linear in ln p; at or above 1000 hPa use 1000 hPa)."""
+    """AIGFS has no 2 m humidity: see aigfs_carried_rh."""
     keys=("temperature_2m","pressure_msl")+tuple(f"{name}_{level}" for level in AIGFS_PROXY_LEVELS
                                                   for name in ("temperature","specific_humidity"))
-    if policy.aigfs_sea_full(extra.cycle):
+    full=policy.aigfs_sea_full(extra.cycle)
+    if full:
         keys+=("temperature_700","wind_u_925","wind_v_925")
     extra.prefetch(end,keys)
     surface=regional(extra.get(end,"temperature_2m"))
@@ -383,34 +416,14 @@ def aigfs_surface_fields(extra,end):
     t=surface.values.astype(np.float64)
     def at(field):
         return interpolate(field,lat,lon)
-    mslp=at(extra.get(end,"pressure_msl"))
-    terrain=at(extra.reference_terrain)
-    pressure=mslp*np.exp(-9.80665*terrain/(287.04*(t+0.0065*np.maximum(terrain,0)/2)))
-    def level_rh(level):
-        q=at(extra.get(end,f"specific_humidity_{level}"))
-        temperature=at(extra.get(end,f"temperature_{level}"))
-        return np.clip(mpcalc.relative_humidity_from_specific_humidity(np.full_like(t,level*100.)*units.Pa,
-                       temperature*units.K,np.maximum(q,1e-9)*units("kg/kg")).to("percent").m,0,100)
-    r1000,r925,r850=(level_rh(level) for level in AIGFS_PROXY_LEVELS)
-    lp=np.log(pressure/100.);a,b,c=np.log(1000.),np.log(925.),np.log(850.)
-    rh=np.where(lp>=a,r1000,np.where(lp>=b,r925+(r1000-r925)*(lp-b)/(a-b),
-                np.where(lp>=c,r850+(r925-r850)*(lp-c)/(b-c),r850)))
-    if policy.aigfs_sea_rh(extra.cycle):
-        sea=interpolate(extra.reference_land,lat,lon,nearest=True)<.5
-        t925=at(extra.get(end,"temperature_925")); t850=at(extra.get(end,"temperature_850"))
-        if policy.aigfs_sea_full(extra.cycle):
-            wind=np.hypot(at(extra.get(end,"wind_u_925")),at(extra.get(end,"wind_v_925")))
-            correction=aigfs_sea_rh_full_correction(np.clip(rh,0,100),t,t925,t850,at(extra.get(end,"temperature_700")),r925,r850,wind)
-        else:
-            correction=aigfs_sea_rh_correction(np.clip(rh,0,100),t,t925,t850)
-        if policy.aigfs_sea_ramp(extra.cycle):
-            from scipy.ndimage import binary_dilation
-            low,high=AIGFS_SEA_RAMP_K
-            correction=correction*np.clip((t-t850-low)/(high-low),0,1)
-            sea=binary_dilation(sea,iterations=1)   # plus land cells touching the sea
-        rh=np.where(sea,np.clip(rh+correction,0,100),rh)
+    temperature={level:at(extra.get(end,f"temperature_{level}")) for level in AIGFS_PROXY_LEVELS+((700,) if full else ())}
+    humidity={level:at(extra.get(end,f"specific_humidity_{level}")) for level in AIGFS_PROXY_LEVELS}
+    sea=interpolate(extra.reference_land,lat,lon,nearest=True)<.5 if policy.aigfs_sea_rh(extra.cycle) else None
+    wind=np.hypot(at(extra.get(end,"wind_u_925")),at(extra.get(end,"wind_v_925"))) if full else None
+    rh,pressure=aigfs_carried_rh(extra.cycle,t,at(extra.get(end,"pressure_msl")),at(extra.reference_terrain),
+                                 temperature,humidity,sea=sea,wind_925=wind)
     return {"latitude":lat,"longitude":lon,"temperature_2m":t,
-            "relative_humidity_2m":np.clip(rh,0,100),"surface_pressure":pressure}
+            "relative_humidity_2m":rh,"surface_pressure":pressure}
 
 
 def near_surface_fields(extra,end):

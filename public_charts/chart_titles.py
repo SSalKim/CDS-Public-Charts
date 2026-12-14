@@ -45,6 +45,8 @@ def product_title(product,domain,hour,interval,*,upper=300,has_omega=True,pressu
         return f"1000-{level}hPa Thickness(m), {fields}(>{minimum}kt)"
     if product in ("anl850","anl925"):
         return f"{product[-3:]}hPa T-Td(C), Td(C) and Wind(>{5 if korea else 20}kt)"
+    if product=="anltpw":
+        return f"Precipitation Water(mm), MSLP and 500hPa Wind(>{5 if korea else 25}kt)"
     if product=="anlsfc":
         return f"Surface T-Td(C), Td(C) and Wind(>{5 if korea else 15}kt)"
     raise ValueError(f"No verified KIM title for {product!r}")
