@@ -311,7 +311,7 @@ def cycle_candidates(model, now=None, depth=2):
 # Precipitable water + MSLP (anltpw) and surface dewpoint depression (anlsfc), both maps, on every
 # full-catalog lead from this cycle. They are drawn after a lead's other charts, so they never delay
 # them. Earlier cycles are not backfilled.
-SURFACE_PRODUCTS_CUTOVER = "2026121512"
+SURFACE_PRODUCTS_CUTOVER = "2026121418"
 SURFACE_PRODUCTS = ("anltpw", "anlsfc")
 
 
