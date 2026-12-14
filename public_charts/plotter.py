@@ -1502,9 +1502,12 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
                 title=f"Surface T-Td(C), Td(C) and Wind(>{5 if korea else 15}kt)"
             else:
                 water=np.asarray(arrays["precipitable_water"],dtype=float)
-                shade=filled(water,PW_LEVELS_SHADED,PW_COLORS,PW_COLORS[-1],colorbar_levels=PW_LEVELS_SHADED)
+                # Shading and the 10 mm lines come from one smoothed field, so every line runs exactly
+                # along a colour boundary (10, 30, 40 ... mm) as on KMA's charts.
+                drawn=smooth_valid(water,sigma)
+                shade=filled(drawn,PW_LEVELS_SHADED,PW_COLORS,PW_COLORS[-1],colorbar_levels=PW_LEVELS_SHADED)
                 shade.set_gid("precipitable-water-shading")
-                obj=contour(water,np.array(PW_LINE_LEVELS),KMA_RED,line_thin,label_color=KMA_RED)
+                obj=contour(drawn,np.array(PW_LINE_LEVELS),KMA_RED,line_thin,smooth=False,label_color=KMA_RED)
                 obj.set_gid("precipitable-water-contours")
                 isobars()
                 numeric_extrema(water,"precipitable_water",color=PW_EXTREMA_COLOR)
