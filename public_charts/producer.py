@@ -177,11 +177,12 @@ def prepare_surface(model, cycle, hour, root, base, completed, force, checkpoint
     """Fetch winter/rain inputs while the main renderer draws upper-air charts."""
     started = time.monotonic()
     metadata = {}
-    if hour:
-        base, metadata, _ = collect(model, cycle, hour, root,
+    products = bool(policy.surface_products(cycle))
+    if hour or products:
+        base, metadata, _ = collect(model, cycle, hour, root, include_precipitation=bool(hour),
                                    upper_level=300 if "gph300" in policy.products(cycle) else 200,
-                                   deadline=started+INPUT_WORK_BUDGET_SECONDS)
-    else:
+                                   deadline=started+INPUT_WORK_BUDGET_SECONDS, include_products=products)
+    if not hour:
         base = {**base, "precipitation": np.zeros_like(base["pressure_msl"], dtype=np.float64)}
     selected = crop(base, "hkor")
     if progress:
@@ -221,6 +222,20 @@ def prefetch_surface(model, cycle, hour, root, base, checkpoint_root):
         prepare_diagnostic(model, cycle, hour, root, base, checkpoint_root, None, cumulative=False)
     if acrain:
         prepare_diagnostic(model, cycle, hour, root, base, checkpoint_root, None, cumulative=True)
+
+
+def draw_surface_products(model, cycle, base, done, emit, draw):
+    """anltpw and anlsfc on both maps, after every other chart of the lead (policy.surface_products)."""
+    names = policy.surface_products(cycle)
+    if all(done(product, domain) for product in names for domain in ("asia", "hkor")):
+        return
+    from .moisture import product_arrays
+    fields = product_arrays(model, cycle, base)
+    for domain in ("asia", "hkor"):
+        selected = crop(fields, domain)
+        for product in names:
+            if not done(product, domain):
+                emit(product, domain, draw(selected, product, domain))
 
 
 def produce_lead(model, cycle, hour, root, existing, publish, *, force=False, checkpoint_root=None,
@@ -304,13 +319,14 @@ def produce_lead(model, cycle, hour, root, existing, publish, *, force=False, ch
         if not done("surfce", "asia"):
             emit("surfce", "asia", draw(base, "surfce", "asia"))
         winter = policy.winter(model, cycle)
+        winter_done = False
         if winter:
             required = (("acptot", "acptot1", "acrain", "acrain1")
                         if policy.supports_acrain(cycle, hour) else ("acptot", "acptot1"))
             if all(done(name, "hkor") for name in required):
                 emit("surfce", "hkor", alias_of=("acptot", "hkor"))
-                return {"complete": policy.expected_keys(model, cycle, hour) <= completed}
-        if winter:
+                winter_done = True
+        if winter and not winter_done:
             amount = interpolate(total, selected["latitude"], selected["longitude"]) if total is not None else None
             window_fields=None
             if hour == 0:
@@ -340,7 +356,7 @@ def produce_lead(model, cycle, hour, root, existing, publish, *, force=False, ch
                 if name == "acptot":
                     emit("surfce", "hkor", alias_of=("acptot", "hkor"))
             emit("surfce", "hkor", alias_of=("acptot", "hkor"))
-        else:
+        elif not winter:
             if not done("surfce", "hkor"):
                 emit("surfce", "hkor", draw(selected, "surfce", "hkor"))
             for name in ("acptot", "acptot1"):
@@ -353,6 +369,7 @@ def produce_lead(model, cycle, hour, root, existing, publish, *, force=False, ch
                 emit("acrain", "hkor", draw(selected, "acrain", "hkor", accumulation=amount))
             if policy.supports_acrain(cycle, hour):
                 emit("acrain1", "hkor", alias_of=("acrain", "hkor"))
+        draw_surface_products(model, cycle, base, done, emit, draw)
     except NotReady as error:
         return {"complete": False, "pending": str(error)}
     return {"complete": policy.expected_keys(model, cycle, hour) <= completed,

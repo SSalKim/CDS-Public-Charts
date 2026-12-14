@@ -50,8 +50,10 @@ class UkmoExtensionPolicyTests(unittest.TestCase):
     def test_full_catalog_only_at_new_cycles_or_extended_leads(self):
         for cycle in ("2026111806","2026111818","2027051806"):
             self.assertEqual(policy.hours("ukmo",cycle),tuple(range(0,70,3)))
-            self.assertEqual(len(policy.expected_keys("ukmo",cycle,0)),20)
-            self.assertEqual(len(policy.expected_keys("ukmo",cycle,69)),20)
+            # 20 charts, plus anltpw/anlsfc on both maps from policy.SURFACE_PRODUCTS_CUTOVER.
+            full=20+2*len(policy.surface_products(cycle))
+            self.assertEqual(len(policy.expected_keys("ukmo",cycle,0)),full)
+            self.assertEqual(len(policy.expected_keys("ukmo",cycle,69)),full)
         for hour in (156,168):
             self.assertEqual(len(policy.expected_keys("ukmo","2026111800",hour)),20)
         self.assertEqual(len(policy.expected_keys("ukmo","2026111800",144)),4)

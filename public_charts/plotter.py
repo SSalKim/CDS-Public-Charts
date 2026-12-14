@@ -36,6 +36,9 @@ from .chart_style import (map_spec, heading_style, source_note_alpha, STYLE_VERS
                          ISOTACH_LEVELS, ISOTACH_COLORS, THETA_LEVELS, THETA_COLORS, barb_stride,
                          center_parameters, numeric_extrema_parameters, BARB_WIDTH, BARB_SIZES, contour_steps, surface_steps, upper_level,
                          kma_center_rule, kma_numeric_rule,
+                         DEPRESSION_LEVELS, DEPRESSION_COLORS, PW_LEVELS_SHADED, PW_COLORS, PW_LINE_LEVELS,
+                         MOISTURE_ISOBARS, DEWPOINT_LINES, MOISTURE_CENTER_COLORS, MOISTURE_ISOBAR_COLORS, PW_EXTREMA_COLOR,
+                         DEWPOINT_SMOOTH_KM, DEPRESSION_EDGE,
                          stream_isotach_levels,stream_isotach_bold_levels,stream_shading,WIND_EXTREMA_COLORS,STREAM_DENSITY,
                          KMA_RED,KMA_BLUE,KMA_BLACK,KMA_GRAY,KMA_WET_BULB,KMA_SNOW_HATCH,LINE_THIN,LINE_THICK,
                          VORT_LEVELS,VORT_COLORS,VORT_OVER,VORT_LINE_COLOR,vorticity_smoothing_km,VORT_LABEL_SPACING,
@@ -898,7 +901,7 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
                           dense_labels=style3 and layout is not None)
             obj.set_gid("temperature-contours")
 
-        def filled(value, levels, colors, over,valid_mask=None,grid=None,colorbar_levels=None,colorbar_extendfrac=0):
+        def filled(value, levels, colors, over,valid_mask=None,grid=None,colorbar_levels=None,colorbar_extendfrac=0,tick_format="%g"):
             cmap = ListedColormap(colors)
             cmap.set_over(over)
             # Contour in projected coordinates so distant polygons cannot wrap across the map.
@@ -910,7 +913,7 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
             fill.set_gid("shaded-field")
             legend=fill if colorbar_levels is None else ScalarMappable(norm=BoundaryNorm(colorbar_levels,cmap.N),cmap=cmap)
             bar = figure.colorbar(legend, cax=cax, ticks=levels if colorbar_levels is None else colorbar_levels,
-                                 format="%g", extend="max",extendrect=True, extendfrac=colorbar_extendfrac)
+                                 format=tick_format, extend="max",extendrect=True, extendfrac=colorbar_extendfrac)
             if layout:
                 # KMA: bold serif numbers 10 px tall, 3 px right of the bar; on the Korea canvas 1 px, so
                 # three-digit numbers end 1-2 px inside the image edge as on KMA's chart instead of being cut.
@@ -1159,7 +1162,7 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
             kma = public and kma_style(cycle)
             settings = kma_numeric_rule(domain, kind) if kma else numeric_extrema_parameters(domain, kind, model_id if public else None)
             selected=base_grid if grid is None else grid
-            modes = (True,) if kind == "precipitation" else (True, False)
+            modes = (True,) if kind in ("precipitation", "precipitable_water") else (True, False)
             candidates = [(*item, high) for high in modes for item in
                           extrema_candidates(value, selected["latitude"], selected["longitude"],
                                              settings["radius"], settings["prominence"], high,valid_mask,
@@ -1189,7 +1192,7 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
                     continue
                 if kind == "precipitation" and nearby is not None and actual < settings["relative_minimum"] * nearby[row, col]:
                     continue
-                if kind == "vorticity" and abs(actual) < settings["minimum"]:
+                if kind in ("vorticity", "precipitable_water") and abs(actual) < settings["minimum"]:
                     continue
                 # KMA-style maxima may sit on the frame, cut by it like KMA's own charts.
                 point = annotation_point(row, col,grid,edge=kma)
@@ -1456,6 +1459,60 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
                     footer="Snow unavailable"
                 barbs(925,5)
                 title="925hPa Temp.(C), Wind(>5kt), 1000-850hPa Thick.(m) & 850hPa T-Td(C)"
+        elif product in {"anlsfc","anltpw"}:
+            # KMA's KIM surface moisture charts (measured on 2026121406 +48 h, both maps).
+            def isobars():
+                steps=MOISTURE_ISOBARS[domain]
+                levels=np.arange(880,1085,steps["minor"])
+                obj=contour(arrays["pressure_msl"]/100,levels,MOISTURE_ISOBAR_COLORS[product],
+                            width=np.where((levels-1000)%steps["major"]==0,LINE_THICK,line_thin),
+                            label_levels=levels[levels%steps["label"]==0],valid_mask=field_masks.get("pressure_msl"),
+                            quality_kind="pressure",dense_labels=style3 and layout is not None)
+                obj.set_gid("pressure-contours")
+                colors=MOISTURE_CENTER_COLORS[product]
+                centers(arrays["pressure_msl"]/100,(("H",True,colors["H"]),("L",False,colors["L"])),
+                        "pressure",field_masks.get("pressure_msl"))
+            if product=="anlsfc":
+                temperature=np.asarray(arrays["temperature_2m"],dtype=float)
+                dew=np.minimum(np.asarray(arrays["dewpoint_2m"],dtype=float),temperature)
+                depression=np.maximum(temperature-dew,0)
+                dew_lines=dew-273.15
+                smoothing=DEWPOINT_SMOOTH_KM[domain]
+                if smoothing:
+                    def smoothed(value,km):
+                        return smooth_valid(value,contour_sigma(arrays["latitude"],arrays["longitude"],km,spec["center"][1]))
+                    depression=smoothed(depression,smoothing["shading"])
+                    dew_lines=smoothed(dew_lines,smoothing["lines"])
+                levels=DEPRESSION_LEVELS[domain]
+                shade=filled(depression,levels,DEPRESSION_COLORS[domain],"white",
+                             colorbar_levels=levels,tick_format="%.1f" if korea else "%g")
+                shade.set_gid("dewpoint-depression-shading")
+                edge=ax.contour(projected[:,:,0],projected[:,:,1],np.ma.masked_where(~visible,depression),levels=[levels[-1]],
+                                colors=DEPRESSION_EDGE["color"],linewidths=DEPRESSION_EDGE["width"],transform=projection,
+                                zorder=3,corner_mask=True)
+                edge.set_gid("dewpoint-depression-edge")
+                lines=DEWPOINT_LINES[domain]
+                levels=np.arange(-80,51,lines["minor"])
+                obj=contour(dew_lines,levels,KMA_RED,np.where(levels%lines["major"]==0,LINE_THICK,line_thin),
+                            smooth=not smoothing,label_levels=levels[levels%lines["label"]==0],label_color=KMA_RED)
+                obj.set_gid("dewpoint-contours")
+                isobars()
+                centers(dew-273.15,(("W",True,KMA_RED),("C",False,KMA_BLUE)),"temperature",strict=True)
+                barbs("10m",5 if korea else 15)
+                title=f"Surface T-Td(C), Td(C) and Wind(>{5 if korea else 15}kt)"
+            else:
+                water=np.asarray(arrays["precipitable_water"],dtype=float)
+                # Shading and the 10 mm lines come from one smoothed field, so every line runs exactly
+                # along a colour boundary (10, 30, 40 ... mm) as on KMA's charts.
+                drawn=smooth_valid(water,sigma)
+                shade=filled(drawn,PW_LEVELS_SHADED,PW_COLORS,PW_COLORS[-1],colorbar_levels=PW_LEVELS_SHADED)
+                shade.set_gid("precipitable-water-shading")
+                obj=contour(drawn,np.array(PW_LINE_LEVELS),KMA_RED,line_thin,smooth=False,label_color=KMA_RED)
+                obj.set_gid("precipitable-water-contours")
+                isobars()
+                numeric_extrema(water,"precipitable_water",color=PW_EXTREMA_COLOR)
+                barbs(500,5 if korea else 25)
+                title=f"Precipitation Water(mm), MSLP and 500hPa Wind(>{5 if korea else 25}kt)"
         elif product in {"ttd700","anl850","anl925","anlsfc"}:
             level={"ttd700":700,"anl850":850,"anl925":925,"anlsfc":"sfc"}[product]
             if level=="sfc":

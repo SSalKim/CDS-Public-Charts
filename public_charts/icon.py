@@ -36,7 +36,8 @@ FIELD_SECONDS = 60
 FIELD_CONNECTIONS = 4
 SURFACE = {"pressure_msl": "PMSL", "surface_pressure": "PS", "terrain_height": "HSURF",
            "temperature_2m": "T_2M", "dewpoint_2m": "TD_2M", "relative_humidity_2m": "RELHUM_2M",
-           "wind_u_10m": "U_10M", "wind_v_10m": "V_10M", "precipitation": "TOT_PREC"}
+           "wind_u_10m": "U_10M", "wind_v_10m": "V_10M", "precipitation": "TOT_PREC",
+           "precipitable_water": "TQV"}
 PRESSURE = {"geopotential": "FI", "temperature": "T", "wind_u": "U", "wind_v": "V",
             "relative_humidity": "RELHUM"}
 
@@ -269,6 +270,8 @@ class IconProvider:
             raise ValueError("Expected ICON relative humidity in percent")
         elif parameter == "HSURF" and unit != "m":
             raise ValueError("Expected ICON terrain height in m")
+        elif parameter == "TQV" and unit not in {"kg m**-2", "kg m-2"}:
+            raise ValueError("Expected ICON column water vapour in kg/m2")
         elif parameter in {"TOT_PREC", "SNOW_GSP", "SNOW_CON"}:
             if unit not in {"kg m**-2", "kg m-2", "mm"} or meta["stepType"] != "accum":
                 raise ValueError("Expected ICON accumulated precipitation mass")

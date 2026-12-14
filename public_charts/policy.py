@@ -308,6 +308,17 @@ def cycle_candidates(model, now=None, depth=2):
     return result
 
 
+# Precipitable water + MSLP (anltpw) and surface dewpoint depression (anlsfc), both maps, on every
+# full-catalog lead from this cycle. They are drawn after a lead's other charts, so they never delay
+# them. Earlier cycles are not backfilled.
+SURFACE_PRODUCTS_CUTOVER = "2026121600"
+SURFACE_PRODUCTS = ("anltpw", "anlsfc")
+
+
+def surface_products(cycle):
+    return SURFACE_PRODUCTS if cycle >= SURFACE_PRODUCTS_CUTOVER else ()
+
+
 def products(cycle):
     upper = "gph300" if int(cycle[4:6]) in (11, 12, 1, 2, 3, 4) else "gph200"
     return (upper, "gph500", "gph700", "ept850", "ept925", "wnd850", "wnd925")
@@ -325,8 +336,8 @@ def key(model, cycle, hour, product, domain):
     value = f"{model}/{cycle}/{hour:03}/{product}/{domain}"
     if not KEY_PATTERN.fullmatch(value) or hour not in hours(model, cycle):
         raise ValueError("Invalid chart identity")
-    if product not in set(products(cycle)) | {"surfce", "acptot", "acptot1", "acrain", "acrain1"}:
-        raise ValueError("Product is outside the active nine-product catalog")
+    if product not in set(products(cycle)) | set(surface_products(cycle)) | {"surfce", "acptot", "acptot1", "acrain", "acrain1"}:
+        raise ValueError("Product is outside the active product catalog")
     if model=="ukmo" and not ukmo_full_catalog(cycle,hour) and (domain!="hkor" or product not in {"acptot","acptot1","acrain","acrain1"}):
         raise ValueError("UKMO only replaces Korea winter precipitation")
     if not supports_cycle(model, cycle):
@@ -347,6 +358,8 @@ def expected_keys(model, cycle, hour):
     if supports_acrain(cycle, hour):
         for product in ("acrain", "acrain1"):
             keys.add(key(model, cycle, hour, product, "hkor"))
+    keys |= {key(model, cycle, hour, product, domain)
+             for product in surface_products(cycle) for domain in ("asia", "hkor")}
     return keys
 
 

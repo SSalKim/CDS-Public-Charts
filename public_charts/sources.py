@@ -101,6 +101,32 @@ def required_fields(model=None, upper_level=None):
     return result
 
 
+# Pressure levels integrated for precipitable water where a model publishes no column total
+# (AIFS, AIGFS, CMC; UKMO in ukmo.py). Above 300 hPa a tropical column holds well under 1 mm.
+PW_LEVELS = (1000, 925, 850, 700, 600, 500, 400, 300)
+NATIVE_PW_MODELS = frozenset({"gfs", "ecmwf", "icon"})
+
+
+def product_fields(model):
+    """Extra inputs of the anltpw/anlsfc charts, read with the surface phase, not the upper-air base.
+
+    Every model gets 2 m temperature and 10 m wind. Precipitable water is the model's own column total
+    where it publishes one (GFS PWAT, IFS tcwv, ICON TQV) and otherwise specific humidity on PW_LEVELS.
+    The 2 m dewpoint is the model's own except AIGFS, whose operational (NOMADS) files have none: it is
+    carried down from 1000/925/850 hPa like the winter charts' humidity (extended_sources).
+    """
+    result = {"temperature_2m", "wind_u_10m", "wind_v_10m"}
+    if model in NATIVE_PW_MODELS:
+        result.add("precipitable_water")
+    else:
+        result |= {f"specific_humidity_{level}" for level in PW_LEVELS}
+    if model == "aigfs":
+        result.add("temperature_1000")
+    else:
+        result.add("dewpoint_2m")
+    return result
+
+
 def atomic_json(path, value):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -296,7 +322,8 @@ def ncep_field(entry):
           ("UGRD","10 m above ground"):"wind_u_10m",("VGRD","10 m above ground"):"wind_v_10m",
           ("CSNOW","surface"):"categorical_snow",("CRAIN","surface"):"categorical_rain",
           ("CICEP","surface"):"categorical_ice_pellets",("CFRZR","surface"):"categorical_freezing_rain",
-          ("LAND","surface"):"land_mask"}
+          ("LAND","surface"):"land_mask",
+          ("PWAT","entire atmosphere (considered as a single layer)"):"precipitable_water"}
     if (name,level) in near:
         return near[name,level] if "ave" not in entry["description"] else None
     if name == "PRMSL" and level == "mean sea level":
@@ -397,6 +424,8 @@ def decode(message, cycle, hour, key):
             raise ValueError(f"Unknown humidity unit: {unit}")
         elif key=="dewpoint_2m" and unit!="K":
             raise ValueError(f"Unknown dewpoint unit: {unit}")
+        elif key=="precipitable_water" and unit not in ("kg m**-2","kg m-2","mm"):
+            raise ValueError(f"Unknown precipitable water unit: {unit}")
         elif key=="relative_humidity_2m" and unit!="%":
             raise ValueError(f"Unknown relative humidity unit: {unit}")
         elif key.startswith("vertical_velocity") and unit not in ("Pa s**-1","Pa s-1"):
@@ -519,7 +548,7 @@ class Provider:
             key = {"msl": "pressure_msl", "tp": "precipitation","sp":"surface_pressure",
                    "2t":"temperature_2m","2d":"dewpoint_2m","10u":"wind_u_10m","10v":"wind_v_10m",
                    "sf":"snowfall_water_equivalent","ptype":"precipitation_type",
-                   "lsm":"land_mask"}.get(parameter)
+                   "lsm":"land_mask","tcwv":"precipitable_water"}.get(parameter)
             if parameter=="z" and item.get("levtype")=="sfc":
                 key="terrain_height"
             if item.get("levtype") == "pl" and parameter in FAMILIES:
@@ -712,10 +741,12 @@ def collect_rainfall(provider,cycle,hour,interval):
     return np.sum(pieces,axis=0).astype(np.float32),reference,components
 
 
-def collect(model, cycle, hour, root, *, include_precipitation=True, upper_level=None, deadline=None):
+def collect(model, cycle, hour, root, *, include_precipitation=True, upper_level=None, deadline=None,
+            include_products=False):
+    """``include_products`` adds product_fields(model) (and, for AIGFS, the GFS land mask)."""
     if model=="ukmo":
         from .ukmo import collect_ukmo
-        return collect_ukmo(cycle,hour,root,deadline=deadline,upper_level=upper_level)
+        return collect_ukmo(cycle,hour,root,deadline=deadline,upper_level=upper_level,include_products=include_products)
     directory = Path(root) / "fields" / cycle / model / f"{hour:03}"
     directory.mkdir(parents=True, exist_ok=True)
     path, meta_path = directory/"fields.npz", directory/"metadata.json"
@@ -723,7 +754,10 @@ def collect(model, cycle, hour, root, *, include_precipitation=True, upper_level
     rain = accumulation_hours(model,hour) if include_precipitation else None
     sflux_rain = model=="gfs" and rain is not None
     collector_version=4
-    expected=required_fields(model,upper_level)|({"precipitation"} if rain else set())
+    extra=product_fields(model) if include_products else set()
+    expected=required_fields(model,upper_level)|({"precipitation"} if rain else set())|extra
+    if include_products and model=="aigfs":
+        expected.add("land_mask")
     if sflux_rain:
         expected|={"precipitation_latitude","precipitation_longitude"}
     if path.exists() and meta_path.exists():
@@ -739,12 +773,15 @@ def collect(model, cycle, hour, root, *, include_precipitation=True, upper_level
             meta={}
     client = HttpCache(Path(root)/"grib-cache",deadline=deadline)
     provider = Provider(model, client)
-    wanted=required_fields(upper_level=upper_level)-arrays.keys()
+    wanted=(required_fields(upper_level=upper_level)|extra)-arrays.keys()
     started = time.perf_counter()
     fields = provider.fetch(cycle, hour, wanted) if wanted else {}
     if "terrain_height" not in arrays:
         terrain_provider=Provider("gfs" if model=="aigfs" else model,client)
         fields.update(terrain_provider.fetch(cycle,0,{"terrain_height"}))
+    if "land_mask" in expected and "land_mask" not in arrays:
+        # AIGFS's sea correction of its carried-down humidity uses the GFS land mask, as in winter.
+        fields.update(Provider("gfs",client).fetch(cycle,0,{"land_mask"}))
     if model!="aigfs" and "surface_pressure" not in arrays:
         fields.update(provider.fetch(cycle,hour,{"surface_pressure"}))
     if not arrays:
