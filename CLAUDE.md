@@ -58,7 +58,7 @@
 | 12-07~08 | R2 상태 행 누적으로 예산 차단 긴급수정(#73). 좀비 queued 런으로 스케줄러 정지 긴급수정(#74) |
 | 12-13 | Meteogram 1단계: ECMWF·AIFS·GFS·CMC 한반도 격자 시계열 수집기, 지점 묶음, DEM, `meteogram.yml` |
 | 12-14 | 자원 절감: R2 manifest 조각은 index의 `uploaded` 기준 하루 1회만 재업로드(Class A 약 -13%). Actions 캐시는 런마다 이전 checkpoint·input 캐시를 지우고, checkpoint는 모델별 최신 3사이클만 보관(약 2 GB → 축소) |
-| 12-14 | 신규 산출물 `anltpw`(가강수량·MSLP·500 hPa 바람), `anlsfc`(지상 T-Td·Td·10 m 바람), KIM 스타일. 2026121512 사이클부터 전 모델, 리드의 마지막에 게시. PW는 GFS·IFS·ICON 원본, AIFS·CMC·UKMO·AIGFS는 q 8층 적분(IFS tcwv 대비 MAE 약 0.7 mm). AIGFS 이슬점은 RH 추정(NOMADS에 2 m DPT 없음, 하한 5%) |
+| 12-14 | 신규 산출물 `anltpw`(가강수량·MSLP·500 hPa 바람), `anlsfc`(지상 T-Td·Td·10 m 바람), KIM 스타일. 2026121418 사이클부터 전 모델, 리드의 마지막에 게시. PW는 GFS·IFS·ICON 원본, AIFS·CMC·UKMO·AIGFS는 q 8층 적분(IFS tcwv 대비 MAE 약 0.7 mm). AIGFS 이슬점은 RH 추정(NOMADS에 2 m DPT 없음, 하한 5%) |
 
 ## 7. 앞으로 할 일
 기준: 실제 런, 비밀값, 브라우저 확인이 필요하면 **로컬**, 코드와 테스트로 끝나면 **클라우드**. 항목이 끝나면 그 PR에서 이 목록을 고친다.
@@ -79,7 +79,7 @@
    - `probe-kma-ecmwf`로 APIHUB ECMWF의 해상도(e010?), 요소, 공개 시각을 확인한다.
    - Worker에 10~15분 간격 meteogram dispatch 대상을 추가하고 배포한다. R2 CORS가 뷰어 출처의 `Range` 요청 헤더를 허용하는지 확인한다.
 
-7. **anltpw·anlsfc 첫 실행 확인 (2026121512 사이클)**: 모델별 4장(asia·hkor)이 리드 마지막에 올라오는지, 뷰어에 메뉴가 보이는지 확인한다. UKMO는 이 두 산출물에 리드당 입력 약 +190 MB, 약 +80 초가 더 들므로 UKMO 리드 지연을 함께 본다.
+7. **anltpw·anlsfc 첫 실행 확인 (2026121418 사이클)**: 모델별 4장(asia·hkor)이 리드 마지막에 올라오는지, 뷰어에 메뉴가 보이는지 확인한다. UKMO는 이 두 산출물에 리드당 입력 약 +190 MB, 약 +80 초가 더 들므로 UKMO 리드 지연을 함께 본다.
 
 ### 클라우드 프로젝트
 1. **듀얼 러너 구현**: 변수로 켜고 끄며, 기본값은 꺼짐.
