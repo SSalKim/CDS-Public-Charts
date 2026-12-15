@@ -3,7 +3,7 @@ import unittest
 import numpy as np
 
 from public_charts import policy
-from public_charts.moisture import PROXY_RH_FLOOR, integrated_water, surface_dewpoint
+from public_charts.moisture import PROXY_RH_FLOOR, below_ground_water, integrated_water, surface_dewpoint
 from public_charts.sources import PW_LEVELS, product_fields
 
 
@@ -20,6 +20,12 @@ class MoistureTests(unittest.TestCase):
         q[1000][:] = q[925][:] = q[850][:] = .05  # extrapolated below a 650 hPa surface
         dry = integrated_water({level: np.full((1, 1), .002) for level in PW_LEVELS}, np.array([[65000.]]))
         self.assertAlmostEqual(float(integrated_water(q, np.array([[65000.]]))[0, 0]), float(dry[0, 0]), places=4)
+
+    def test_high_ground_adds_a_column_down_to_1000_hpa_at_the_2m_humidity(self):
+        # Tibet: surface 550 hPa, 2 m dewpoint -25 C -> about 4.2 mm under the ground; none at sea level.
+        water = below_ground_water(np.array([248.15, 290.]), np.array([55000., 101500.]))
+        self.assertAlmostEqual(float(water[0]), 4.2, delta=.1)
+        self.assertEqual(float(water[1]), 0.)
 
     def test_rh_proxy_dewpoint_is_floored_and_never_above_temperature(self):
         arrays = {"temperature_2m": np.array([250., 280.])}

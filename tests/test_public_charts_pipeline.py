@@ -335,7 +335,7 @@ class ProductionTests(unittest.TestCase):
                      "terrain_height": np.zeros((2, 2)), "pressure_msl": np.full((2, 2), 101000.),
                      # anltpw/anlsfc inputs (policy.surface_products) of a native-PW model.
                      "precipitable_water": np.full((2, 2), 20.), "temperature_2m": np.full((2, 2), 290.),
-                     "dewpoint_2m": np.full((2, 2), 285.)}
+                     "dewpoint_2m": np.full((2, 2), 285.), "surface_pressure": np.full((2, 2), 101000.)}
 
     @staticmethod
     def picture(*args, **kwargs):
