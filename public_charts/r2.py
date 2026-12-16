@@ -49,7 +49,7 @@ IMAGE_NAME = re.compile(r"(aifs|gfs|aigfs|cmc|ecmwf|icon|ukmo)_(asia|hkor)_([a-z
 KEY_PATTERN = re.compile(r"manifest/(?:index|runs/[a-z]+/\d{10}\.[a-f0-9]{16})\.json\Z"
                          r"|charts/[a-z]+/\d{10}/[a-z0-9_]+\.webp\Z"
                          r"|state/(?:state|manifest)\.json\.gz\Z"
-                         r"|status/releases\.json\Z"
+                         r"|status/(?:releases|coordinator)\.json\Z"
                          r"|meteogram/(?:index|stations)\.json\Z"
                          r"|meteogram/dem\.[a-f0-9]{12}\.bin\Z"
                          r"|meteogram/grid/[a-z]+/\d{10}\.[a-f0-9]{12}\.bin\Z"

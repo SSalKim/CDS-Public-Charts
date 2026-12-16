@@ -54,6 +54,16 @@ See [Cloudflare Cron Triggers](https://developers.cloudflare.com/workers/configu
   five runs: GitHub's status-filtered lists can lag a new run by about a minute, so a
   run created in the last three minutes that has not completed counts as already
   dispatched. An unreadable list skips the dispatch.
+- Silent-run watchdog. The coordinator's main loop writes its latest pass to
+  `status/coordinator.json` on R2 every two minutes (run id, attempt, `loop_at`).
+  For the run in progress, once it has been going for 10 minutes, the Worker reads
+  `https://cds.uzo1o1.party/status/coordinator.json?cb=<now>`. If the file names that
+  run and attempt and `loop_at` is 8 or more minutes old, the Worker requests
+  `cancel`. At 12 or more minutes it requests `force-cancel`, because a lost runner
+  cannot acknowledge an ordinary cancel. That tick dispatches nothing; the run
+  already waiting behind it, or the next tick's dispatch, takes over. A missing,
+  unreadable or other-run heartbeat never cancels. Run 2156 (2026-12-15) lost its
+  runner at about 22:35Z, and GitHub failed it only at 23:21Z.
 - A queued, waiting, pending or requested run created two or more hours ago is
   treated as a stuck GitHub record and does not block dispatch.
 - One verified empty benchmark record, run `43883299059` (#87), is ignored only
@@ -63,7 +73,7 @@ See [Cloudflare Cron Triggers](https://developers.cloudflare.com/workers/configu
   it also blocks dispatch normally. Remove this explicit exception after GitHub
   repairs the orphan record. Deploy the updated Worker JavaScript to apply it;
   this explicit exception remains in place when upgrading to one-minute checks.
-  The read-only `GET /` health response reports version `20261208-stale-queued-v3`
+  The read-only `GET /` health response reports version `20261216-silent-run-watchdog-v4`
   for this replacement, allowing deployment verification without a dispatch.
 - An active production run costs one GitHub status GET per minute for its first
   15 minutes, then up to five per minute (300 requests/hour) while the waiting
