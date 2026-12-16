@@ -382,6 +382,14 @@ def run(args, store=None):
             release_status = ReleaseStatus.from_env().start()
         except (KeyError, ValueError) as error:
             print(json.dumps({"event": "kma_release_status_disabled", "reason": type(error).__name__}), flush=True)
+    # Main-loop liveness for the scheduler, which cancels a run whose runner went silent.
+    heartbeat = None
+    if r2 and os.environ.get("GITHUB_RUN_ID"):
+        from public_charts.heartbeat import CoordinatorHeartbeat
+        try:
+            heartbeat = CoordinatorHeartbeat.from_env(os.environ).start()
+        except (KeyError, ValueError) as error:
+            print(json.dumps({"event": "coordinator_heartbeat_disabled", "reason": type(error).__name__}), flush=True)
 
     def save_state():
         if local:
@@ -530,6 +538,8 @@ def run(args, store=None):
 
     def tick(*, block=False):
         nonlocal reserve_bytes, budget_blocked, publication_dirty
+        if heartbeat:
+            heartbeat.beat()
         if stream:
             try:
                 stream.poll(block=block)
@@ -735,6 +745,8 @@ def run(args, store=None):
             kma_gate.poll(rows)
         if release_status:
             release_status.close()
+        if heartbeat:
+            heartbeat.close()
         cleanup_staging(work, args.models)
         resolve_aliases()
         lease.close()
