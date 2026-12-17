@@ -96,7 +96,7 @@
    - 등온선·등고선 라벨 간격을 층후 라벨 수준으로 좁히기.
    - 성능: wnd가 #65/#69 이후 약 3배 느리다(GFS Asia 2.3→7.3 s, ICON 4~5→14 s). `STREAM_REGRID_FACTOR`/`STREAM_STEP_SCALE`과 화살표 배치부터 프로파일링한다. 한반도 유선을 촘촘히 하면 더 느려지므로 함께 맞춘다.
 3. **겨울 산출물 후속** (각각 승인 필요, 낮은 우선순위): GFS 눈을 KMA 규칙으로 산출, 0.25 mm/3h 표시 하한, 6시간 리드 검증.
-4. **Meteogram KIM 수집기**: 원천은 APIHUB `kimgr` 동아시아 격자 GRIB(unis 단일면, pres 등압면). `probe-kma-kim` 로그(요소 이름, 격자, 사이클, 리드 간격)를 보고 만든다. 클라우드는 APIHUB에 접속할 수 없으므로 합성 GRIB 테스트로 검증한다. 나머지 2단계 모델은 끝났다(8장).
+4. **Meteogram KIM 수집기 (보류)**: 원천은 APIHUB `kimgr` 동아시아 격자 NetCDF(`g576_v091_easia_{unis|pres}.2byte.ft{HHH}.{tmfc}.nc`). 12-17 Actions 탐색에서 최근 30일 사이클이 모두 "file not exist"였고, 30일 이전은 "최근 1개월 이내만 조회 가능"이었다(ECMWF와 같은 증상). 사용자 PC에서 같은 주소로 최근 사이클이 받아지면 그 파일 구조를 보고 만든다. 나머지 2단계 모델은 끝났다(8장).
    - 뷰어(CDS #40 후속): index 사이클 항목의 `grid_note`·`variant`로 해상도(ECMWF 0.25°/0.1°)를 표시하고, `estimated`(AIGFS `td2m`)는 점선과 "추정"으로 그린다.
 5. **Meteogram 3단계 (뷰어 SSalKim/CDS)**: `meteogram.html/js`, SVG 그래프, 지점·위경도 선택. 격자 선택 규칙은 `public_charts/meteogram/grid.py`의 `select_point`와 똑같이 구현한다.
 
