@@ -183,7 +183,57 @@ def _plain(value):
     return value
 
 
-def probe(session, auth_key, *, now=None, emit=print, sleep=time.sleep):
+def accumulation_check(session, auth_key, tmfc, emit, work):
+    """Precipitation window: time_bnds and box-max of the precipitation amounts at a few leads."""
+    import h5py
+    import numpy as np
+    for ef in (3, 6, 9, 24):
+        path = os.path.join(work, f"acc{ef}.nc")
+        if not download(session, auth_key, "etc", tmfc, ef, path, emit):
+            continue
+        with h5py.File(path, "r") as data:
+            lat, lon = data["lats"][()], data["lons"][()]
+            rows = np.flatnonzero((lat >= 33) & (lat <= 38.7))
+            cols = np.flatnonzero((lon >= 124.5) & (lon <= 132))
+            record = {"event": "kma_kim_acc", "ef": ef}
+            for name in ("time", "time_bnds", "time_ini", "time_ini_bnds"):
+                if name in data:
+                    record[name] = _plain(data[name][()])
+                    record[name + "_attrs"] = {k: _plain(v) for k, v in data[name].attrs.items()
+                                               if k not in ("DIMENSION_LIST", "REFERENCE_LIST", "CLASS", "NAME")}
+            for name in ("prec_acc", "precl", "precc", "rainl_acc", "pr"):
+                variable = data[name]
+                raw = variable[()].reshape(variable.shape[-2:])[np.ix_(rows, cols)].astype(np.float64)
+                value = raw * float(np.ravel(variable.attrs["scale_factor"])[0]) + float(np.ravel(variable.attrs["add_offset"])[0])
+                record[name] = [round(float(value.max()), 3), round(float(value.mean()), 4)]
+                record[name + "_cell_methods"] = _plain(variable.attrs.get("cell_methods"))
+        emit(json.dumps(record, default=str)[:1500])
+        os.remove(path)
+
+
+def probe(session, auth_key, *, now=None, emit=print, sleep=time.sleep, mode="leads"):
+    if mode == "leads":
+        return probe_leads(session, auth_key, now=now, emit=emit, sleep=sleep)
+    return probe_files(session, auth_key, now=now, emit=emit, sleep=sleep)
+
+
+def probe_leads(session, auth_key, *, now=None, emit=print, sleep=time.sleep):
+    """12-17 third look: lead range per cycle hour and the precipitation accumulation window."""
+    now = now or datetime.now(timezone.utc)
+    emit(json.dumps({"event": "kma_kim_probe_start", "utc": now.isoformat(timespec="seconds")}))
+    cycles = recent_cycles(now, 8)
+    for tmfc in cycles:
+        heads = {}
+        for ef in (0, 1, 2, 3, 78, 81, 87, 135, 138, 141, 144, 147, 150, 153, 156, 240, 243, 246, 252, 288, 291, 294, 300, 336, 360):
+            heads[ef] = head(session, auth_key, "etc", tmfc, ef, lambda line: None)
+        emit(json.dumps({"event": "kma_kim_leads", "tmfc": tmfc, "present": [ef for ef, ok in heads.items() if ok]}))
+    newest = next((tmfc for tmfc in cycles if head(session, auth_key, "etc", tmfc, 24, lambda line: None)), None)
+    if newest:
+        with tempfile.TemporaryDirectory() as work:
+            accumulation_check(session, auth_key, newest, emit, work)
+
+
+def probe_files(session, auth_key, *, now=None, emit=print, sleep=time.sleep):
     now = now or datetime.now(timezone.utc)
     emit(json.dumps({"event": "kma_kim_probe_start", "utc": now.isoformat(timespec="seconds")}))
     published = []

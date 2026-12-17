@@ -429,7 +429,7 @@ class KimProbeTest(unittest.TestCase):
                 return Response()
         lines = []
         kim_probe.probe(Session(), "SECRET-KEY", now=datetime(2026, 12, 17, 19, tzinfo=timezone.utc),
-                        emit=lines.append, sleep=lambda seconds: None)
+                        emit=lines.append, sleep=lambda seconds: None, mode="files")
         self.assertNotIn("SECRET-KEY", "\n".join(lines))
         self.assertEqual([call["tmfc"] for call in calls][:2], ["2026121718", "2026121712"])
         self.assertTrue(all(call["nwp"] == "kimgr" for call in calls))
