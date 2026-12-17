@@ -14,7 +14,7 @@ from datetime import datetime, timedelta, timezone
 import json
 import time
 
-HOSTS = ("https://apihub.kma.go.kr", "https://apihub-pub.kma.go.kr")
+HOSTS = ("https://apihub-pub.kma.go.kr", "https://apihub.kma.go.kr")  # 12-18: only -pub takes our key
 PATH = "/api/typ06/url/"
 BOX = {"lon1": "124.5", "lat1": "33.0", "lon2": "132.0", "lat2": "38.7"}
 SEOUL = {"lon": "126.97", "lat": "37.57"}
