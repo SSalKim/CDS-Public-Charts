@@ -4,7 +4,7 @@ Each run reads ``meteogram/index.json`` (the only state), fetches the leads each
 lacks, rewrites that cycle's grid file and station pack under a new content revision, updates the
 index, then deletes the replaced objects and cycles past the retention window.
 
-A model with a finer grid that arrives later (ECMWF 0.1 deg, ``sources.UPGRADES``) is published from
+A model with a finer grid that arrives later (ECMWF 06/18 UTC 0.1 deg, ``sources.upgrade_variant``) is published from
 its first grid, then collected again from the finer one; the finer grid is kept as a pending
 ``upgrade`` (grid file only) until it has at least as many leads, and then replaces the cycle.
 """
@@ -170,16 +170,17 @@ class Collector:
     def cycle(self, index, model, cycle):
         cycles = index["models"].setdefault(model, {"cycles": {}})["cycles"]
         entry = cycles.get(cycle)
-        upgrade = mg.UPGRADES.get(model)
+        upgrade = mg.upgrade_variant(model, cycle)
         if upgrade and entry and entry.get("variant") != upgrade and self.upgrade(cycles, entry, model, cycle, upgrade):
             return
         if entry and entry.get("complete"):
             return
-        source = self.source(model, entry.get("variant") if entry else mg.base_variant(model))
+        variant = entry.get("variant") if entry else mg.base_variant(model, cycle)
+        source = self.source(model, variant)
         try:
             grid = self.load(entry and entry.get("grid"))
             if grid is None:
-                grid = self.new_grid(source, model, cycle, mg.base_variant(model))
+                grid = self.new_grid(source, model, cycle, variant)
                 if grid is None:
                     return
             added = self.fill(source, grid)
@@ -354,6 +355,20 @@ def http_source_factory(work):
             source.cleanup = session.close
             return source
         root = Path(work) / f"grib-{model}-{time.monotonic_ns()}"
+        if model == "ecmwf" and variant == "kma0p1":
+            import os
+            import requests
+            from .ecmwf_kma import KmaEcmwfFiles, KmaEcmwfSource
+            root.mkdir(parents=True, exist_ok=True)
+            session = requests.Session()
+            files = KmaEcmwfFiles(session, (os.environ.get("KMA_APIHUB_AUTH_KEY") or "").strip(), str(root))
+            source = KmaEcmwfSource(files, mg.MeteogramSource(model, base.HttpCache(root / "static"), "0p1"))
+
+            def cleanup():
+                session.close()
+                shutil.rmtree(root, ignore_errors=True)
+            source.cleanup = cleanup
+            return source
         source = mg.MeteogramSource(model, base.HttpCache(root), variant)
         source.cleanup = lambda: shutil.rmtree(root, ignore_errors=True)
         return source

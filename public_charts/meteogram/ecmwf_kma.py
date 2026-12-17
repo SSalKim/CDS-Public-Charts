@@ -1,0 +1,184 @@
+"""ECMWF IFS 0.1 deg Asia files from KMA APIHUB for the 00/12 UTC meteogram (user 12-17/12-18).
+
+Source: ``nwp_file_down.php?file=/ARCV/GRIB/MODL/ECMW/T127/{YYYYMM}/{DDHH}/
+e010_v025_hfp_asia_h{HHH}.{tmfc}00.gb1``. Same fields as the ECMWF open data, published earlier and
+without the 0.1 deg open data's ~2 h lag. Hourly to 90 h, 3-hourly to 144 h, 6-hourly to 360 h.
+
+Probe 12-17 (Actions): GRIB1 (table 128), regular_ll 601 x 351, 95-155E, 55-20N (north first),
+~68 MB and ~60 s per lead, no HTTP Range. ``tp`` is the run total in m (stepType instant,
+startStep = endStep = lead), so the interval amount is the difference with the previous lead.
+The file has no land-sea mask or orography: both come from the 0.1 deg open data ``-sfc`` file of
+this cycle or, if that is not out yet, of an earlier cycle (both are invariant).
+
+Every lead's boxed fields are memoised per (cycle, lead) under a per-key lock, so the collector's
+parallel workers never download a file twice (the next lead needs this lead's run total).
+
+The key never reaches a log: no raise_for_status, and request errors are re-raised without the URL.
+"""
+from datetime import datetime, timedelta
+import os
+import tempfile
+import threading
+
+import numpy as np
+import requests
+
+from .. import sources as base
+
+BASE = "https://apihub-pub.kma.go.kr/api/typ06/url/nwp_file_down.php"
+SHORT_NAMES = {"2t": "temperature_2m", "2d": "dewpoint_2m", "10u": "wind_u_10m", "10v": "wind_v_10m",
+               "msl": "pressure_msl", "tp": "total_precipitation"}
+MAX_BYTES = 160 * 1024 * 1024
+ATTEMPTS = 3
+STATIC_LOOKBACK_CYCLES = 5
+
+
+class KmaEcmwfError(RuntimeError):
+    """A request or decode failed; the message never holds the request URL."""
+
+
+def file_path(cycle, lead):
+    return (f"/ARCV/GRIB/MODL/ECMW/T127/{cycle[:6]}/{cycle[6:10]}/"
+            f"e010_v025_hfp_asia_h{lead:03}.{cycle}00.gb1")
+
+
+class KmaEcmwfFiles:
+    """Downloads one gb1 file per lead to a temporary file and returns its path."""
+
+    def __init__(self, session, auth_key, work, *, sleep=None):
+        import time
+        self.session, self.auth_key, self.work = session, auth_key, work
+        self.sleep = sleep or time.sleep
+        self.bytes = self.requests = 0
+
+    def get(self, cycle, lead):
+        if not self.auth_key:
+            raise KmaEcmwfError("KMA_APIHUB_AUTH_KEY is not set")
+        params = {"file": file_path(cycle, lead), "authKey": self.auth_key}
+        handle, target = tempfile.mkstemp(suffix=".gb1", dir=self.work)
+        os.close(handle)
+        try:
+            size, head = self._download(params, target)
+        except BaseException:
+            os.unlink(target)
+            raise
+        if head[:4] != b"GRIB":
+            os.unlink(target)
+            text = head[:200].decode("euc-kr", errors="replace").replace(self.auth_key, "***")
+            if "not exist" in text:
+                raise base.NotReady(f"KMA ECMWF {cycle} +{lead}h not published")
+            raise KmaEcmwfError(f"KMA ECMWF answered text: {text.strip()[:120]}")
+        self.bytes += size
+        return target
+
+    def _download(self, params, target):
+        for attempt in range(ATTEMPTS):
+            try:
+                response = self.session.get(BASE, params=params, timeout=(10, 300), stream=True)
+                with response:
+                    status = response.status_code
+                    if status in (429, 500, 502, 503, 504):
+                        raise base.SourceDeferred(f"kma_ecmwf_http_{status}")
+                    if status != 200:
+                        raise KmaEcmwfError(f"KMA ECMWF HTTP {status}")
+                    size, head = 0, b""
+                    with open(target, "wb") as stream:
+                        for chunk in response.iter_content(1 << 20):
+                            if len(head) < 200:
+                                head += chunk[:200 - len(head)]
+                            size += len(chunk)
+                            if size > MAX_BYTES:
+                                raise KmaEcmwfError("KMA ECMWF file larger than expected")
+                            stream.write(chunk)
+                self.requests += 1
+                return size, head
+            except requests.RequestException as error:
+                if attempt == ATTEMPTS - 1:
+                    raise base.SourceDeferred(f"kma_ecmwf_{type(error).__name__}") from None
+                self.sleep(5 * (attempt + 1))
+
+
+def decode(path, lead):
+    """{source key: Decoded} for ``SHORT_NAMES`` with ascending axes."""
+    import eccodes as ec
+    fields = {}
+    with open(path, "rb") as stream:
+        while True:
+            handle = ec.codes_grib_new_from_file(stream)
+            if handle is None:
+                break
+            try:
+                key = SHORT_NAMES.get(ec.codes_get(handle, "shortName"))
+                if key is None or key in fields:
+                    continue
+                if ec.codes_get(handle, "endStep") != lead:
+                    raise KmaEcmwfError(f"KMA ECMWF message is for +{ec.codes_get(handle, 'endStep')}h, not +{lead}h")
+                ni, nj = ec.codes_get(handle, "Ni"), ec.codes_get(handle, "Nj")
+                values = np.asarray(ec.codes_get_values(handle), dtype=np.float64).reshape(nj, ni)
+                lat0 = ec.codes_get(handle, "latitudeOfFirstGridPointInDegrees")
+                lat1 = ec.codes_get(handle, "latitudeOfLastGridPointInDegrees")
+                lon0 = ec.codes_get(handle, "longitudeOfFirstGridPointInDegrees")
+                lon1 = ec.codes_get(handle, "longitudeOfLastGridPointInDegrees")
+            finally:
+                ec.codes_release(handle)
+            lat, lon = np.linspace(lat0, lat1, nj), np.linspace(lon0, lon1, ni)
+            if lat[0] > lat[-1]:
+                lat, values = lat[::-1], values[::-1]
+            fields[key] = base.Decoded(values, np.round(lat, 4), np.round(lon, 4), {})
+    missing = set(SHORT_NAMES.values()) - set(fields)
+    if missing:
+        raise KmaEcmwfError(f"KMA ECMWF file lacks {sorted(missing)}")
+    return fields
+
+
+class KmaEcmwfSource:
+    """Meteogram source for ECMWF 00/12 UTC: ``static`` and ``lead`` like ``sources.MeteogramSource``."""
+
+    model = "ecmwf"
+
+    def __init__(self, files, static_source):
+        self.files, self.static_source = files, static_source
+        self._boxed, self._locks, self._guard = {}, {}, threading.Lock()
+        self._axes = None
+
+    def static(self, cycle):
+        start = datetime.strptime(cycle, "%Y%m%d%H")
+        error = None
+        for back in range(STATIC_LOOKBACK_CYCLES):
+            try:
+                lat, lon, terrain, land, _ = self.static_source.static((start - timedelta(hours=6 * back)).strftime("%Y%m%d%H"))
+            except base.NotReady as missing:
+                error = missing
+                continue
+            self._axes = (lat, lon)
+            return lat, lon, terrain, land, "ecmwf lsm (open data 0.1 deg)"
+        raise error
+
+    def boxed(self, cycle, lead):
+        from .sources import _box
+        with self._guard:
+            lock = self._locks.setdefault((cycle, lead), threading.Lock())
+        with lock:
+            if (cycle, lead) not in self._boxed:
+                path = self.files.get(cycle, lead)
+                try:
+                    lat, lon, boxed = _box(decode(path, lead))
+                finally:
+                    os.unlink(path)
+                if self._axes is not None and not all(
+                        mine.shape == theirs.shape and np.allclose(mine, theirs) for mine, theirs in zip((lat, lon), self._axes)):
+                    raise KmaEcmwfError("KMA ECMWF box differs from the open-data static grid")
+                self._boxed[cycle, lead] = boxed
+            return self._boxed[cycle, lead]
+
+    def lead(self, cycle, lead):
+        from .sources import physical, previous_lead
+        fields = dict(self.boxed(cycle, lead))
+        previous = previous_lead("ecmwf", cycle, lead)
+        total = fields.pop("total_precipitation")
+        if previous is None:
+            rain = np.zeros_like(total)
+        else:
+            rain = (total - self.boxed(cycle, previous)["total_precipitation"]) * 1000.0
+        fields["precipitation"] = np.maximum(rain, 0.0)
+        return physical(fields)

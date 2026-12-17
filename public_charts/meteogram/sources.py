@@ -8,8 +8,10 @@ GFS uses the surface-flux file on the model's own Gaussian grid (T1534, ~0.117 d
 is computed from 2 m specific humidity and surface pressure; precipitation integrates PRATE like the
 chart pipeline. sflux has no MSLP, so the smooth pgrb2 PRMSL is bilinearly interpolated onto it.
 
-ECMWF is first collected from the 0.25 deg open data and, once the 0.1 deg open data of the same
-cycle appears (about 2 h later), collected again from it and swapped in (``UPGRADES``, user 12-13).
+ECMWF 00/12 UTC comes from the KMA APIHUB 0.1 deg Asia files (``ecmwf_kma``, user 12-18: earlier
+than open data, hourly to 90 h). 06/18 UTC is not on APIHUB: it is first collected from the 0.25 deg
+open data and, once the 0.1 deg open data of the same cycle appears (about 2 h later), collected
+again from it and swapped in (``upgrade_variant``, user 12-13).
 
 ICON has no public lat/lon grid; its icosahedral cells are remapped to 0.125 deg exactly like the
 charts (four-neighbour inverse distance), over a small box only. UKMO is read from the ASDI NetCDF
@@ -36,10 +38,10 @@ FOUR = (0, 6, 12, 18)
 CYCLE_HOURS = {"ecmwf": FOUR, "aifs": FOUR, "gfs": FOUR, "cmc": (0, 12), "icon": FOUR, "ukmo": FOUR, "aigfs": FOUR, "kim": FOUR}
 # Hours after the cycle before the first file can exist (mirrors the chart pipeline's waits).
 FIRST_FILE_DELAY_HOURS = {"ecmwf": 5.5, "aifs": 5.0, "gfs": 3.5, "cmc": 3.5, "icon": 2.5, "ukmo": 5.25, "aigfs": 3.33, "kim": 3.5}
-# A model whose finer grid arrives later: the first variant is published first, then replaced.
-VARIANTS = {"ecmwf": ("0p25", "0p1")}
-UPGRADES = {model: variants[-1] for model, variants in VARIANTS.items()}
+# ECMWF variants: 00/12 UTC "kma0p1" (APIHUB); 06/18 UTC "0p25", later replaced by "0p1".
+VARIANTS = {"ecmwf": ("0p25", "0p1", "kma0p1")}
 GRID_NOTE = {"ecmwf": "open data 0.25 deg", ("ecmwf", "0p1"): "open data 0.1 deg",
+             ("ecmwf", "kma0p1"): "0.1 deg (KMA APIHUB e010 Asia)",
              "aifs": "open data 0.25 deg",
              "gfs": "sflux Gaussian T1534 (~0.117 deg); MSLP bilinear from pgrb2 0.25 deg",
              "cmc": "GDPS 0.15 deg",
@@ -56,8 +58,16 @@ UKMO_SURFACE = {"temperature_2m": ("temperature_at_screen_level", "K"),
                 "pressure_msl": ("pressure_at_mean_sea_level", "Pa")}
 
 
-def base_variant(model):
+def base_variant(model, cycle=None):
+    """The variant a new cycle starts from."""
+    if model == "ecmwf" and cycle is not None and int(cycle[8:]) in (0, 12):
+        return "kma0p1"
     return VARIANTS.get(model, (None,))[0]
+
+
+def upgrade_variant(model, cycle=None):
+    """The finer variant that later replaces ``base_variant`` (ECMWF 06/18 UTC only), or None."""
+    return "0p1" if model == "ecmwf" and base_variant(model, cycle) == "0p25" else None
 
 
 def grid_note(model, variant=None):
@@ -65,24 +75,31 @@ def grid_note(model, variant=None):
 
 
 def leads(model, cycle):
+    """Every lead the source publishes, at its finest time step (user 12-17: each model's maximum
+    native time resolution), up to 360 h."""
     hour = int(cycle[8:])
+    main = hour in (0, 12)
     if model == "ecmwf":
-        # Open data: 00/12 run to 360 h (3-hourly to 144 h, then 6-hourly); 06/18 stop at 144 h.
-        return list(range(0, 145, 3)) + (list(range(150, 361, 6)) if hour in (0, 12) else [])
-    if model == "aifs":
+        # 00/12: KMA APIHUB 0.1 deg, hourly to 90 h, 3-hourly to 144 h, 6-hourly to 360 h.
+        # 06/18: open data, 3-hourly to 144 h.
+        if main:
+            return list(range(0, 91)) + list(range(93, 145, 3)) + list(range(150, 361, 6))
+        return list(range(0, 145, 3))
+    if model in ("aifs", "aigfs"):
         return list(range(0, 361, 6))
     if model == "gfs":
-        return list(range(0, 361, 3))
+        # sflux and pgrb2 are hourly to 120 h, then 3-hourly.
+        return list(range(0, 121)) + list(range(123, 361, 3))
     if model == "cmc":
         return list(range(0, 241, 3))
     if model == "icon":
-        # 00/12 run to 180 h, 06/18 to 120 h (hourly to 78 h; the meteogram keeps every third hour).
-        return list(range(0, (181 if hour in (0, 12) else 121), 3))
+        # Hourly to 78 h, then 3-hourly; 00/12 to 180 h, 06/18 to 120 h.
+        return list(range(0, 79)) + list(range(81, 181 if main else 121, 3))
     if model == "ukmo":
-        # 00/12: 3-hourly to 144 h then 6-hourly to 168 h; 06/18 stop at 69 h.
-        return list(range(0, 145, 3)) + list(range(150, 169, 6)) if hour in (0, 12) else list(range(0, 70, 3))
-    if model == "aigfs":
-        return list(range(0, 361, 6))
+        # Hourly to 54 h, 3-hourly to 144 h, 6-hourly to 168 h; 06/18 stop at 69 h.
+        if main:
+            return list(range(0, 55)) + list(range(57, 145, 3)) + list(range(150, 169, 6))
+        return list(range(0, 55)) + list(range(57, 70, 3))
     if model == "kim":
         from .kim import leads as kim_leads
         return kim_leads(cycle)
@@ -187,10 +204,17 @@ def dewpoint_from_relative_humidity(temperature_k, rh_percent):
     return 243.5 * gamma / (17.67 - gamma) + 273.15
 
 
-def ukmo_rain_hours(lead):
-    """UKMO native accumulation files whose windows tile (previous lead, lead]: hourly to 54 h,
-    then one 3 h (to 144 h) or 6 h file (``ukmo.RainDiagnostics.step``)."""
-    return tuple(range(lead - 2, lead + 1)) if lead <= 54 else (lead,)
+def ukmo_rain_hours(lead, previous):
+    """UKMO native accumulation files whose windows tile (previous, lead]: 1 h files to 54 h, then
+    3 h (to 144 h) and 6 h files (``ukmo.native_interval``)."""
+    from ..ukmo import native_interval
+    hours, hour = [], lead
+    while hour > previous:
+        hours.append(hour)
+        hour -= native_interval(hour)
+    if hour != previous:
+        raise ValueError(f"UKMO accumulation windows do not tile {previous}-{lead} h")
+    return tuple(reversed(hours))
 
 
 class MeteogramSource:
@@ -199,7 +223,7 @@ class MeteogramSource:
     def __init__(self, model, client, variant=None):
         if model not in MODELS:
             raise ValueError(f"Meteogram has no source for {model}")
-        if variant not in VARIANTS.get(model, (None,)):
+        if variant not in VARIANTS.get(model, (None,)) or variant == "kma0p1":
             raise ValueError(f"{model} has no {variant} variant")
         self.model, self.client = model, client
         self.variant = variant or base_variant(model)
@@ -322,8 +346,9 @@ class MeteogramSource:
         fields["wind_u_10m"] = base.Decoded(-speed.values * np.sin(direction), lat, lon, {})
         fields["wind_v_10m"] = base.Decoded(-speed.values * np.cos(direction), lat, lon, {})
         rain = np.zeros_like(speed.values, dtype=np.float64)
-        if previous_lead("ukmo", cycle, lead) is not None:
-            for hour in ukmo_rain_hours(lead):
+        previous = previous_lead("ukmo", cycle, lead)
+        if previous is not None:
+            for hour in ukmo_rain_hours(lead, previous):
                 duration = native_interval(hour)
                 rain = rain + self.ukmo_field(cycle, hour, f"precipitation_accumulation-PT{duration:02}H", "m",
                                               duration=duration).values * 1000
