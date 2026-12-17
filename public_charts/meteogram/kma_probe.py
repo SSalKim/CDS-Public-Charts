@@ -82,3 +82,80 @@ def probe(session, auth_key, *, now=None, emit=print, sleep=time.sleep):
         emit(json.dumps({"event": "kma_ecmwf_full", "file": label, "status": status, "bytes": size,
                          "seconds": round(seconds, 2), "first_byte_s": round(first or 0, 2),
                          "mb_per_s": round(size / 1e6 / max(seconds, 1e-3), 2)}))
+
+
+# Leads whose arrival is timed; the chart range drawn from APIHUB is 252..360.
+WATCH_LEADS = (0, 24, 48, 72, 90, 120, 144, 168, 192, 216, 240) + tuple(range(252, 361, 6))
+WATCH_STEMS = ("e010_v025_hfp_asia", "e025_v025_hfp_nhem")
+CHART_LEADS = tuple(range(252, 361, 6))
+
+
+def exists(session, key, path):
+    """True when the file is served as GRIB; reads only the first bytes, then drops the connection."""
+    try:
+        with _request(session, key, path, stream=True) as response:
+            if response.status_code != 200:
+                return False
+            head = next(response.iter_content(64), b"")
+            return head[:4] == b"GRIB"
+    except Exception:
+        return False
+
+
+def download(session, key, path):
+    started, size = time.monotonic(), 0
+    with _request(session, key, path, stream=True) as response:
+        if response.status_code != 200:
+            return response.status_code, 0, time.monotonic() - started
+        for chunk in response.iter_content(1 << 20):
+            size += len(chunk)
+    return 200, size, time.monotonic() - started
+
+
+def watch(session_factory, auth_key, cycle, *, until, interval=60., workers=3, emit=print, clock=time.time,
+          sleep=time.sleep):
+    """Poll APIHUB once a minute for each stem's next missing lead, then download each chart lead
+    (asia + nhem + ext) as soon as both main files exist, the way production would."""
+    from concurrent.futures import ThreadPoolExecutor
+    now = lambda: datetime.fromtimestamp(clock(), timezone.utc).isoformat(timespec="seconds")
+    emit(json.dumps({"event": "kma_ecmwf_watch_start", "cycle": cycle, "utc": now()}))
+    session = session_factory()
+    pending = {stem: list(WATCH_LEADS) for stem in WATCH_STEMS}
+    seen = {}
+    started_downloads = set()
+    calls = 0
+    def fetch_lead(lead):
+        local = session_factory()
+        total, t0 = 0, time.monotonic()
+        for stem in ("e025_v025_hfp_nhem", "e010_v025_hfp_asia", "e010_v025_hfp_ext_asia", "e025_v025_hfp_ext_nhem"):
+            try:
+                status, size, seconds = download(local, auth_key, file_path(stem, cycle, lead))
+            except Exception as error:
+                status, size, seconds = type(error).__name__, 0, 0
+            total += size
+            emit(json.dumps({"event": "kma_ecmwf_download", "lead": lead, "file": stem, "status": status,
+                             "bytes": size, "seconds": round(seconds, 1),
+                             "mb_per_s": round(size / 1e6 / max(seconds, 1e-3), 2)}))
+        emit(json.dumps({"event": "kma_ecmwf_lead_ready", "lead": lead, "bytes": total,
+                         "seconds": round(time.monotonic() - t0, 1), "utc": now()}))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = []
+        while clock() < until and any(pending.values()):
+            for stem, leads in pending.items():
+                while leads:
+                    calls += 1
+                    if not exists(session, auth_key, file_path(stem, cycle, leads[0])):
+                        break
+                    lead = leads.pop(0)
+                    seen[(stem, lead)] = now()
+                    emit(json.dumps({"event": "kma_ecmwf_arrived", "file": stem, "lead": lead, "utc": seen[(stem, lead)]}))
+            for lead in CHART_LEADS:
+                if lead not in started_downloads and all((stem, lead) in seen for stem in WATCH_STEMS):
+                    started_downloads.add(lead)
+                    futures.append(pool.submit(fetch_lead, lead))
+            if any(pending.values()):
+                sleep(interval)
+        for future in futures:
+            future.result()
+    emit(json.dumps({"event": "kma_ecmwf_watch_end", "utc": now(), "probe_calls": calls,
+                     "missing": {stem: leads for stem, leads in pending.items() if leads}}))

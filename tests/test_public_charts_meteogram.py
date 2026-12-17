@@ -333,6 +333,36 @@ class KmaProbeTest(unittest.TestCase):
         self.assertEqual(kma_probe.recent_cycles(datetime(2026, 12, 18, 5, tzinfo=timezone.utc)), ["2026121800", "2026121712"])
 
 
+class KmaWatchTest(unittest.TestCase):
+    def test_watch_times_arrivals_and_downloads_chart_leads_without_the_key(self):
+        clock = [0.]
+        published = lambda path: int(path.rsplit("_h", 1)[1][:3]) <= clock[0] * 60
+
+        class Response:
+            def __init__(self, ok):
+                self.status_code = 200 if ok else 404
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def iter_content(self, size):
+                yield b"GRIB0000"
+
+        class Session:
+            def get(self, url, params, headers, timeout, stream=False):
+                return Response(published(params["file"]))
+        lines = []
+        kma_probe.watch(Session, "SECRET-KEY", "2026121800", until=100., interval=1., workers=1, emit=lines.append,
+                        clock=lambda: clock[0], sleep=lambda seconds: clock.__setitem__(0, clock[0] + seconds))
+        text = "\n".join(lines)
+        self.assertNotIn("SECRET-KEY", text)
+        self.assertEqual(text.count('"event": "kma_ecmwf_lead_ready"'), 19)
+        self.assertIn('"missing": {}', text)
+
+
 class R2KeyTest(unittest.TestCase):
     def test_meteogram_keys_are_allowed_and_others_are_not(self):
         for key in ("meteogram/index.json", "meteogram/stations.json", "meteogram/dem.0123456789ab.bin",
