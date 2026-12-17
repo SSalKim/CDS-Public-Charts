@@ -26,6 +26,8 @@ from .stations import decode_text
 BASE = "https://apihub-pub.kma.go.kr/api/typ06/url/nwp_file_down.php"
 NWP = "kimgr"
 SUBS = ("unis", "prs")
+SINGLE_CANDIDATES = ("unis", "uni", "sfc", "sfcs", "srf", "surf", "surface", "single", "sgl", "slv", "2d", "unis2d",
+                     "UNIS", "Unis", "us", "ns", "nsfc")
 HEAD_BYTES = 65536
 SEOUL = (37.5714, 126.9658)
 MAX_MESSAGES = 400
@@ -137,17 +139,20 @@ def netcdf_inventory(path, emit, label):
     import h5py
     import numpy as np
     with h5py.File(path, "r") as data:
-        emit(json.dumps({"event": "kma_kim_nc_global", "file": label,
-                         "attrs": {key: _plain(value) for key, value in data.attrs.items()}}, default=str)[:3000])
+        attrs = {key: _plain(value) for key, value in data.attrs.items()}
+        for start in range(0, 6000, 1400):
+            chunk = json.dumps(attrs, default=str)[start:start + 1400]
+            if chunk:
+                emit(json.dumps({"event": "kma_kim_nc_global", "file": label, "part": chunk}))
         axes = {}
-        for name in ("lat", "latitude", "lon", "longitude", "time", "lev", "level", "pres"):
+        for name in ("lat", "lats", "latitude", "lon", "lons", "longitude", "time", "lev", "levs", "level", "pres"):
             if name in data and data[name].ndim == 1:
                 values = data[name][()]
                 axes[name] = values
                 emit(json.dumps({"event": "kma_kim_nc_axis", "file": label, "name": name, "size": len(values),
                                  "first": _plain(values[:3]), "last": _plain(values[-3:])}, default=str))
-        lat = axes.get("lat", axes.get("latitude"))
-        lon = axes.get("lon", axes.get("longitude"))
+        lat = next((axes[name] for name in ("lat", "lats", "latitude") if name in axes), None)
+        lon = next((axes[name] for name in ("lon", "lons", "longitude") if name in axes), None)
         for name, variable in data.items():
             if not isinstance(variable, h5py.Dataset) or name in axes:
                 continue
@@ -197,12 +202,19 @@ def probe(session, auth_key, *, now=None, emit=print, sleep=time.sleep):
         return
     newest = published[0]
     # Last lead of the newest cycle (to see how far it runs) and a 3 h step (to see the interval).
-    for sub, ef in (("unis", 24), ("unis", 0), ("prs", 0), ("unis", 1), ("unis", 3), ("unis", 6),
-                    ("unis", 240), ("unis", 288), ("unis", 384)):
-        head(session, auth_key, sub, newest, ef, emit)
-        sleep(1)
+    # 12-17: "unis" answered "file not exist" for every lead; look for the single-level name.
+    single = None
+    for sub in SINGLE_CANDIDATES:
+        if head(session, auth_key, sub, newest, 24, emit) and single is None:
+            single = sub
+        sleep(0.5)
+    for ef in (3, 6, 12, 87, 90, 135, 138, 240, 288, 384):
+        head(session, auth_key, single or "prs", newest, ef, emit)
+        sleep(0.5)
+    if single is None:
+        return
     with tempfile.TemporaryDirectory() as work:
-        for sub in SUBS:
+        for sub in (single,):
             path = os.path.join(work, f"{sub}.grb")
             if download(session, auth_key, sub, newest, 24, path, emit):
                 try:
