@@ -8,7 +8,7 @@ import numpy as np
 
 from public_charts import r2
 from public_charts import sources as base
-from public_charts.meteogram import collector, dem, grid, kim_probe, kma_probe, stations
+from public_charts.meteogram import collector, dem, grid, kim, kim_probe, kma_probe, stations
 from public_charts.meteogram import sources as mg
 
 
@@ -433,6 +433,103 @@ class KimProbeTest(unittest.TestCase):
         self.assertNotIn("SECRET-KEY", "\n".join(lines))
         self.assertEqual([call["tmfc"] for call in calls][:2], ["2026121718", "2026121712"])
         self.assertTrue(all(call["nwp"] == "kimgr" for call in calls))
+
+
+def kim_file(lead, acc_total, window=(None, None)):
+    """A small KIM-like etc file: 1/12 deg axes around the box, int16 with scale/offset."""
+    import io as _io
+    import h5py
+    lat = np.arange(32.5, 39.2, 1 / 12)
+    lon = np.arange(124.0, 132.5, 1 / 12)
+    buffer = _io.BytesIO()
+    with h5py.File(buffer, "w") as data:
+        data["lats"], data["lons"] = lat.astype(np.float32), lon.astype(np.float32)
+        data["time"] = np.array([float(lead)], dtype=np.float32)
+        start = window[0] if window[0] is not None else max(lead - 3, 0)
+        data["time_bnds"] = np.array([start, lead], dtype=np.float32)
+        shape = (len(lat), len(lon))
+
+        def put(name, value, scale, offset, extra=()):
+            raw = np.full(extra + (1,) + shape, round((value - offset) / scale), dtype=np.int16)
+            data[name] = raw
+            data[name].attrs["scale_factor"] = np.array([scale], dtype=np.float32)
+            data[name].attrs["add_offset"] = np.array([offset], dtype=np.float32)
+        put("topo", 120.0, 0.1, 2995.1)
+        put("slmsk", 1.0, 1.0, 0.0)
+        put("t2m", 270.15 + lead, 0.01, 265.51, (1,))
+        put("td2m", 263.15, 0.01, 250.55, (1,))
+        put("u10m", 2.0, 0.01, 0.38, (1,))
+        put("v10m", -1.0, 0.01, 0.64, (1,))
+        put("psl", 102000.0, 1.0, 100658.0)
+        put("precl", 0.75, 0.01, 21.16)
+        put("precc", 0.25, 0.01, 5.58)
+        put("prec_acc", acc_total, 0.1, 50.9)
+    return buffer.getvalue()
+
+
+class KimTest(unittest.TestCase):
+    class Response:
+        def __init__(self, status, body):
+            self.status_code, self.content = status, body
+
+        def close(self):
+            pass
+
+    def session(self, files):
+        test = self
+
+        class Session:
+            calls = []
+
+            def get(self, url, params, timeout):
+                self.calls.append(params)
+                key = (params["tmfc"], int(params["ef"]))
+                if key not in files:
+                    return test.Response(200, b"# file not exist (g576_v091_easia_etc.2byte.ft999.x.nc) KEY-1")
+                return test.Response(200, files[key])
+        return Session()
+
+    def test_leads(self):
+        self.assertEqual((len(kim.leads("2026121712")), kim.leads("2026121712")[-1]), (97, 288))
+        self.assertEqual(kim.leads("2026121706")[-1], 87)
+        self.assertEqual(mg.leads("kim", "2026121700")[:3], [0, 3, 6])
+
+    def test_static_and_lead_fields(self):
+        files = {("2026121712", 0): kim_file(0, 0.0), ("2026121712", 3): kim_file(3, 1.0),
+                 ("2026121712", 6): kim_file(6, 3.0, window=(0, 6))}
+        source = kim.KimSource(kim.KimFiles(self.session(files), "KEY-1"))
+        lat, lon, terrain, land, note = source.static("2026121712")
+        self.assertEqual(note, "kim slmsk")
+        self.assertAlmostEqual(float(terrain.mean()), 120.0, places=1)
+        self.assertTrue(np.all(land == 1))
+        self.assertLessEqual(lat[0], 33.0)
+        self.assertGreaterEqual(lon[-1], 132.0)
+        first = source.lead("2026121712", 3)
+        self.assertEqual(list(first), list(grid.FIELD_NAMES))
+        self.assertAlmostEqual(float(first["t2m"].mean()), 0.0, places=1)
+        self.assertAlmostEqual(float(first["td2m"].mean()), -10.0, places=1)
+        self.assertAlmostEqual(float(first["mslp"].mean()), 1020.0, places=1)
+        # precl + precc over the 3 h window
+        self.assertAlmostEqual(float(first["precip"].mean()), 1.0, places=2)
+        # A 0-6 h window is not the lead interval: run totals are differenced instead.
+        second = source.lead("2026121712", 6)
+        self.assertAlmostEqual(float(second["precip"].mean()), 2.0, places=2)
+
+    def test_missing_file_is_not_ready_and_the_key_stays_out_of_errors(self):
+        source = kim.KimSource(kim.KimFiles(self.session({}), "KEY-1"))
+        with self.assertRaises(base.NotReady) as caught:
+            source.lead("2026121712", 3)
+        self.assertNotIn("KEY-1", str(caught.exception))
+
+        class Broken:
+            def get(self, url, params, timeout):
+                raise kim.requests.ConnectionError(f"failed {url}?authKey={params['authKey']}")
+        with self.assertRaises(base.SourceDeferred) as caught:
+            kim.KimFiles(Broken(), "KEY-1").get("2026121712", 0)
+        self.assertNotIn("KEY-1", str(caught.exception))
+        self.assertIsNone(caught.exception.__cause__)
+        with self.assertRaises(kim.KimError):
+            kim.KimFiles(Broken(), "").get("2026121712", 0)
 
 
 class R2KeyTest(unittest.TestCase):

@@ -36,7 +36,7 @@ MAX_GRID_BYTES = 32 * 1024 * 1024
 ATTRIBUTION = {"ecmwf": "Data Sourced from ECMWF (CC BY 4.0)", "aifs": "Data Sourced from ECMWF (CC BY 4.0)",
                "gfs": "Data Sourced from NOAA NCEP", "cmc": "Data Sourced from ECCC MSC",
                "icon": "Data sourced from DWD (CC BY 4.0)", "ukmo": "Data sourced from UK Met Office",
-               "aigfs": "Data Sourced from NOAA NCEP"}
+               "aigfs": "Data Sourced from NOAA NCEP", "kim": "Data sourced from KMA (KIM)"}
 
 
 class LocalStorage:
@@ -340,6 +340,14 @@ class Collector:
 def http_source_factory(work):
     """Each model cycle gets its own byte cache, removed when the cycle is done."""
     def factory(model, variant=None):
+        if model == "kim":
+            import os
+            import requests
+            from .kim import KimFiles, KimSource
+            session = requests.Session()
+            source = KimSource(KimFiles(session, (os.environ.get("KMA_APIHUB_AUTH_KEY") or "").strip()))
+            source.cleanup = session.close
+            return source
         root = Path(work) / f"grib-{model}-{time.monotonic_ns()}"
         source = mg.MeteogramSource(model, base.HttpCache(root), variant)
         source.cleanup = lambda: shutil.rmtree(root, ignore_errors=True)

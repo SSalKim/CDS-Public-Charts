@@ -28,14 +28,14 @@ import requests
 from .. import sources as base
 from .grid import FIELD_NAMES, box_slices
 
-MODELS = ("ecmwf", "aifs", "gfs", "cmc", "icon", "ukmo", "aigfs")
+MODELS = ("ecmwf", "aifs", "gfs", "cmc", "icon", "ukmo", "aigfs", "kim")
 SURFACE = ("temperature_2m", "dewpoint_2m", "wind_u_10m", "wind_v_10m", "pressure_msl")
 GFS_SFLUX = ("temperature_2m", "specific_humidity_2m", "surface_pressure", "wind_u_10m", "wind_v_10m")
 CMC_LAND_PARTS = ("LandWaterMask_Sfc", "Land-SeaMask_Sfc", "LandSeaMask_Sfc", "LAND_Sfc")
 FOUR = (0, 6, 12, 18)
-CYCLE_HOURS = {"ecmwf": FOUR, "aifs": FOUR, "gfs": FOUR, "cmc": (0, 12), "icon": FOUR, "ukmo": FOUR, "aigfs": FOUR}
+CYCLE_HOURS = {"ecmwf": FOUR, "aifs": FOUR, "gfs": FOUR, "cmc": (0, 12), "icon": FOUR, "ukmo": FOUR, "aigfs": FOUR, "kim": FOUR}
 # Hours after the cycle before the first file can exist (mirrors the chart pipeline's waits).
-FIRST_FILE_DELAY_HOURS = {"ecmwf": 5.5, "aifs": 5.0, "gfs": 3.5, "cmc": 3.5, "icon": 2.5, "ukmo": 5.25, "aigfs": 3.33}
+FIRST_FILE_DELAY_HOURS = {"ecmwf": 5.5, "aifs": 5.0, "gfs": 3.5, "cmc": 3.5, "icon": 2.5, "ukmo": 5.25, "aigfs": 3.33, "kim": 3.5}
 # A model whose finer grid arrives later: the first variant is published first, then replaced.
 VARIANTS = {"ecmwf": ("0p25", "0p1")}
 UPGRADES = {model: variants[-1] for model, variants in VARIANTS.items()}
@@ -45,7 +45,8 @@ GRID_NOTE = {"ecmwf": "open data 0.25 deg", ("ecmwf", "0p1"): "open data 0.1 deg
              "cmc": "GDPS 0.15 deg",
              "icon": "R03B07 icosahedral remapped to 0.125 deg (four-neighbour inverse distance, as the charts)",
              "ukmo": "UM N1280 native 0.140625 x 0.09375 deg",
-             "aigfs": "0.25 deg; 2 m dewpoint estimated from 1000/925/850 hPa humidity"}
+             "aigfs": "0.25 deg; 2 m dewpoint estimated from 1000/925/850 hPa humidity",
+             "kim": "KIM ne576 East Asia 1/12 deg (KMA APIHUB, 2-byte packed)"}
 # Fields that are a model estimate, not a model output (the viewer marks them).
 ESTIMATED = {"aigfs": ("td2m",)}
 # ICON is remapped only around the box: one 0.125 deg cell beyond each edge, on the chart lattice.
@@ -82,6 +83,9 @@ def leads(model, cycle):
         return list(range(0, 145, 3)) + list(range(150, 169, 6)) if hour in (0, 12) else list(range(0, 70, 3))
     if model == "aigfs":
         return list(range(0, 361, 6))
+    if model == "kim":
+        from .kim import leads as kim_leads
+        return kim_leads(cycle)
     raise ValueError(f"Meteogram has no source for {model}")
 
 

@@ -15,7 +15,7 @@ on:
       models:
         description: Models to collect
         type: string
-        default: ecmwf,aifs,gfs,cmc,icon,ukmo,aigfs
+        default: ecmwf,aifs,gfs,cmc,icon,ukmo,aigfs,kim
       minutes:
         description: Collection time budget (minutes)
         type: string
@@ -73,7 +73,7 @@ jobs:
           PUBLIC_CHARTS_R2_ACCESS_KEY_ID: ${{ secrets.PUBLIC_CHARTS_R2_ACCESS_KEY_ID }}
           PUBLIC_CHARTS_R2_SECRET_ACCESS_KEY: ${{ secrets.PUBLIC_CHARTS_R2_SECRET_ACCESS_KEY }}
           PUBLIC_CHARTS_R2_BUCKET: ${{ secrets.PUBLIC_CHARTS_R2_BUCKET }}
-          KMA_APIHUB_AUTH_KEY: ${{ (inputs.command == 'stations' || startsWith(inputs.command, 'probe-kma-')) && secrets.KMA_APIHUB_AUTH_KEY || '' }}
+          KMA_APIHUB_AUTH_KEY: ${{ (inputs.command == 'stations' || startsWith(inputs.command, 'probe-kma-') || (inputs.command == 'collect' && contains(inputs.models, 'kim'))) && secrets.KMA_APIHUB_AUTH_KEY || '' }}
           COMMAND: ${{ inputs.command }}
           MODELS: ${{ inputs.models }}
           MINUTES: ${{ inputs.minutes }}
