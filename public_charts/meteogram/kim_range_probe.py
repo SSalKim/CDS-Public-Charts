@@ -39,12 +39,41 @@ def probe(session, key, *, now=None, emit=print, sleep=time.sleep, tmfc="2026121
                                      "first": chunk[:8].hex(), "seconds": round(time.monotonic() - started, 2)}))
             except requests.RequestException as error:
                 emit(json.dumps({"event": "kim_range_head", "file": label, "error": type(error).__name__}))
+    # 12-17: APIHUB ignores Range (200 with the whole file), so time full downloads instead.
+    import os
+    import tempfile
     for label in ("prs_upper7", "etc_1hr"):
-        try:
-            describe(session, key, files(tmfc, lead)[label], label, emit)
-        except Exception as error:
-            emit(json.dumps({"event": "kim_range_failed", "file": label, "error": type(error).__name__,
-                             "detail": str(error).replace(key, "***")[:200]}))
+        with tempfile.TemporaryDirectory() as work:
+            target = os.path.join(work, "x.nc")
+            started = time.monotonic()
+            try:
+                response = session.get(BASE, params={"file": files(tmfc, lead)[label], "authKey": key},
+                                        timeout=(10, 600), stream=True)
+                size = 0
+                with response, open(target, "wb") as stream:
+                    for chunk in response.iter_content(1 << 20):
+                        stream.write(chunk)
+                        size += len(chunk)
+                emit(json.dumps({"event": "kim_full_get", "file": label, "bytes": size,
+                                 "seconds": round(time.monotonic() - started, 1)}))
+                list_file(target, label, emit)
+            except Exception as error:
+                emit(json.dumps({"event": "kim_range_failed", "file": label, "error": type(error).__name__,
+                                 "detail": str(error).replace(key, "***")[:200]}))
+
+
+def list_file(target, label, emit):
+    import h5py
+    import numpy as np
+    with h5py.File(target, "r") as data:
+        for item, variable in data.items():
+            if not isinstance(variable, h5py.Dataset):
+                continue
+            record = {"event": "kim_var", "file": label, "name": item, "shape": list(variable.shape),
+                      "long_name": variable.attrs.get("long_name"), "units": variable.attrs.get("units")}
+            if variable.ndim == 1 and variable.size < 200:
+                record["values"] = np.asarray(variable[()]).round(5).tolist()
+            emit(json.dumps(record, default=lambda value: value.decode() if isinstance(value, bytes) else str(value)))
 
 
 class Counting:
