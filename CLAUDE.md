@@ -58,6 +58,8 @@
 | 12-07~08 | R2 상태 행 누적으로 예산 차단 긴급수정(#73). 좀비 queued 런으로 스케줄러 정지 긴급수정(#74) |
 | 12-13 | Meteogram 1단계: ECMWF·AIFS·GFS·CMC 한반도 격자 시계열 수집기, 지점 묶음, DEM, `meteogram.yml` |
 | 12-13 | Meteogram 2단계: ICON·UKMO·AIGFS 수집기, ECMWF 0.25°→0.1° 교체, KIM 탐색 명령 `probe-kma-kim` |
+| 12-14 | 자원 절감: R2 manifest 조각은 index의 `uploaded` 기준 하루 1회만 재업로드(Class A 약 -13%). Actions 캐시는 런마다 이전 checkpoint·input 캐시를 지우고, checkpoint는 모델별 최신 3사이클만 보관(약 2 GB → 축소) |
+| 12-14 | 신규 산출물 `anltpw`(가강수량·MSLP·500 hPa 바람), `anlsfc`(지상 T-Td·Td·10 m 바람), KIM 스타일. 2026121418 사이클부터 전 모델, 리드의 마지막에 게시. PW는 GFS·IFS·ICON 원본, AIFS·CMC·UKMO·AIGFS는 q 8층 적분(IFS tcwv 대비 MAE 약 0.7 mm). AIGFS 이슬점은 RH 추정(NOMADS에 2 m DPT 없음, 하한 5%) |
 
 ## 7. 앞으로 할 일
 기준: 실제 런, 비밀값, 브라우저 확인이 필요하면 **로컬**, 코드와 테스트로 끝나면 **클라우드**. 항목이 끝나면 그 PR에서 이 목록을 고친다.
@@ -76,9 +78,11 @@
    - `dem`을 한 번 올린다(약 14 MB).
    - `collect`를 dry_run으로 돌려 CMC 육지 마스크 파일 이름(`land_source`가 `gfs LAND nearest`면 대체됨)을 확인한 뒤 실제로 돌린다.
    - 2단계 모델(`icon,ukmo,aigfs`)도 dry_run으로 한 번 돌린다. ICON은 클라우드에서 DWD에 접속할 수 없어 실제 자료로 확인하지 못했다. `land_source`가 `icon FR_LAND`인지, 런 시간이 20분 예산 안인지 본다.
-   - `probe-kma-kim`으로 KIM 서비스(도움말, 지점 1개 요청)의 응답을 확인한다. ECMWF처럼 일반 키로 자료가 안 나오면 KIM은 활용신청 후로 미룬다.
+   - `probe-kma-kim`으로 KIM 동아시아 격자 파일(`nwp_file_down.php?nwp=kimgr&sub=unis|pres`, 사용자 확인 12-17)의 공개 사이클·지연, 마지막 리드, 24h 파일의 GRIB 요소·격자를 로그로 확인한다.
    - `probe-kma-ecmwf`로 APIHUB ECMWF의 해상도(e010?), 요소, 공개 시각을 확인한다.
    - Worker에 10~15분 간격 meteogram dispatch 대상을 추가하고 배포한다. R2 CORS가 뷰어 출처의 `Range` 요청 헤더를 허용하는지 확인한다.
+
+7. **anltpw·anlsfc 첫 실행 확인 (2026121418 사이클)**: 모델별 4장(asia·hkor)이 리드 마지막에 올라오는지, 뷰어에 메뉴가 보이는지 확인한다. UKMO는 이 두 산출물에 리드당 입력 약 +190 MB, 약 +80 초가 더 들므로 UKMO 리드 지연을 함께 본다.
 
 ### 클라우드 프로젝트
 1. **듀얼 러너 구현**: 변수로 켜고 끄며, 기본값은 꺼짐.
@@ -92,7 +96,7 @@
    - 등온선·등고선 라벨 간격을 층후 라벨 수준으로 좁히기.
    - 성능: wnd가 #65/#69 이후 약 3배 느리다(GFS Asia 2.3→7.3 s, ICON 4~5→14 s). `STREAM_REGRID_FACTOR`/`STREAM_STEP_SCALE`과 화살표 배치부터 프로파일링한다. 한반도 유선을 촘촘히 하면 더 느려지므로 함께 맞춘다.
 3. **겨울 산출물 후속** (각각 승인 필요, 낮은 우선순위): GFS 눈을 KMA 규칙으로 산출, 0.25 mm/3h 표시 하한, 6시간 리드 검증.
-4. **Meteogram KIM 수집기**: `probe-kma-kim` 결과(변수명, 사이클, 권한)를 보고 만든다. 나머지 2단계 모델은 끝났다(8장).
+4. **Meteogram KIM 수집기**: 원천은 APIHUB `kimgr` 동아시아 격자 GRIB(unis 단일면, pres 등압면). `probe-kma-kim` 로그(요소 이름, 격자, 사이클, 리드 간격)를 보고 만든다. 클라우드는 APIHUB에 접속할 수 없으므로 합성 GRIB 테스트로 검증한다. 나머지 2단계 모델은 끝났다(8장).
    - 뷰어(CDS #40 후속): index 사이클 항목의 `grid_note`·`variant`로 해상도(ECMWF 0.25°/0.1°)를 표시하고, `estimated`(AIGFS `td2m`)는 점선과 "추정"으로 그린다.
 5. **Meteogram 3단계 (뷰어 SSalKim/CDS)**: `meteogram.html/js`, SVG 그래프, 지점·위경도 선택. 격자 선택 규칙은 `public_charts/meteogram/grid.py`의 `select_point`와 똑같이 구현한다.
 

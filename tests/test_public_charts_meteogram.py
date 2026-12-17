@@ -411,21 +411,28 @@ class KmaProbeTest(unittest.TestCase):
 
 
 class KimProbeTest(unittest.TestCase):
-    def test_probe_asks_both_hosts_and_never_prints_the_key(self):
-        urls = []
+    def test_probe_never_prints_the_key_and_stops_when_nothing_is_published(self):
+        calls = []
 
         class Response:
-            status_code, content = 200, b"help SECRET-KEY\nvars T2m"
+            status_code, headers = 200, {"Content-Disposition": "file SECRET-KEY"}
+
+            def iter_content(self, size):
+                yield b"error SECRET-KEY not found"
+
+            def close(self):
+                pass
 
         class Session:
-            def get(self, url, params, timeout):
-                urls.append(url)
+            def get(self, url, params, timeout, stream):
+                calls.append(params)
                 return Response()
         lines = []
-        kim_probe.probe(Session(), "SECRET-KEY", now=datetime(2026, 12, 13, tzinfo=timezone.utc), emit=lines.append,
-                        sleep=lambda seconds: None)
+        kim_probe.probe(Session(), "SECRET-KEY", now=datetime(2026, 12, 17, 19, tzinfo=timezone.utc),
+                        emit=lines.append, sleep=lambda seconds: None)
         self.assertNotIn("SECRET-KEY", "\n".join(lines))
-        self.assertTrue(any("apihub-pub" in url for url in urls) and any("//apihub.kma" in url for url in urls))
+        self.assertEqual([call["tmfc"] for call in calls][:2], ["2026121718", "2026121712"])
+        self.assertTrue(all(call["nwp"] == "kimgr" and call["ef"] == "0" for call in calls))
 
 
 class R2KeyTest(unittest.TestCase):

@@ -22,6 +22,9 @@ def gate_key(row):
     # KMA draws 200 hPa where the winter set uses 300 hPa, and has no Korea surface chart.
     if product=="gph300": product="gph200"
     if product=="surfce" and domain=="hkor": product="acptot"
+    # The surface moisture charts wait for the lead itself, read from KMA's 500 hPa chart of that
+    # lead, so they never need KMA file names that were not checked against KMA's server.
+    if product in policy.SURFACE_PRODUCTS: product="gph500"
     return (model,row["cycle"],reference,product,domain)
 
 
