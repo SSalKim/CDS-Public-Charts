@@ -1,113 +1,84 @@
-"""One-off look at KMA APIHUB's ECMWF GRIB service: what files exist, their grids, and point values.
+"""Measure KMA APIHUB's ECMWF GRIB file service (nwp_file_down.php) from wherever this runs.
 
-Only the HTTP status, byte count and the first lines of each response are printed; the key is
-scrubbed from the text and never part of a log line (no raise_for_status, no request URL).
+APIHUB carries the 00/12 UTC ECMWF runs only. For the newest of them this reports, per file and
+lead: HTTP status, whether a byte Range is honoured, Content-Length and Last-Modified (publish
+time), and for a few files the full download time. The key is scrubbed from every printed line and
+is never part of a log line (no raise_for_status, no request URL in output).
 """
 from datetime import datetime, timedelta, timezone
 import json
-import re
-import struct
 import time
 
-from .stations import decode_text
-
-# A general-user key gets 403 on apihub.kma.go.kr ("domain for general users"); use the pub host.
-HOST = "https://apihub-pub.kma.go.kr/api/typ06"
-LIST = f"{HOST}/url/nwp_ecmw_lst.php"
-INFO = f"{HOST}/cgi-bin/url/nph-nwp_grb1_inf"
-FIELD = f"{HOST}/cgi-bin/url/nph-nwp_grb1_xy_txt1"
-POINT = f"{HOST}/cgi-bin/url/nph-nwp_grb1_pt_txt1"
-SERIES = f"{HOST}/url/nwp_grb1_pt_tmfc.php"
-MAX_LINES = 60
-# nwp code -> file stem on the KMA server (from the APIHUB page)
-PRODUCTS = ("eaph", "enph", "egnp", "eekp")
-STATIONS = (("seoul", 37.5714, 126.9658), ("daegwallyeong", 37.6771, 128.7183), ("ulleungdo", 37.4813, 130.8986))
-# ECMWF GRIB1 table 128: 2t, 2d, msl, 10u, 10v, tp, lsm, z (surface geopotential)
-SURFACE_VARS = "167,168,151,165,166,228"
-FNAME = re.compile(r"/DATA/NWP/ECMW/\S+?\.gb1")
+DOWN = "https://apihub-pub.kma.go.kr/api/typ06/url/nwp_file_down.php"
+STEMS = ("e010_v025_hfp_asia", "e025_v025_hfp_nhem", "e010_v025_hfp_ext_asia", "e025_v025_hfp_ext_nhem")
+LEADS = (0, 66, 144, 240, 252, 300, 360)
+FULL = (("e010_v025_hfp_asia", 252), ("e025_v025_hfp_nhem", 252), ("e010_v025_hfp_ext_asia", 252))
 
 
-def _get(session, url, params, auth_key, emit, label, *, binary=False, lines=MAX_LINES):
-    try:
-        response = session.get(url, params={**params, "authKey": auth_key}, timeout=(10, 120))
-    except Exception as error:
-        emit(json.dumps({"event": "kma_ecmwf_probe", "request": label, "error": type(error).__name__}))
-        return None
-    emit(json.dumps({"event": "kma_ecmwf_probe", "request": label, "status": response.status_code,
-                     "bytes": len(response.content)}))
-    if binary and response.status_code == 200 and grid_size(response.content):
-        return response.content
-    text = decode_text(response.content).replace(auth_key, "***")
-    rows = text.splitlines()
-    shown = rows if len(rows) <= lines else rows[:lines // 2] + [f"... {len(rows) - lines} lines ..."] + rows[-lines // 2:]
-    for line in shown:
-        emit("  " + line[:220])
-    return text
+def file_path(stem, cycle, lead):
+    suffix = "gb2" if "_ext_" in stem else "gb1"
+    return f"/ARCV/GRIB/MODL/ECMW/T127/{cycle[:6]}/{cycle[6:10]}/{stem}_h{lead:03}.{cycle}00.{suffix}"
 
 
-def grid_size(blob):
-    """disp=B: grid size (ni, nj) as 4-byte integers, then 4-byte reals. Endianness is not documented."""
-    for order in ("<", ">"):
-        if len(blob) < 8:
-            return None
-        ni, nj = struct.unpack(order + "2i", blob[:8])
-        if 0 < ni < 100000 and 0 < nj < 100000 and 8 + 4 * ni * nj <= len(blob) <= 16 + 4 * ni * nj:
-            return order, ni, nj
-    return None
+def recent_cycles(now, count=2):
+    """The newest 00/12 UTC cycles at or before now."""
+    hour = now.replace(minute=0, second=0, microsecond=0)
+    hour -= timedelta(hours=hour.hour % 12)
+    return [(hour - timedelta(hours=12 * k)).strftime("%Y%m%d%H") for k in range(count)]
 
 
-def describe_binary(blob, emit, label):
-    order, ni, nj = grid_size(blob)
-    values = struct.unpack(f"{order}{ni * nj}f", blob[8:8 + 4 * ni * nj])
-    finite = [v for v in values if abs(v) < 1e20]
-    emit(json.dumps({"event": "kma_ecmwf_field", "request": label, "endian": order, "ni": ni, "nj": nj,
-                     "bytes": len(blob), "min": min(finite) if finite else None,
-                     "max": max(finite) if finite else None,
-                     "first": [round(v, 3) for v in values[:4]], "last": [round(v, 3) for v in values[-4:]]}))
+def _scrub(data, key):
+    return data[:300].decode("utf-8", "replace").replace(key, "***").replace("\n", " ")
+
+
+def _request(session, key, path, byte_range=None, stream=False):
+    headers = {"Range": f"bytes={byte_range[0]}-{byte_range[1]}"} if byte_range else {}
+    return session.get(DOWN, params={"file": path, "authKey": key}, headers=headers, timeout=(10, 300), stream=stream)
 
 
 def probe(session, auth_key, *, now=None, emit=print, sleep=time.sleep):
     now = now or datetime.now(timezone.utc)
     emit(json.dumps({"event": "kma_ecmwf_probe_start", "utc": now.isoformat(timespec="seconds")}))
-    today = now.strftime("%Y%m%d")
-    yesterday = (now - timedelta(days=1)).strftime("%Y%m%d")
-    files = {}
-    # 1. File lists: today's 00 UTC (latency) and yesterday's 00 UTC (complete run, matches open data)
-    for nwp in PRODUCTS:
-        for tmfc in (f"{today}0000", f"{yesterday}0000"):
-            text = _get(session, LIST, {"tmfc": tmfc, "data": nwp, "nwp": nwp, "help": "0"}, auth_key, emit,
-                        f"list_{nwp}_{tmfc}")
-            names = FNAME.findall(text or "")
-            files[(nwp, tmfc[:8])] = names
-            hours = sorted({int(m) for m in re.findall(r"_h(\d{3})\.", " ".join(names))})
-            emit(json.dumps({"event": "kma_ecmwf_files", "nwp": nwp, "tmfc": tmfc, "files": len(names),
-                             "hours": len(hours), "first_h": hours[:3], "last_h": hours[-3:],
-                             "steps": sorted({b - a for a, b in zip(hours, hours[1:])})}))
-            sleep(1)
-    # 2. GRIB headers (grid size, area, variables) of one +24 h file per product
-    for nwp in PRODUCTS:
-        names = files.get((nwp, yesterday)) or []
-        name = next((n for n in names if "_h024." in n), names[0] if names else None)
-        if name:
-            _get(session, INFO, {"fname": name, "mode": "1"}, auth_key, emit, f"info_{nwp}_{name.rsplit('/', 1)[-1]}",
-                 lines=160)
-            sleep(1)
-    # 3. Whole 2 m temperature field (binary) to read the grid size
-    for nwp in ("eaph", "egnp"):
-        blob = _get(session, FIELD, {"group": "ECMW", "nwp": nwp, "data": "F", "varn": "167", "level": "0",
-                                      "tmfc": f"{yesterday}00", "hf": "24", "disp": "B"},
-                    auth_key, emit, f"field_{nwp}_2t_h024", binary=True, lines=20)
-        if isinstance(blob, bytes):
-            describe_binary(blob, emit, f"field_{nwp}_2t_h024")
-        sleep(1)
-    # 4. Point values at three stations, +24 h of yesterday's 00 UTC run (compare with open data offline)
-    for nwp in ("eaph", "egnp"):
-        for name, lat, lon in STATIONS:
-            _get(session, POINT, {"group": "ECMW", "nwp": nwp, "varn": SURFACE_VARS, "level": "0",
-                                  "tmfc": f"{yesterday}00", "hf": "24", "lat": f"{lat}", "lon": f"{lon}",
-                                  "disp": "A"}, auth_key, emit, f"point_{nwp}_{name}_h024", lines=30)
-            sleep(1)
-    # 5. One time series (Seoul 2 m temperature) to see the lead range and step of the series API
-    _get(session, SERIES, {"group": "ECMW", "nwp": "eaph", "varn": "167", "level": "0", "tmfc": f"{yesterday}00",
-                           "lat": "37.5714", "lon": "126.9658", "help": "0"}, auth_key, emit,
-         "series_eaph_seoul_2t", lines=40)
+    complete = None
+    for cycle in recent_cycles(now):
+        for stem in STEMS:
+            for lead in LEADS:
+                label = f"{stem}_h{lead:03}.{cycle}"
+                started = time.monotonic()
+                try:
+                    response = _request(session, auth_key, file_path(stem, cycle, lead), (0, 1023))
+                    body = response.content
+                except Exception as error:
+                    emit(json.dumps({"event": "kma_ecmwf_head", "file": label, "error": type(error).__name__}))
+                    continue
+                grib = body[:4] == b"GRIB"
+                emit(json.dumps({"event": "kma_ecmwf_head", "file": label, "status": response.status_code,
+                                 "grib": grib, "bytes": len(body),
+                                 "content_range": response.headers.get("Content-Range"),
+                                 "content_length": response.headers.get("Content-Length"),
+                                 "last_modified": response.headers.get("Last-Modified"),
+                                 "seconds": round(time.monotonic() - started, 2),
+                                 **({} if grib else {"text": _scrub(body, auth_key)})}))
+                if grib and lead == FULL[0][1] and complete is None:
+                    complete = cycle
+                sleep(.5)
+    if complete is None:
+        emit(json.dumps({"event": "kma_ecmwf_full", "skipped": "no recent cycle has the timing lead yet"}))
+        return
+    for stem, lead in FULL:
+        label = f"{stem}_h{lead:03}.{complete}"
+        started, size, first, status = time.monotonic(), 0, None, None
+        try:
+            with _request(session, auth_key, file_path(stem, complete, lead), stream=True) as response:
+                status = response.status_code
+                for chunk in response.iter_content(1 << 20):
+                    if first is None:
+                        first = time.monotonic() - started
+                    size += len(chunk)
+        except Exception as error:
+            emit(json.dumps({"event": "kma_ecmwf_full", "file": label, "error": type(error).__name__, "bytes": size}))
+            continue
+        seconds = time.monotonic() - started
+        emit(json.dumps({"event": "kma_ecmwf_full", "file": label, "status": status, "bytes": size,
+                         "seconds": round(seconds, 2), "first_byte_s": round(first or 0, 2),
+                         "mb_per_s": round(size / 1e6 / max(seconds, 1e-3), 2)}))

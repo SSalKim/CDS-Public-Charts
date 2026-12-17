@@ -76,7 +76,7 @@
    - `stations`를 dry_run으로 돌려 78개 지점 좌표·고도와 `missing` 목록을 확인한 뒤 실제로 올린다.
    - `dem`을 한 번 올린다(약 14 MB).
    - `collect`를 dry_run으로 돌려 CMC 육지 마스크 파일 이름(`land_source`가 `gfs LAND nearest`면 대체됨)을 확인한 뒤 실제로 돌린다.
-   - (12-13 완료) APIHUB ECMWF 탐색: 일반 키로는 GRIB를 받을 수 없다(8장). 사용자가 APIHUB 활용신청 상태를 확인하면 다시 시도한다.
+   - APIHUB ECMWF 측정: `gh workflow run meteogram.yml --ref <브랜치> -f command=probe-kma-ecmwf`로 러너에서 다운로드 속도, Range 지원, 리드별 공개 시각(Last-Modified)을 잰다. 결과를 보고 00/12Z 입력 전환을 구현한다(8장).
    - Worker에 10~15분 간격 meteogram dispatch 대상을 추가하고 배포한다. R2 CORS가 뷰어 출처의 `Range` 요청 헤더를 허용하는지 확인한다.
 
 7. **anltpw·anlsfc 첫 실행 확인 (2026121418 사이클)**: 모델별 4장(asia·hkor)이 리드 마지막에 올라오는지, 뷰어에 메뉴가 보이는지 확인한다. UKMO는 이 두 산출물에 리드당 입력 약 +190 MB, 약 +80 초가 더 들므로 UKMO 리드 지연을 함께 본다.
@@ -104,4 +104,5 @@
 - KMA APIHUB ECMWF 사용은 사이트가 내부 운영(비공개) 목적이라 괜찮다고 사용자가 판단했다(12-13).
 - APIHUB ECMWF 탐색 결과(12-13): 우리 키는 일반사용자용이라 `apihub.kma.go.kr`은 403("일반사용자용 도메인"), `apihub-pub.kma.go.kr`은 파일 목록(eaph `e010_v025_hfp_asia` 0~240h 1시간 등)만 주고 헤더·필드·지점값은 모두 "file is not exist"다. 목록은 실제 파일이 아니라 이름 틀로 보인다. 활용신청(기관 권한)이 없으면 쓸 수 없다.
 - ECMWF 오픈 데이터 0.1°가 2026-10-20부터 공개된다(`ecmwf-forecasts` S3의 `{date}/{hh}z/ifs/0p1/oper/`, 리드마다 `-sfc`/`-pl` 파일). 0.25°보다 약 2시간 늦고, 리드 간격과 지상 요소는 0.25°와 같다. Meteogram ECMWF는 0.25°를 먼저 올리고 약 2시간 뒤 0.1° sfc가 나오면 같은 사이클을 새 rev로 교체하며, 화면에 해상도를 표시한다(사용자 결정 12-13, 2단계). S3 미러는 사이클 전 리드를 한꺼번에 올린다(12-13 00Z: 0.25° 07:34Z, 0.1° 09:34Z).
+- **APIHUB ECMWF (12-18 재확인, 사용자 결정)**: 실제 파일은 `apihub-pub.../typ06/url/nwp_file_down.php?file=/ARCV/GRIB/MODL/ECMW/T127/{YYYYMM}/{DDHH}/{stem}_h{lead:03}.{cycle}00.gb1`에 있다(12-13의 목록 API는 옛 경로). stem은 `e010_v025_hfp_asia`(0.1°, 20~55N·95~155E), `e025_v025_hfp_nhem`(0.25°, 0~90N), ext(`..._hfp_ext_...gb2`: ptype·MUCAPE·K지수·운저·낙뢰). 00/12Z만 있고 리드는 0~90h 1시간, ~144h 3시간, ~360h 6시간. 값은 오픈 데이터 같은 해상도와 압축 오차 수준으로 같다(12Z +66h·+360h 확인). 기압면 25개, 비습·지형고도 없음(RH에서 계산, 지형은 오픈 데이터). 사용자가 APIHUB가 먼저 공개된다고 보고 **00/12Z ECMWF 입력을 APIHUB로 바꾸기로 했다. 범위는 그대로**(0~240h는 기상청 이미지, 252~360h 직접), **06/18Z는 오픈 데이터 유지**. asia는 nhem 0.25(영역 충분), hkor는 asia 0.1. 파일을 통째로 받아야 해서 리드당 약 240 MB이므로 구현 전에 러너 속도를 잰다. URL에 authKey가 있으므로 소스 기록(metadata `sources`)에 URL을 남기지 않는다.
 - 보관 기본 14일(`METEOGRAM_KEEP_DAYS`). index.json이 유일한 상태이고, 격자·묶음은 rev가 붙은 immutable 객체다.
