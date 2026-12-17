@@ -131,6 +131,18 @@ def decode(path, lead):
     return fields
 
 
+def _match(axis, wanted):
+    """Indices of ``wanted`` values in ``axis`` (to 0.01 deg)."""
+    keys = np.rint(np.asarray(axis) * 100).astype(np.int64)
+    targets = np.rint(np.asarray(wanted) * 100).astype(np.int64)
+    order = np.argsort(keys)
+    found = np.searchsorted(keys, targets, sorter=order).clip(0, len(keys) - 1)
+    indices = order[found]
+    if not np.array_equal(keys[indices], targets):
+        raise KmaEcmwfError("KMA ECMWF grid does not hold the open-data static grid points")
+    return indices
+
+
 class KmaEcmwfSource:
     """Meteogram source for ECMWF 00/12 UTC: ``static`` and ``lead`` like ``sources.MeteogramSource``."""
 
@@ -154,21 +166,30 @@ class KmaEcmwfSource:
             return lat, lon, terrain, land, "ecmwf lsm (open data 0.1 deg)"
         raise error
 
+    def axes(self, cycle):
+        """The open-data static axes the grid file was built on (fetched once per source)."""
+        with self._guard:
+            if self._axes is None:
+                self.static(cycle)
+            return self._axes
+
     def boxed(self, cycle, lead):
-        from .sources import _box
+        lat_box, lon_box = self.axes(cycle)
         with self._guard:
             lock = self._locks.setdefault((cycle, lead), threading.Lock())
         with lock:
             if (cycle, lead) not in self._boxed:
                 path = self.files.get(cycle, lead)
                 try:
-                    lat, lon, boxed = _box(decode(path, lead))
+                    fields = decode(path, lead)
                 finally:
                     os.unlink(path)
-                if self._axes is not None and not all(
-                        mine.shape == theirs.shape and np.allclose(mine, theirs) for mine, theirs in zip((lat, lon), self._axes)):
-                    raise KmaEcmwfError("KMA ECMWF box differs from the open-data static grid")
-                self._boxed[cycle, lead] = boxed
+                # Pick the static grid's rows/columns by value (0.01 deg): the two files' axes differ
+                # by float noise, so slicing each by the box edges can keep a different edge row.
+                reference = next(iter(fields.values()))
+                rows, columns = _match(reference.latitude, lat_box), _match(reference.longitude, lon_box)
+                self._boxed[cycle, lead] = {key: np.asarray(field.values, dtype=np.float64)[np.ix_(rows, columns)]
+                                            for key, field in fields.items()}
             return self._boxed[cycle, lead]
 
     def lead(self, cycle, lead):

@@ -623,6 +623,9 @@ class KmaEcmwfTest(unittest.TestCase):
             np.testing.assert_allclose(source.lead("2026121312", 0)["precip"], 0.0)
             with self.assertRaises(base.NotReady):
                 source.lead("2026121312", 99)
+            # A source that never built the grid (grid loaded from R2) still boxes on the static axes.
+            fresh = ecmwf_kma.KmaEcmwfSource(self.Files(work, 96), self.Static({"2026121312"}))
+            self.assertEqual(fresh.lead("2026121312", 3)["t2m"].shape, fields["t2m"].shape)
 
     def test_files_scrub_the_key_and_map_missing_files(self):
         class Response:
