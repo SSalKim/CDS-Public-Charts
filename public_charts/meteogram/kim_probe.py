@@ -26,8 +26,8 @@ from .stations import decode_text
 BASE = "https://apihub-pub.kma.go.kr/api/typ06/url/nwp_file_down.php"
 NWP = "kimgr"
 SUBS = ("unis", "prs")
-SINGLE_CANDIDATES = ("unis", "uni", "sfc", "sfcs", "srf", "surf", "surface", "single", "sgl", "slv", "2d", "unis2d",
-                     "UNIS", "Unis", "us", "ns", "nsfc")
+SINGLE_CANDIDATES = ("etc", "unis", "uni", "sfc", "sfcs", "srf", "surf", "surface", "single", "sgl", "slv", "2d", "unis2d",
+                     "UNIS", "Unis", "us", "ns", "nsfc")[:1]  # 12-17: the user found sub=etc
 HEAD_BYTES = 65536
 SEOUL = (37.5714, 126.9658)
 MAX_MESSAGES = 400
