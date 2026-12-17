@@ -25,7 +25,7 @@ from .stations import decode_text
 
 BASE = "https://apihub-pub.kma.go.kr/api/typ06/url/nwp_file_down.php"
 NWP = "kimgr"
-SUBS = ("unis", "pres")
+SUBS = ("unis", "prs")
 HEAD_BYTES = 65536
 SEOUL = (37.5714, 126.9658)
 MAX_MESSAGES = 400
@@ -182,8 +182,9 @@ def probe(session, auth_key, *, now=None, emit=print, sleep=time.sleep):
     now = now or datetime.now(timezone.utc)
     emit(json.dumps({"event": "kma_kim_probe_start", "utc": now.isoformat(timespec="seconds")}))
     published = []
+    # The user's working link (12-17) is sub=prs, ef=24; ft000 may not be published at all.
     for tmfc in recent_cycles(now):
-        if head(session, auth_key, "unis", tmfc, 0, emit):
+        if head(session, auth_key, "prs", tmfc, 24, emit):
             published.append(tmfc)
         sleep(1)
     if not published:
@@ -196,8 +197,9 @@ def probe(session, auth_key, *, now=None, emit=print, sleep=time.sleep):
         return
     newest = published[0]
     # Last lead of the newest cycle (to see how far it runs) and a 3 h step (to see the interval).
-    for ef in (3, 6, 240, 288, 384):
-        head(session, auth_key, "unis", newest, ef, emit)
+    for sub, ef in (("unis", 24), ("unis", 0), ("prs", 0), ("unis", 1), ("unis", 3), ("unis", 6),
+                    ("unis", 240), ("unis", 288), ("unis", 384)):
+        head(session, auth_key, sub, newest, ef, emit)
         sleep(1)
     with tempfile.TemporaryDirectory() as work:
         for sub in SUBS:

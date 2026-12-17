@@ -432,7 +432,7 @@ class KimProbeTest(unittest.TestCase):
                         emit=lines.append, sleep=lambda seconds: None)
         self.assertNotIn("SECRET-KEY", "\n".join(lines))
         self.assertEqual([call["tmfc"] for call in calls][:2], ["2026121718", "2026121712"])
-        self.assertTrue(all(call["nwp"] == "kimgr" and call["ef"] == "0" for call in calls))
+        self.assertTrue(all(call["nwp"] == "kimgr" for call in calls))
 
 
 class R2KeyTest(unittest.TestCase):
