@@ -327,7 +327,7 @@ test("health endpoint and retired manual URLs never call GitHub", async () => {
   const health = await dispatcher.fetch(new Request("https://worker.example/"), env);
   assert.equal(health.status, 200);
   const status=await health.json();
-  assert.equal(status.version, "20261208-stale-queued-v3");
+  assert.equal(status.version, "20261216-silent-run-watchdog-v4");
   assert.deepEqual(status.crons,{charts:"*/1 * * * *",vtg:"9,19,29,39,49,59 * * * *"});
   for (const target of ["gdm", "gdm-check", "dmdw"]) {
     assert.equal((await dispatcher.fetch(new Request(`https://worker.example/?target=${target}`), env)).status, 410);
@@ -370,4 +370,83 @@ test("a queued run stuck for hours no longer blocks dispatch", async () => {
     ? Response.json({ workflow_runs: [{ id: 44, status: "queued",
       created_at: new Date(Date.now() - 3 * 60 * 60 * 1000).toISOString() }] }) : null);
   assert.equal((await dispatcher.runTarget("charts", env)).skipped, false);
+});
+
+function watchdogFixture({ startedMinutes = 20, beat, beatStatus = 200, attempt = 1, waiting = null }) {
+  const calls = [];
+  const run = { id: 42, status: "in_progress", run_attempt: attempt, run_started_at: startedMinutesAgo(startedMinutes) };
+  const dispatcher = createDispatcher(async (url, options) => {
+    calls.push({ url, ...options });
+    if (url.startsWith("https://cds.uzo1o1.party/")) {
+      if (beat === undefined) return new Response("missing", { status: 404 });
+      return new Response(typeof beat === "string" ? beat : JSON.stringify(beat), { status: beatStatus });
+    }
+    if (options.method === "POST") return new Response(null, { status: /cancel$/.test(url) ? 202 : 204 });
+    const status = new URL(url).searchParams.get("status");
+    if (!status) return Response.json({ workflow_runs: [] });
+    if (status === "in_progress") return Response.json({ workflow_runs: [run] });
+    if (waiting && status === waiting.status) return Response.json({ workflow_runs: [waiting] });
+    return Response.json({ workflow_runs: [] });
+  }, () => NOW);
+  return { dispatcher, calls };
+}
+const beatMinutesAgo = (minutes, extra = {}) => ({ schema: 1, run_id: 42, attempt: 1,
+  loop_at: new Date(NOW - minutes * 60000).toISOString(), ...extra });
+
+test("a run whose heartbeat stopped eight minutes ago is cancelled instead of dispatched behind", async () => {
+  const { dispatcher, calls } = watchdogFixture({ beat: beatMinutesAgo(9) });
+  const result = await dispatcher.runTarget("charts", env);
+  assert.equal(result.ok, true);
+  assert.equal(result.watchdog, "cancel");
+  assert.equal(result.heartbeat_age_seconds, 540);
+  const posts = calls.filter(call => call.method === "POST");
+  assert.equal(posts.length, 1);
+  assert.match(posts[0].url, /SSalKim\/CDS-Public-Charts\/actions\/runs\/42\/cancel$/);
+  const probe = calls.find(call => call.url.startsWith("https://cds.uzo1o1.party/"));
+  assert.match(probe.url, /^https:\/\/cds\.uzo1o1\.party\/status\/coordinator\.json\?cb=\d+$/);
+  assert.equal(probe.headers.Authorization, undefined);
+});
+
+test("after twelve silent minutes the run is force-cancelled", async () => {
+  // A later attempt of the same run, with the next run already waiting behind it.
+  const { dispatcher, calls } = watchdogFixture({ beat: beatMinutesAgo(13, { attempt: 2 }), attempt: 2,
+    waiting: { id: 43, status: "pending" } });
+  const result = await dispatcher.runTarget("charts", env);
+  assert.equal(result.watchdog, "force-cancel");
+  const posts = calls.filter(call => call.method === "POST");
+  assert.equal(posts.length, 1);
+  assert.match(posts[0].url, /\/actions\/runs\/42\/force-cancel$/);
+});
+
+test("a fresh, foreign, missing or unreadable heartbeat or a young run never cancels", async () => {
+  for (const options of [
+    { beat: beatMinutesAgo(7) },
+    { beat: beatMinutesAgo(30, { run_id: 41 }) },
+    { beat: beatMinutesAgo(30, { attempt: 2 }) },
+    { beat: beatMinutesAgo(30, { loop_at: "not a time" }) },
+    { beat: "not json" },
+    { beat: beatMinutesAgo(30), beatStatus: 500 },
+    {},
+    { beat: beatMinutesAgo(30), startedMinutes: 9 }]) {
+    const { dispatcher, calls } = watchdogFixture(options);
+    const result = await dispatcher.runTarget("charts", env);
+    assert.equal(result.watchdog, undefined, JSON.stringify(options));
+    assert(!calls.some(call => call.method === "POST" && /cancel$/.test(call.url)), JSON.stringify(options));
+  }
+});
+
+test("a failed cancel request is reported", async () => {
+  const calls = [];
+  const run = { id: 42, status: "in_progress", run_attempt: 1, run_started_at: startedMinutesAgo(20) };
+  const dispatcher = createDispatcher(async (url, options) => {
+    calls.push({ url, ...options });
+    if (url.startsWith("https://cds.uzo1o1.party/")) return Response.json(beatMinutesAgo(9));
+    if (options.method === "POST") return new Response("no", { status: 403 });
+    const status = new URL(url).searchParams.get("status");
+    return Response.json({ workflow_runs: status === "in_progress" ? [run] : [] });
+  }, () => NOW);
+  const result = await dispatcher.runTarget("charts", env);
+  assert.equal(result.ok, false);
+  assert.equal(result.status, 403);
+  assert.equal(result.reason, "Silent chart run: cancel failed");
 });

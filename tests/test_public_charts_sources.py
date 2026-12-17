@@ -241,16 +241,13 @@ class MirrorTests(unittest.TestCase):
             self.assertEqual(Provider("gfs",client).fetch("2026111600",0,{"pressure_msl"}),{"pressure_msl":"decoded"})
         self.assertIn("nomads.ncep.noaa.gov/pub/data/nccf/com/gfs/prod/gfs.20261116/00/",client.get.call_args.args[0])
 
-    def test_aigfs_prefers_nomads_then_uses_s3_when_missing(self):
+    def test_aigfs_waits_for_nomads_and_never_mixes_in_the_s3_run(self):
         client=Mock()
-        def get(url,*args,**kwargs):
-            if "nomads.ncep" in url:raise NotReady("Not published")
-            return b"1:0:d=2026111600:PRMSL:mean sea level:anl:\n2:100:d=2026111600:TMP:surface:anl:\n" if url.endswith(".idx") else b"GRIB"
-        client.get.side_effect=get
-        with patch("public_charts.sources.decode",return_value="decoded"):
+        client.get.side_effect=NotReady("Not published")
+        with self.assertRaises(NotReady):
             Provider("aigfs",client).fetch("2026111600",0,{"pressure_msl"})
-        self.assertIn("nomads.ncep",client.get.call_args_list[0].args[0])
-        self.assertIn("noaa-nws-graphcastgfs-pds.s3.amazonaws.com",client.get.call_args.args[0])
+        urls=[call.args[0] for call in client.get.call_args_list]
+        self.assertTrue(urls and all("nomads.ncep.noaa.gov" in url for url in urls))
 
     def test_sflux_falls_back_without_changing_model_grid_or_filename(self):
         client=Mock()

@@ -282,9 +282,15 @@ def estimate_surface_pressure(heights,terrain,levels=PROFILE_LEVELS):
     return pressure
 
 
-def collect_ukmo(cycle,hour,root,*,deadline=None,upper_level=None):
+def collect_ukmo(cycle,hour,root,*,deadline=None,upper_level=None,include_products=False):
+    """``include_products`` adds what anltpw/anlsfc need (full catalog only): 10 m wind and specific
+    humidity on sources.PW_LEVELS from the native RH and temperature; the 2 m dewpoint is later taken
+    from the screen RH already read here."""
+    from .sources import PW_LEVELS
     root=Path(root)
     full=policy.ukmo_full_catalog(cycle,hour)
+    include_products=include_products and full
+    product_keys={"wind_u_10m","wind_v_10m",*(f"specific_humidity_{level}" for level in PW_LEVELS)} if include_products else set()
     upper_level=upper_level or (300 if "gph300" in policy.products(cycle) else 200)
     version=(3 if policy.ukmo_dateline_enabled(cycle) else 2) if full else 1
     directory=root/"fields"/cycle/"ukmo"/f"{hour:03}"
@@ -295,7 +301,9 @@ def collect_ukmo(cycle,hour,root,*,deadline=None,upper_level=None):
                 and (not full or meta.get("upper_level")==upper_level)):
             if meta.get("sha256")==hashlib.sha256(path.read_bytes()).hexdigest():
                 with np.load(path,allow_pickle=False) as data:
-                    return {key:data[key] for key in data.files},meta,{"requests":0,"bytes":0}
+                    cached={key:data[key] for key in data.files}
+                if product_keys<=cached.keys():
+                    return cached,meta,{"requests":0,"bytes":0}
     except (OSError,ValueError,KeyError):
         pass
     from .sources import BOUNDS as ASIA_BOUNDS
@@ -328,6 +336,27 @@ def collect_ukmo(cycle,hour,root,*,deadline=None,upper_level=None):
             arrays[f"specific_humidity_{level}"]=mpcalc.specific_humidity_from_dewpoint(level*units.hPa,dew).to("kg/kg").m
         for level in temperature_levels:
             arrays[f"valid_{level}"]=(heights[f"flag_{level}"]==0)&(temperature[f"flag_{level}"]==0)&(speed[f"flag_{level}"]==0)
+    if include_products:
+        import metpy.calc as mpcalc
+        from metpy.units import units
+        extra_levels=tuple(level for level in PW_LEVELS if level not in temperature_levels)
+        column_temperature={level:arrays[f"temperature_{level}"] for level in PW_LEVELS if level in temperature_levels}
+        if extra_levels:
+            more,_=source.field(hour,"temperature_on_pressure_levels",extra_levels,unit="K")
+            column_temperature.update({level:more[f"value_{level}"] for level in extra_levels})
+        column,_=source.field(hour,"relative_humidity_on_pressure_levels",PW_LEVELS,unit="1")
+        for level in PW_LEVELS:
+            if f"specific_humidity_{level}" in arrays:
+                continue
+            dew=mpcalc.dewpoint_from_relative_humidity(column_temperature[level]*units.K,
+                    np.clip(column[f"value_{level}"],.0001,1)).to("K")
+            q=mpcalc.specific_humidity_from_dewpoint(level*units.hPa,dew).to("kg/kg").m
+            # A level under the terrain may carry no value; the column integral never reads it there.
+            arrays[f"specific_humidity_{level}"]=np.where(np.isfinite(q),q,0.)
+        speed10=source.value(hour,"wind_speed_at_10m","m s-1")
+        direction10=source.value(hour,"wind_direction_at_10m","degrees")
+        arrays["wind_u_10m"]=-speed10*np.sin(np.deg2rad(direction10))
+        arrays["wind_v_10m"]=-speed10*np.cos(np.deg2rad(direction10))
     if not all(np.isfinite(value).all() for value in arrays.values()):
         raise ValueError("Nonfinite UKMO base inputs")
     directory.mkdir(parents=True,exist_ok=True)
@@ -521,6 +550,18 @@ def produce_ukmo(cycle,hour,root,existing,publish,*,force=False,checkpoint_root=
         timings["plot_seconds"]+=time.monotonic()-began
         if progress: progress("product_finished",{"product":product,"domain":domain,"seconds":time.monotonic()-began})
         return frame
+    def surface_products():
+        # anltpw/anlsfc after every other chart of the lead (policy.surface_products).
+        names=policy.surface_products(cycle) if full else ()
+        missing=[(product,domain) for domain in ("asia","hkor") for product in names
+                 if force or policy.key("ukmo",cycle,hour,product,domain) not in completed]
+        if not missing: return
+        from .moisture import product_arrays
+        arrays,meta,_=collect_ukmo(cycle,hour,root,deadline=time.monotonic()+180,include_products=True)
+        if progress: progress("surface",{"observed_at":datetime.now(timezone.utc).isoformat(),"sources":meta["sources"]})
+        fields=product_arrays("ukmo",cycle,arrays)
+        for product,domain in missing:
+            emit(product,domain,draw(crop(fields,domain),product,domain))
     try:
         if full:
             for domain in ("asia","hkor"):
@@ -547,6 +588,7 @@ def produce_ukmo(cycle,hour,root,existing,publish,*,force=False,checkpoint_root=
                 total=rain.total(hour)
                 emit("acrain","hkor",draw(arrays,"acrain","hkor",accumulation=total))
             emit("acrain1","hkor",alias_of=("acrain","hkor"))
+            surface_products()
             return {"complete":policy.expected_keys("ukmo",cycle,hour)<=completed,**timings}
         diag=WinterDiagnostics(root,cycle,base,hour,checkpoint_root=checkpoint_root,deadline=time.monotonic()+300,progress=progress)
         for name in ("acptot","acrain"):
@@ -561,6 +603,7 @@ def produce_ukmo(cycle,hour,root,existing,publish,*,force=False,checkpoint_root=
                 if not force and policy.key("ukmo",cycle,hour,product,"hkor") in completed: continue
                 emit(product,"hkor",compose(frames,vertical,cycle))
         if full: emit("surfce","hkor",alias_of=("acptot","hkor"))
+        surface_products()
     except NotReady as error:
         return {"complete":False,"pending":str(error),"pending_reason":getattr(error,"reason",None),**timings}
     return {"complete":policy.expected_keys("ukmo",cycle,hour)<=completed,**timings}
