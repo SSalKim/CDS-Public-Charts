@@ -61,7 +61,7 @@ jobs:
             # ICON remapping, UKMO NetCDF and the AIGFS humidity estimate use the chart stack.
             python -m pip install -r requirements-icon-charts.txt
           else
-            python -m pip install $(grep -E '^(numpy|requests|eccodes)==' requirements-public-charts.txt)
+            python -m pip install $(grep -E '^(numpy|requests|eccodes|h5py)==' requirements-public-charts.txt)
           fi
           if [[ '${{ inputs.command }}' == dem ]]; then
             python -m pip install tifffile==2026.12.12 imagecodecs==2026.11.11

@@ -5,9 +5,12 @@ The user found the KIM global East Asia grid download (12-17):
 
 1. asks for the 00 h single-level file of the last few cycles and reads only the first bytes, to see
    which cycles are published (and so the delay after the cycle time);
-2. downloads the 24 h ``unis`` and ``pres`` files of the newest published cycle and lists every GRIB
-   message (shortName, name, level, units, step, grid, area), so the collector can pick its fields;
-3. prints a few values at Seoul for the surface fields a meteogram needs.
+2. if none is, samples older dates (the user's example was 2026011900) to find what the archive holds;
+3. downloads the 24 h ``unis`` and ``pres`` files of the newest published cycle and lists their
+   contents (NetCDF variables with dims, attributes and a Seoul value; or GRIB messages).
+
+12-17 first run: every cycle of the last 36 h answered "file not exist" with the file name
+``g576_v091_easia_unis.2byte.ft000.{tmfc}.nc`` (NetCDF, 2-byte packed).
 
 Only HTTP status, byte counts, timings and GRIB metadata are printed; the key is scrubbed from any
 text and never part of a log line (no raise_for_status, no request URL).
@@ -34,6 +37,16 @@ def recent_cycles(now, count=6):
     return [(current - timedelta(hours=6 * index)).strftime("%Y%m%d%H") for index in range(count)]
 
 
+def older_samples(now):
+    """The user's example cycle, then the 1st and 15th of each month back to it, newest first."""
+    result = []
+    day = now.replace(day=15 if now.day >= 15 else 1, hour=0, minute=0, second=0, microsecond=0)
+    while day.strftime("%Y%m%d") > "20260119":
+        result.append(day.strftime("%Y%m%d00"))
+        day = day.replace(day=1) if day.day == 15 else (day - timedelta(days=1)).replace(day=15)
+    return result + ["2026011900"]
+
+
 def _request(session, auth_key, sub, tmfc, ef, *, stream):
     params = {"nwp": NWP, "sub": sub, "tmfc": tmfc, "ef": str(ef), "authKey": auth_key}
     return session.get(BASE, params=params, timeout=(10, 300), stream=stream)
@@ -51,7 +64,7 @@ def head(session, auth_key, sub, tmfc, ef, emit):
         chunk = next(response.iter_content(HEAD_BYTES), b"")
     finally:
         response.close()
-    grib = chunk[:4] == b"GRIB"
+    grib = chunk[:4] == b"GRIB" or chunk[:4] == b"\x89HDF" or chunk[:3] == b"CDF"
     emit(json.dumps({"event": "kma_kim_probe", "request": f"head_{sub}_{tmfc}_f{ef:03}", "status": response.status_code,
                      "grib": grib, "content_length": response.headers.get("Content-Length"),
                      "content_type": response.headers.get("Content-Type"),
@@ -120,6 +133,51 @@ def inventory(path, emit, label):
     emit(json.dumps({"event": "kma_kim_grib_total", "file": label, "messages": count}))
 
 
+def netcdf_inventory(path, emit, label):
+    import h5py
+    import numpy as np
+    with h5py.File(path, "r") as data:
+        emit(json.dumps({"event": "kma_kim_nc_global", "file": label,
+                         "attrs": {key: _plain(value) for key, value in data.attrs.items()}}, default=str)[:3000])
+        axes = {}
+        for name in ("lat", "latitude", "lon", "longitude", "time", "lev", "level", "pres"):
+            if name in data and data[name].ndim == 1:
+                values = data[name][()]
+                axes[name] = values
+                emit(json.dumps({"event": "kma_kim_nc_axis", "file": label, "name": name, "size": len(values),
+                                 "first": _plain(values[:3]), "last": _plain(values[-3:])}, default=str))
+        lat = axes.get("lat", axes.get("latitude"))
+        lon = axes.get("lon", axes.get("longitude"))
+        for name, variable in data.items():
+            if not isinstance(variable, h5py.Dataset) or name in axes:
+                continue
+            attrs = {key: _plain(value) for key, value in variable.attrs.items()
+                     if key not in ("DIMENSION_LIST", "REFERENCE_LIST")}
+            record = {"event": "kma_kim_nc_var", "file": label, "name": name, "shape": list(variable.shape),
+                      "dtype": str(variable.dtype), "attrs": attrs}
+            if lat is not None and lon is not None and variable.ndim >= 2 and variable.shape[-2:] == (len(lat), len(lon)):
+                j, i = int(np.abs(lat - SEOUL[0]).argmin()), int(np.abs(lon - SEOUL[1]).argmin())
+                raw = variable[(0,) * (variable.ndim - 2) + (j, i)]
+                scale, offset = attrs.get("scale_factor", 1), attrs.get("add_offset", 0)
+                record["seoul_raw"] = _plain(raw)
+                try:
+                    record["seoul"] = round(float(raw) * float(np.ravel(scale)[0]) + float(np.ravel(offset)[0]), 3)
+                except (TypeError, ValueError):
+                    pass
+            emit(json.dumps(record, default=str)[:1500])
+
+
+def _plain(value):
+    import numpy as np
+    if isinstance(value, bytes):
+        return value.decode(errors="replace")
+    if isinstance(value, np.ndarray):
+        return value.tolist() if value.size <= 8 else f"array{list(value.shape)}"
+    if isinstance(value, np.generic):
+        return value.item()
+    return value
+
+
 def probe(session, auth_key, *, now=None, emit=print, sleep=time.sleep):
     now = now or datetime.now(timezone.utc)
     emit(json.dumps({"event": "kma_kim_probe_start", "utc": now.isoformat(timespec="seconds")}))
@@ -128,6 +186,12 @@ def probe(session, auth_key, *, now=None, emit=print, sleep=time.sleep):
         if head(session, auth_key, "unis", tmfc, 0, emit):
             published.append(tmfc)
         sleep(1)
+    if not published:
+        for tmfc in older_samples(now):
+            if head(session, auth_key, "unis", tmfc, 0, emit):
+                published.append(tmfc)
+                break
+            sleep(1)
     if not published:
         return
     newest = published[0]
@@ -140,7 +204,9 @@ def probe(session, auth_key, *, now=None, emit=print, sleep=time.sleep):
             path = os.path.join(work, f"{sub}.grb")
             if download(session, auth_key, sub, newest, 24, path, emit):
                 try:
-                    inventory(path, emit, f"{sub}_{newest}_f024")
+                    with open(path, "rb") as stream:
+                        magic = stream.read(4)
+                    (inventory if magic == b"GRIB" else netcdf_inventory)(path, emit, f"{sub}_{newest}_f024")
                 except Exception as error:
                     emit(json.dumps({"event": "kma_kim_grib_failed", "file": sub, "error": type(error).__name__,
                                      "detail": str(error)[:160]}))
