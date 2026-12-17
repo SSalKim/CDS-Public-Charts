@@ -27,9 +27,13 @@ INDEX_KEY = "manifest/index.json"
 INDEX_CACHE = "public, max-age=15"
 IMMUTABLE_CACHE = "public, max-age=31536000, immutable"
 MIN_INDEX_SECONDS = 30
-# A fresh process re-uploads every run fragment (about 55 small PUTs). One at a time that took
-# about 25 s at the start of each run and again in the final publication step, so fragments go up
-# on a few connections; the index is still written only after all of them succeeded.
+# The bucket's lifecycle rule deletes manifest/runs/ objects two days after upload, while a run whose
+# charts do not change keeps its revision for as long as it is retained (CMC: five 12-hourly cycles).
+# The index records when each listed fragment was last uploaded, and a fragment is uploaded again
+# once that is this old, so every listed fragment stays at least a day inside the rule. Before this
+# every process re-uploaded all ~55 fragments (twice per production run, ~3.6k Class A writes/day).
+FRAGMENT_REUPLOAD_SECONDS = 24 * 3600
+# Fragments go up on a few connections; the index is still written only after all of them succeeded.
 FRAGMENT_UPLOAD_WORKERS = 8
 # Rewrite an unchanged index periodically so readers can trust generated_at as a clock.
 INDEX_REFRESH_SECONDS = 300
@@ -45,7 +49,7 @@ IMAGE_NAME = re.compile(r"(aifs|gfs|aigfs|cmc|ecmwf|icon|ukmo)_(asia|hkor)_([a-z
 KEY_PATTERN = re.compile(r"manifest/(?:index|runs/[a-z]+/\d{10}\.[a-f0-9]{16})\.json\Z"
                          r"|charts/[a-z]+/\d{10}/[a-z0-9_]+\.webp\Z"
                          r"|state/(?:state|manifest)\.json\.gz\Z"
-                         r"|status/releases\.json\Z"
+                         r"|status/(?:releases|coordinator)\.json\Z"
                          r"|meteogram/(?:index|stations)\.json\Z"
                          r"|meteogram/dem\.[a-f0-9]{12}\.bin\Z"
                          r"|meteogram/grid/[a-z]+/\d{10}\.[a-f0-9]{12}\.bin\Z"
@@ -407,22 +411,44 @@ def revision(fragment):
     return hashlib.sha256(encode(fragment)).hexdigest()[:16]
 
 
-def build_index(models, revisions, counts, generated_at):
+def build_index(models, revisions, counts, generated_at, uploaded=None):
+    """``uploaded`` maps a run to the ISO time its fragment was last uploaded (readers ignore it)."""
+    uploaded = uploaded or {}
     return {"schema": SCHEMA, "pipeline_version": policy.PIPELINE_VERSION, "generated_at": generated_at,
             "images": IMAGE_STORE, "models": models,
-            "runs": {run: {"rev": revisions[run], "count": counts[run]} for run in sorted(revisions)}}
+            "runs": {run: {"rev": revisions[run], "count": counts[run],
+                           **({"uploaded": uploaded[run]} if run in uploaded else {})}
+                     for run in sorted(revisions)}}
+
+
+def _index_content(index):
+    """The part of an index that readers act on; upload times alone never force a rewrite."""
+    runs = index.get("runs") if isinstance(index.get("runs"), dict) else {}
+    return {"models": index.get("models"), "pipeline_version": index.get("pipeline_version"),
+            "runs": {run: {"rev": item.get("rev"), "count": item.get("count")}
+                     for run, item in runs.items() if isinstance(item, dict)}}
+
+
+def _parse_time(value):
+    try:
+        moment = datetime.fromisoformat(str(value))
+    except ValueError:
+        return None
+    return moment if moment.tzinfo is not None else None
 
 
 class R2Publisher:
     """Upload changed fragments, then swap the index; never raises from ``publish`` in-run."""
 
     def __init__(self, client, *, clock=time.monotonic, wall=None, emit=None,
-                 min_seconds=MIN_INDEX_SECONDS, refresh_seconds=INDEX_REFRESH_SECONDS):
+                 min_seconds=MIN_INDEX_SECONDS, refresh_seconds=INDEX_REFRESH_SECONDS,
+                 reupload_seconds=FRAGMENT_REUPLOAD_SECONDS):
         self.client, self.clock = client, clock
         self.wall = wall or (lambda: datetime.now(timezone.utc))
         self.emit = emit or (lambda item: print(json.dumps(item), flush=True))
         self.min_seconds, self.refresh_seconds = min_seconds, refresh_seconds
-        self.uploaded = set()
+        self.reupload_seconds = reupload_seconds
+        self.uploaded = {}  # fragment key -> aware datetime of its last known upload
         self.published = None
         self.last_write = None
         self.loaded = False
@@ -439,11 +465,9 @@ class R2Publisher:
     def load(self):
         """Read the live index once (one Class B read) to know what is already published.
 
-        Its fragments are not trusted to exist: the bucket's lifecycle rule deletes
-        ``manifest/runs/`` objects two days after upload, while a run whose charts do not change
-        keeps the same revision for as long as it is retained (CMC: five 12-hourly cycles). So each
-        process uploads every fragment again on its first publish, which also restores any that
-        were removed; within the process unchanged fragments are not uploaded twice.
+        A listed fragment counts as present only while the index says it was uploaded less than
+        ``reupload_seconds`` ago (the lifecycle rule removes it two days after upload). One with
+        no, an unreadable or a future upload time is uploaded again on the first publish.
         """
         payload = self.client.get(INDEX_KEY)
         self.loaded = True
@@ -452,7 +476,17 @@ class R2Publisher:
         index = json.loads(payload)
         if index.get("schema") != SCHEMA or not isinstance(index.get("runs"), dict):
             return
-        self.published = {key: index.get(key) for key in ("models", "runs", "pipeline_version")}
+        self.published = _index_content(index)
+        for run, item in index["runs"].items():
+            if not isinstance(item, dict) or not RUN_PATTERN.fullmatch(run):
+                continue
+            moment = _parse_time(item.get("uploaded"))
+            if moment is not None and re.fullmatch(r"[a-f0-9]{16}", str(item.get("rev"))):
+                self.uploaded[fragment_key(run, item["rev"])] = moment
+
+    def _fresh(self, key, now):
+        moment = self.uploaded.get(key)
+        return moment is not None and 0 <= (now - moment).total_seconds() < self.reupload_seconds
 
     def publish(self, manifest, *, force=False):
         """Return a status string; ``force`` bypasses the write coalescing window."""
@@ -467,18 +501,20 @@ class R2Publisher:
         models, fragments = split_manifest(manifest)
         revisions = {run: revision(fragment) for run, fragment in fragments.items()}
         counts = {run: len(fragment["charts"]) for run, fragment in fragments.items()}
-        candidate = build_index(models, revisions, counts, None)
-        content = {key: candidate[key] for key in ("models", "runs", "pipeline_version")}
+        content = _index_content(build_index(models, revisions, counts, None))
         # A fresh process always writes once, then only on change or the periodic clock refresh.
         if (content == self.published and self.last_write is not None
                 and now - self.last_write < self.refresh_seconds):
             self.dirty = False
             return "unchanged"
+        wall = self.wall()
         pending = [(fragment_key(run, revisions[run]), fragment) for run, fragment in fragments.items()
-                   if fragment_key(run, revisions[run]) not in self.uploaded]
-        self._upload_fragments(pending)
+                   if not self._fresh(fragment_key(run, revisions[run]), wall)]
+        self._upload_fragments(pending, wall)
         uploads = len(pending)
-        candidate["generated_at"] = self.wall().isoformat()
+        uploaded = {run: self.uploaded[fragment_key(run, rev)].isoformat(timespec="seconds")
+                    for run, rev in revisions.items()}
+        candidate = build_index(models, revisions, counts, wall.isoformat(), uploaded)
         body = encode(candidate)
         self.client.put(INDEX_KEY, body, cache_control=INDEX_CACHE)
         self.published, self.last_write, self.dirty = content, now, False
@@ -486,7 +522,7 @@ class R2Publisher:
                    "index_bytes": len(body), "r2_writes": self.client.writes, "r2_reads": self.client.reads})
         return "published"
 
-    def _upload_fragments(self, pending):
+    def _upload_fragments(self, pending, wall):
         """Upload fragments concurrently; raise the first failure once every upload has finished."""
         def upload(item):
             key, fragment = item
@@ -494,13 +530,13 @@ class R2Publisher:
             return key
         if len(pending) < 2:
             for item in pending:
-                self.uploaded.add(upload(item))
+                self.uploaded[upload(item)] = wall
             return
         failure = None
         with ThreadPoolExecutor(min(FRAGMENT_UPLOAD_WORKERS, len(pending))) as pool:
             for future in [pool.submit(upload, item) for item in pending]:
                 try:
-                    self.uploaded.add(future.result())
+                    self.uploaded[future.result()] = wall
                 except Exception as error:
                     failure = failure or error
         if failure is not None:

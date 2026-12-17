@@ -2,7 +2,7 @@ const GITHUB_API = "https://api.github.com";
 const OWNER = "SSalKim";
 const REF = "main";
 const USER_AGENT = "cds-cloudflare-scheduler";
-const SCHEDULER_VERSION = "20261208-stale-queued-v3";
+const SCHEDULER_VERSION = "20261216-silent-run-watchdog-v4";
 const ACTIVE_STATUSES = ["in_progress", "queued", "waiting", "pending", "requested"];
 // Once the production run has been going this long, one more run is dispatched to wait behind
 // it in the workflow's concurrency group, so GitHub starts it as soon as the slot frees instead
@@ -19,6 +19,16 @@ const RECENT_DISPATCH_MS = 3 * 60 * 1000;
 const STALE_UNSTARTED_MS = 2 * 60 * 60 * 1000;
 // Verified empty benchmark record; GitHub rejects both cancel APIs for this run.
 const EMPTY_QUEUED_CHART_RUN_IDS = new Set(["43883299059"]);
+// A hosted runner can be lost while its job still shows "in_progress"; GitHub then took about
+// 45 minutes to fail run 2156 (2026-12-15), and the next run waited behind it. The coordinator's
+// main loop writes its latest pass to status/coordinator.json on R2 every two minutes. A run
+// that has been going at least WATCHDOG_MIN_RUN_MS and whose own heartbeat is CANCEL_AFTER_MS
+// old is cancelled, and force-cancelled at FORCE_CANCEL_AFTER_MS, since a lost runner cannot
+// acknowledge an ordinary cancel. A run with no heartbeat of its own is never touched.
+const HEARTBEAT_URL = "https://cds.uzo1o1.party/status/coordinator.json";
+const WATCHDOG_MIN_RUN_MS = 10 * 60 * 1000;
+const CANCEL_AFTER_MS = 8 * 60 * 1000;
+const FORCE_CANCEL_AFTER_MS = 12 * 60 * 1000;
 const RETIRED_TARGETS = new Set(["gdm", "gdm-check", "dmdw"]);
 const TARGETS = {
   vtg: { repo: "CDS", workflow: "vtg.yml" },
@@ -58,7 +68,8 @@ export function createDispatcher(fetcher = fetch, now = () => Date.now()) {
         const text = await response.text();
         if (response.status >= 500 && attempt + 1 < attempts) continue;
         if (!response.ok) return { ok: false, status: response.status };
-        if (method === "POST") return { ok: response.status === 204, status: response.status };
+        // Dispatch answers 204; the cancel endpoints answer 202.
+        if (method === "POST") return { ok: response.status === 204 || response.status === 202, status: response.status };
         return { ok: true, status: response.status, data: JSON.parse(text) };
       } catch {
         if (attempt + 1 === attempts) return { ok: false, status: 0 };
@@ -67,6 +78,39 @@ export function createDispatcher(fetcher = fetch, now = () => Date.now()) {
       }
     }
     return { ok: false, status: 0 };
+  }
+
+  async function heartbeatAge(run) {
+    // The heartbeat must name this run and attempt; anything else (none yet, an older run, an
+    // unreadable file) means no action.
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 8000);
+    try {
+      const response = await fetcher(`${HEARTBEAT_URL}?cb=${now()}`, {
+        headers: { "User-Agent": USER_AGENT, "Cache-Control": "no-cache" }, signal: controller.signal });
+      if (!response.ok) return null;
+      const beat = JSON.parse(await response.text());
+      if (String(beat?.run_id) !== String(run.id) || Number(beat?.attempt) !== Number(run.run_attempt ?? 1)) return null;
+      const at = Date.parse(beat.loop_at ?? "");
+      return Number.isFinite(at) ? Math.max(0, now() - at) : null;
+    } catch {
+      return null;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async function stopSilentRun(run, env, repo) {
+    const started = Date.parse(run.run_started_at ?? "");
+    if (!Number.isFinite(started) || now() - started < WATCHDOG_MIN_RUN_MS) return null;
+    const age = await heartbeatAge(run);
+    if (age === null || age < CANCEL_AFTER_MS) return null;
+    const action = age >= FORCE_CANCEL_AFTER_MS ? "force-cancel" : "cancel";
+    const response = await githubRequest(`/repos/${OWNER}/${repo}/actions/runs/${run.id}/${action}`,
+      env.GITHUB_TOKEN, "POST");
+    return { ok: response.ok, target: "charts", skipped: true, run_id: run.id, status: response.status,
+      watchdog: action, heartbeat_age_seconds: Math.round(age / 1000),
+      reason: response.ok ? `Silent chart run: ${action} requested` : `Silent chart run: ${action} failed` };
   }
 
   async function runTarget(target, env) {
@@ -89,6 +133,10 @@ export function createDispatcher(fetcher = fetch, now = () => Date.now()) {
         const active = check.data.workflow_runs.find(run =>
           (status !== "queued" || !EMPTY_QUEUED_CHART_RUN_IDS.has(String(run.id))) &&
           (status === "in_progress" || !(now() - Date.parse(run.created_at ?? "") >= STALE_UNSTARTED_MS)));
+        if (active && status === "in_progress") {
+          const stopped = await stopSilentRun(active, env, config.repo);
+          if (stopped) return stopped;
+        }
         if (active && status === "in_progress" && !handoff) {
           // A missing or unreadable start time never counts as old.
           const started = Date.parse(active.run_started_at ?? "");

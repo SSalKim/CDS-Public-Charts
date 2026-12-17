@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 import tempfile
@@ -220,18 +220,85 @@ class PublisherTests(unittest.TestCase):
         self.assertEqual(self.publisher.publish(self.publisher.latest), "published")
         self.assertEqual(self.client.writes, before + 1, "Only the index is rewritten")
 
-    def test_a_new_process_uploads_every_fragment_once_so_none_outlives_the_lifecycle_rule(self):
+    def fresh_publisher(self, hours_later):
+        wall = datetime(2026, 11, 19, 6, tzinfo=timezone.utc) + timedelta(hours=hours_later)
+        return r2.R2Publisher(self.client, clock=self.clock, emit=self.events.append, wall=lambda: wall)
+
+    def fragment_puts(self):
+        return [key for key, _ in self.client.puts if key.startswith("manifest/runs/")]
+
+    def test_the_index_records_when_each_fragment_was_uploaded(self):
+        self.publisher.publish(manifest(*self.base))
+        self.assertEqual({item["uploaded"] for item in self.index()["runs"].values()},
+                         {"2026-11-19T06:00:00+00:00"})
+
+    def test_a_new_process_skips_fragments_uploaded_within_a_day(self):
+        self.publisher.publish(manifest(*self.base))
+        self.client.puts.clear()
+        fresh = self.fresh_publisher(23)
+        self.assertEqual(fresh.publish(manifest(*self.base)), "published")
+        self.assertEqual(self.fragment_puts(), [], "only the index is written")
+        self.assertEqual(self.client.puts[-1][0], r2.INDEX_KEY)
+        self.assertEqual({item["uploaded"] for item in self.index()["runs"].values()},
+                         {"2026-11-19T06:00:00+00:00"}, "the original upload time is kept")
+        self.assertEqual(self.events[-1]["fragments_uploaded"], 0)
+
+    def test_fragments_a_day_old_are_uploaded_again_before_the_lifecycle_rule_removes_them(self):
         self.publisher.publish(manifest(*self.base))
         runs = len(self.index()["runs"])
-        fresh = r2.R2Publisher(self.client, clock=self.clock, emit=self.events.append)
-        before = self.client.writes
+        self.client.puts.clear()
+        fresh = self.fresh_publisher(24)
         self.assertEqual(fresh.publish(manifest(*self.base)), "published")
-        self.assertEqual(self.client.writes, before + runs + 1, "every fragment, then the index")
-        self.assertEqual(self.client.puts[-1][0], r2.INDEX_KEY)
+        self.assertEqual(len(self.fragment_puts()), runs)
+        self.assertEqual({item["uploaded"] for item in self.index()["runs"].values()},
+                         {"2026-11-20T06:00:00+00:00"})
+
+    def test_a_long_running_process_reuploads_aging_fragments_on_its_refresh(self):
+        publisher = self.fresh_publisher(0)
+        publisher.publish(manifest(*self.base))
+        later = datetime(2026, 11, 20, 6, 1, tzinfo=timezone.utc)
+        publisher.wall = lambda: later
         self.clock.now += r2.INDEX_REFRESH_SECONDS
-        before = self.client.writes
-        self.assertEqual(fresh.publish(manifest(*self.base)), "published")
-        self.assertEqual(self.client.writes, before + 1, "later publishes rewrite only the index")
+        self.client.puts.clear()
+        self.assertEqual(publisher.publish(manifest(*self.base)), "published")
+        self.assertEqual(len(self.fragment_puts()), 2)
+
+    def test_an_index_without_upload_times_uploads_every_fragment(self):
+        self.publisher.publish(manifest(*self.base))
+        index = self.index()
+        for item in index["runs"].values():
+            item.pop("uploaded")
+        self.client.objects[r2.INDEX_KEY] = r2.encode(index)
+        self.client.puts.clear()
+        self.assertEqual(self.fresh_publisher(1).publish(manifest(*self.base)), "published")
+        self.assertEqual(len(self.fragment_puts()), 2)
+
+    def test_unreadable_or_future_upload_times_upload_the_fragment(self):
+        self.publisher.publish(manifest(*self.base))
+        index = self.index()
+        index["runs"]["gfs/2026111900"]["uploaded"] = "yesterday"
+        index["runs"]["gfs/2026111906"]["uploaded"] = "2026-11-19T09:00:00+00:00"
+        self.client.objects[r2.INDEX_KEY] = r2.encode(index)
+        self.client.puts.clear()
+        self.fresh_publisher(1).publish(manifest(*self.base))
+        self.assertEqual(len(self.fragment_puts()), 2)
+
+    def test_only_a_changed_run_is_uploaded_by_a_new_process(self):
+        self.publisher.publish(manifest(*self.base))
+        self.client.puts.clear()
+        changed = self.base + [row("gfs", "2026111906", 3, "gph500", "asia", "C")]
+        self.fresh_publisher(2).publish(manifest(*changed))
+        self.assertEqual([key.split(".")[0] for key in self.fragment_puts()], ["manifest/runs/gfs/2026111906"])
+        runs = self.index()["runs"]
+        self.assertEqual(runs["gfs/2026111900"]["uploaded"], "2026-11-19T06:00:00+00:00")
+        self.assertEqual(runs["gfs/2026111906"]["uploaded"], "2026-11-19T08:00:00+00:00")
+
+    def test_upload_times_alone_never_make_an_index_look_changed(self):
+        self.publisher.publish(manifest(*self.base))
+        fresh = self.fresh_publisher(1)
+        fresh.publish(manifest(*self.base))
+        self.clock.now += 31
+        self.assertEqual(fresh.publish(manifest(*self.base)), "unchanged")
 
     def test_expired_runs_leave_the_index(self):
         self.publisher.publish(manifest(*self.base))
