@@ -20,7 +20,7 @@ import time
 import requests
 
 from public_charts import r2
-from public_charts.meteogram import collector, dem, grid, kim_probe, kma_probe, stations
+from public_charts.meteogram import collector, dem, ecmwf_probe, grid, kim_probe, stations
 from public_charts.meteogram.sources import MODELS
 
 
@@ -71,7 +71,7 @@ def run_probe(args, storage):
     if not key:
         raise SystemExit("KMA_APIHUB_AUTH_KEY is not set")
     with requests.Session() as session:
-        module = kim_probe if args.command == "probe-kma-kim" else kma_probe
+        module = {"probe-kma-kim": kim_probe, "probe-kma-ecmwf": ecmwf_probe}[args.command]
         module.probe(session, key, emit=lambda line: print(line, flush=True))
     return 0
 
