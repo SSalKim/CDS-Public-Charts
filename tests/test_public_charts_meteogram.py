@@ -525,7 +525,7 @@ class KimTest(unittest.TestCase):
             def get(self, url, params, timeout):
                 raise kim.requests.ConnectionError(f"failed {url}?authKey={params['authKey']}")
         with self.assertRaises(base.SourceDeferred) as caught:
-            kim.KimFiles(Broken(), "KEY-1").get("2026121712", 0)
+            kim.KimFiles(Broken(), "KEY-1", sleep=lambda seconds: None).get("2026121712", 0)
         self.assertNotIn("KEY-1", str(caught.exception))
         self.assertIsNone(caught.exception.__cause__)
         with self.assertRaises(kim.KimError):

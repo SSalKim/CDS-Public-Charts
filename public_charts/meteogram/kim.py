@@ -25,6 +25,7 @@ NWP, SUB = "kimgr", "etc"
 SURFACE = {"temperature_2m": "t2m", "dewpoint_2m": "td2m", "wind_u_10m": "u10m", "wind_v_10m": "v10m",
            "pressure_msl": "psl"}
 MAX_BYTES = 80 * 1024 * 1024
+ATTEMPTS = 3
 
 
 class KimError(RuntimeError):
@@ -50,18 +51,25 @@ def unpack(variable):
 class KimFiles:
     """Downloads and opens one ``etc`` file per lead (kept for the next lead's run total)."""
 
-    def __init__(self, session, auth_key):
+    def __init__(self, session, auth_key, *, sleep=None):
+        import time
         self.session, self.auth_key = session, auth_key
+        self.sleep = sleep or time.sleep
         self.bytes = self.requests = 0
 
     def get(self, cycle, lead):
         if not self.auth_key:
             raise KimError("KMA_APIHUB_AUTH_KEY is not set")
         params = {"nwp": NWP, "sub": SUB, "tmfc": cycle, "ef": str(lead), "authKey": self.auth_key}
-        try:
-            response = self.session.get(BASE, params=params, timeout=(10, 120))
-        except requests.RequestException as error:
-            raise base.SourceDeferred(f"kim_{type(error).__name__}") from None
+        # APIHUB dropped connections now and then on 12-17 (Actions dry run): retry in place.
+        for attempt in range(ATTEMPTS):
+            try:
+                response = self.session.get(BASE, params=params, timeout=(10, 120))
+                break
+            except requests.RequestException as error:
+                if attempt == ATTEMPTS - 1:
+                    raise base.SourceDeferred(f"kim_{type(error).__name__}") from None
+                self.sleep(2 * (attempt + 1))
         self.requests += 1
         body = response.content
         status = response.status_code
