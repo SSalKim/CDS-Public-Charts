@@ -244,7 +244,9 @@ class Collector:
     def new_grid(self, source, model, cycle, variant):
         try:
             lat, lon, terrain, land, land_source = source.static(cycle)
-        except base.NotReady:
+        except base.NotReady as error:
+            self.emit({"event": "meteogram_waiting", "model": model, "cycle": cycle, "lead": "static",
+                       "variant": variant, "reason": str(error)[:120]})
             return None
         meta = {"land_source": land_source, "attribution": ATTRIBUTION[model], "grid_note": mg.grid_note(model, variant),
                 "tie_tolerance_m": self.tie_m, "box": BOX}
@@ -274,7 +276,10 @@ class Collector:
                 for lead, future in futures:
                     try:
                         fields = future.result()
-                    except base.NotReady:
+                    except base.NotReady as error:
+                        if not waiting:
+                            self.emit({"event": "meteogram_waiting", "model": grid.model, "cycle": grid.cycle,
+                                       "lead": lead, "reason": str(error)[:120]})
                         waiting = True
                         continue
                     except Exception as error:  # keep the leads already added; retry next run
