@@ -1,3 +1,5 @@
+import contextlib
+import io
 import json
 import struct
 import tempfile
@@ -24,10 +26,11 @@ class GridFileTest(unittest.TestCase):
         land = np.zeros_like(terrain)
         land[:, 10:] = 1
         series = grid.GridSeries("gfs", "2026121300", lat, lon, [0, 3, 6], terrain, land, meta={"attribution": "x"})
-        values = {name: np.full(terrain.shape, float(k)) for k, name in enumerate(grid.FIELD_NAMES)}
+        values = {name: np.full(terrain.shape, float(k)) for k, name in enumerate(grid.REQUIRED_NAMES)}
         values["t2m"] = np.add.outer(lat, lon * 0.01)
         series.set_lead(0, values)
-        series.set_lead(3, {**values, "precip": np.full(terrain.shape, 1.23)})
+        series.set_lead(3, {**values, "precip": np.full(terrain.shape, 1.23), "tmax": np.full(terrain.shape, 7.5),
+                            "tmin": np.full(terrain.shape, -2.25), "extreme_start": 0})
         return series
 
     def test_round_trip_keeps_values_missing_leads_and_meta(self):
@@ -36,8 +39,36 @@ class GridFileTest(unittest.TestCase):
         self.assertEqual(decoded.filled(), [0, 3])
         np.testing.assert_allclose(decoded.data[:, :2], series.data[:, :2], atol=0.051)
         self.assertTrue(np.isnan(decoded.data[:, 2]).all())
+        # tmax/tmin are optional: lead 0 has none and is still filled; lead 3 keeps its window.
+        self.assertEqual(decoded.extreme_start, [None, 0, None])
+        self.assertTrue(np.isnan(decoded.data[grid.FIELD_NAMES.index("tmax"), 0]).all())
+        self.assertAlmostEqual(float(decoded.data[grid.FIELD_NAMES.index("tmin"), 1, 0, 0]), -2.25)
         self.assertEqual(decoded.meta["attribution"], "x")
         np.testing.assert_array_equal(decoded.land, (series.land >= .5).astype(float))
+
+    def test_extremes_need_a_window_and_legacy_files_still_decode(self):
+        series = self.make()
+        values = {name: np.zeros(series.terrain.shape) for name in grid.REQUIRED_NAMES}
+        with self.assertRaises(ValueError):
+            series.set_lead(6, {**values, "tmax": values["t2m"], "tmin": values["t2m"]})
+        with self.assertRaises(ValueError):
+            series.set_lead(6, {**values, "tmax": values["t2m"], "tmin": values["t2m"], "extreme_start": 6})
+        # A file written before tmax/tmin existed: six fields, no extreme_start.
+        legacy = grid.GridSeries.decode(series.encode())
+        header = legacy.header()
+        header.update(fields=list(grid.FIELDS[:6]), point_bytes=6 * 3 * 2)
+        header.pop("extreme_start")
+        body = np.ascontiguousarray(np.stack([grid.quantize(legacy.data[f], grid.FIELDS[f]["scale"]) for f in range(6)])
+                                    .transpose(2, 3, 0, 1)).astype("<i2").tobytes()
+        text = json.dumps(header).encode()
+        start = 12 + len(text)
+        blob = grid.MAGIC + struct.pack("<I", len(text)) + text + b"\0" * ((start + 7) // 8 * 8 - start) + body
+        old = grid.GridSeries.decode(blob)
+        self.assertEqual(old.filled(), [0, 3])
+        self.assertEqual(old.extreme_start, [None, None, None])
+        self.assertTrue(np.isnan(old.data[grid.FIELD_NAMES.index("tmax")]).all())
+        np.testing.assert_allclose(old.data[:6], legacy.data[:6], atol=0.051)
+        self.assertEqual(old.meta["attribution"], "x")
 
     def test_one_point_record_is_contiguous_like_the_browser_reads_it(self):
         series = self.make()
@@ -161,11 +192,64 @@ class PlanTest(unittest.TestCase):
                  "wind_u_10m": np.array([1.0]), "wind_v_10m": np.array([-2.0]),
                  "pressure_msl": np.array([101300.0]), "precipitation": np.array([-0.01])}
         result = mg.physical(boxed)
-        self.assertEqual(list(result), list(grid.FIELD_NAMES))
+        self.assertEqual(list(result), list(grid.REQUIRED_NAMES))
         self.assertAlmostEqual(result["t2m"][0], 0.0)
         self.assertAlmostEqual(result["td2m"][0], -10.0)
         self.assertAlmostEqual(result["mslp"][0], 1013.0)
         self.assertEqual(result["precip"][0], 0.0)
+        both = {**boxed, "temperature_max_2m": np.array([280.15]), "temperature_min_2m": np.array([270.15])}
+        with self.assertRaises(ValueError):
+            mg.physical(both)
+        result = mg.physical(both, 21)
+        self.assertEqual((result["tmax"][0], result["tmin"][0], result["extreme_start"]), (7.0, -3.0, 21))
+
+    def test_extreme_window_choice(self):
+        # ECMWF at +66 h: 3 h (63-66) and 6 h (60-66); the window from the previous lead wins, else the shortest.
+        found = {"max": [(60, "mx6"), (63, "mx3")], "min": [(60, "mn6"), (63, "mn3")]}
+        self.assertEqual(mg.extreme_pair(found, 65), (63, "mx3", "mn3"))
+        self.assertEqual(mg.extreme_pair(found, 60), (60, "mx6", "mn6"))
+        # GFS buckets: only one window, longer than the interval.
+        self.assertEqual(mg.extreme_pair({"max": [(18, "a")], "min": [(18, "b")]}, 19), (18, "a", "b"))
+        # A max without the same-window min is skipped.
+        self.assertEqual(mg.extreme_pair({"max": [(63, "a"), (60, "c")], "min": [(60, "d")]}, 65), (60, "c", "d"))
+        self.assertIsNone(mg.extreme_pair({"max": [(63, "a")]}, 65))
+        self.assertIsNone(mg.extreme_pair({}, 65))
+
+    def test_ukmo_extremes_tile_the_interval(self):
+        source = mg.MeteogramSource("ukmo", None)
+        asked = []
+
+        def field(cycle, hour, token, unit, *, duration=None):
+            asked.append((hour, token))
+            value = 280.0 + hour if token.startswith("temperature_at_screen_level_max") else 270.0 - hour
+            return base.Decoded(np.full((2, 2), value), np.array([33.0, 34.0]), np.array([126.0, 127.0]), {})
+        source.ukmo_field = field
+        high, low = source.ukmo_extremes("2026121700", 57, 54)
+        self.assertEqual(asked, [(57, "temperature_at_screen_level_max-PT03H"), (57, "temperature_at_screen_level_min-PT03H")])
+        np.testing.assert_allclose((high.values[0, 0], low.values[0, 0]), (337.0, 213.0))
+        asked.clear()
+        high, low = source.ukmo_extremes("2026121700", 6, 5)
+        self.assertEqual(asked[0], (6, "temperature_at_screen_level_max-PT01H"))
+
+    def test_optional_extremes(self):
+        def absent():
+            raise base.NotReady("none")
+
+        def transient():
+            raise base.SourceDeferred("timeout")
+
+        def odd():
+            raise ValueError("2 m max/min window 0-6 h is not 3-6 h")
+        self.assertIsNone(mg.optional(absent))
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertIsNone(mg.optional(odd, "cmc", "2026121300", 6))
+        self.assertIn("meteogram_extremes_skipped", out.getvalue())
+        with self.assertRaises(base.SourceDeferred):
+            mg.optional(transient)
+        decoded = [base.Decoded(np.zeros(1), np.zeros(1), np.zeros(1), {"startStep": 3, "endStep": 6})] * 2
+        self.assertEqual(mg.window_of(decoded, 6), 3)
+        with self.assertRaises(ValueError):
+            mg.window_of(decoded, 9)
 
 
 class FakeSource:
@@ -188,7 +272,10 @@ class FakeSource:
             raise base.NotReady("not yet")
         lat, lon = axes()
         value = float(lead) + (0.5 if self.variant == "0p1" else 0.0)
-        return {name: np.full((len(lat), len(lon)), value) for name in grid.FIELD_NAMES}
+        fields = {name: np.full((len(lat), len(lon)), value) for name in grid.REQUIRED_NAMES}
+        if lead and lead % 3 == 0:
+            fields.update(tmax=fields["t2m"] + 1, tmin=fields["t2m"] - 1, extreme_start=lead - 3)
+        return fields
 
     def cleanup(self):
         self.cleaned += 1
@@ -227,6 +314,8 @@ class CollectorTest(unittest.TestCase):
         pack = collector.load_json(self.storage, entry["stations"])
         self.assertEqual(list(pack["stations"]), ["47108"])
         self.assertEqual(pack["stations"]["47108"]["t2m"][8:11], [8.0, 9.0, None])
+        self.assertEqual(pack["stations"]["47108"]["tmax"][:4], [None, None, None, 4.0])
+        self.assertEqual(pack["extreme_start"][:7], [None, None, None, 0, None, None, 3])
         self.assertEqual(pack["stations"]["47108"]["grid"]["rule"], "land_min_elevation_diff")
 
         index, _, _ = self.run_once(360)
@@ -528,7 +617,7 @@ class KimTest(unittest.TestCase):
         self.assertLessEqual(lat[0], 33.0)
         self.assertGreaterEqual(lon[-1], 132.0)
         first = source.lead("2026121712", 3)
-        self.assertEqual(list(first), list(grid.FIELD_NAMES))
+        self.assertEqual(list(first), list(grid.REQUIRED_NAMES))
         self.assertAlmostEqual(float(first["t2m"].mean()), 0.0, places=1)
         self.assertAlmostEqual(float(first["td2m"].mean()), -10.0, places=1)
         self.assertAlmostEqual(float(first["mslp"].mean()), 1020.0, places=1)
@@ -572,14 +661,24 @@ if __name__ == "__main__":
 def kma_ecmwf_file(path, lead):
     """A small GRIB1 file shaped like the APIHUB e010 Asia file (north first, tp run total in m)."""
     import eccodes as ec
+    messages = [(param, value, str(lead)) for param, value in
+                ((167, 280.0), (168, 270.0), (165, 2.0), (166, -1.0), (151, 101000.0), (228, 0.001 * lead))]
+    # 2 m max/min like the real file: 3 h windows at leads divisible by 3 (to 144 h), 6 h every 6 h.
+    if lead and lead % 3 == 0 and lead <= 144:
+        messages += [(228026, 284.0, f"{lead - 3}-{lead}"), (228027, 276.0, f"{lead - 3}-{lead}")]
+    if lead and lead % 6 == 0:
+        messages += [(121, 286.0, f"{lead - 6}-{lead}"), (122, 274.0, f"{lead - 6}-{lead}")]
     with open(path, "wb") as stream:
-        for param, value in ((167, 280.0), (168, 270.0), (165, 2.0), (166, -1.0), (151, 101000.0), (228, 0.001 * lead)):
+        for param, value, step in messages:
             handle = ec.codes_grib_new_from_samples("regular_ll_sfc_grib1")
+            if "-" in step:
+                ec.codes_set(handle, "paramId", param)
+                ec.codes_set(handle, "stepType", "max" if param in (228026, 121) else "min")
             for key, setting in (("Ni", 31), ("Nj", 21), ("latitudeOfFirstGridPointInDegrees", 40.0),
                                  ("latitudeOfLastGridPointInDegrees", 30.0), ("longitudeOfFirstGridPointInDegrees", 120.0),
                                  ("longitudeOfLastGridPointInDegrees", 135.0), ("iDirectionIncrementInDegrees", 0.5),
                                  ("jDirectionIncrementInDegrees", 0.5), ("jScansPositively", 0), ("paramId", param),
-                                 ("stepRange", str(lead))):
+                                 ("stepRange", step)):
                 ec.codes_set(handle, key, setting)
             values = np.full((21, 31), value)
             if param != 228:  # (tp keeps full packing precision)
@@ -633,8 +732,17 @@ class KmaEcmwfTest(unittest.TestCase):
             source.lead("2026121312", 96)
             self.assertEqual(files.calls, [93, 90, 96])  # 93 h was memoised
             np.testing.assert_allclose(source.lead("2026121312", 0)["precip"], 0.0)
+            # 2 m max/min: 3 h window at +93 h (previous lead 90), none at +89 h, 6 h past 144 h.
+            np.testing.assert_allclose(fields["tmax"], 284.0 - 273.15, atol=0.01)
+            np.testing.assert_allclose(fields["tmin"], 276.0 - 273.15, atol=0.01)
+            self.assertEqual(fields["extreme_start"], 90)
+            self.assertNotIn("tmax", source.lead("2026121312", 89))
+            # +96 h has both 3 h (93-96) and 6 h (90-96): the window from the previous lead (93) wins.
+            self.assertEqual(source.lead("2026121312", 96)["extreme_start"], 93)
             with self.assertRaises(base.NotReady):
                 source.lead("2026121312", 99)
+            files.ready_until = 156
+            self.assertEqual(source.lead("2026121312", 156)["extreme_start"], 150)
             # A source that never built the grid (grid loaded from R2) still boxes on the static axes.
             fresh = ecmwf_kma.KmaEcmwfSource(self.Files(work, 96), self.Static({"2026121312"}))
             self.assertEqual(fresh.lead("2026121312", 3)["t2m"].shape, fields["t2m"].shape)
@@ -729,6 +837,12 @@ class KimApiTest(unittest.TestCase):
         self.assertTrue(np.all(land == 1) and np.all(terrain == 120.0))
         fields = source.lead("2026121712", 135)
         np.testing.assert_allclose(fields["precip"], 0.5)
+        self.assertNotIn("tmax", fields)  # the fake API does not know tmax: the lead still completes
+        values.update(tmax=lambda h: 285.15, tmin=lambda h: 275.15)
+        fields = source.lead("2026121712", 134)
+        np.testing.assert_allclose(fields["tmax"], 12.0, atol=1e-4)
+        np.testing.assert_allclose(fields["tmin"], 2.0, atol=1e-4)
+        self.assertEqual(fields["extreme_start"], 133)
         np.testing.assert_allclose(fields["t2m"], 280.0 - 273.15, atol=1e-4)
         session.ready = 138
         with self.assertRaises(base.NotReady):

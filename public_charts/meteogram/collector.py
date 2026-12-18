@@ -120,7 +120,7 @@ def station_pack(grid, stations, tie_m):
                                                     for field in FIELDS}}
     return {"format": 1, "model": grid.model, "cycle": grid.cycle, "leads": grid.leads, "filled": grid.filled(),
             "fields": [{"name": field["name"], "unit": field["unit"]} for field in FIELDS],
-            "tie_tolerance_m": tie_m, "attribution": grid.meta.get("attribution"), "stations": result}
+            "extreme_start": grid.extreme_start, "tie_tolerance_m": tie_m, "attribution": grid.meta.get("attribution"), "stations": result}
 
 
 def grid_key(model, cycle, rev):

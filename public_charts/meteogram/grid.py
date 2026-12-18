@@ -31,8 +31,17 @@ FIELDS = (
     {"name": "mslp", "unit": "hPa", "scale": 0.1},
     # Accumulated over the interval that ends at this lead and starts at the previous lead.
     {"name": "precip", "unit": "mm", "scale": 0.01},
+    # 2 m maximum/minimum temperature over the window that ends at this lead and starts at the
+    # header's ``extreme_start`` hour for this lead (the source's own window, 12-18). Optional: a
+    # lead without them (lead 0, a source window that does not end there, AIFS/AIGFS) is complete.
+    {"name": "tmax", "unit": "degC", "scale": 0.01, "optional": True},
+    {"name": "tmin", "unit": "degC", "scale": 0.01, "optional": True},
 )
 FIELD_NAMES = tuple(field["name"] for field in FIELDS)
+REQUIRED = tuple(index for index, field in enumerate(FIELDS) if not field.get("optional"))
+REQUIRED_NAMES = tuple(FIELDS[index]["name"] for index in REQUIRED)
+# Files written before 12-18 hold only these; they decode with the optional fields missing.
+LEGACY_FIELD_NAMES = FIELD_NAMES[:6]
 # Candidates whose elevation difference is within this of the smallest count as equal and the
 # nearer one wins, so a far point cannot win by a few metres (user rule 12-13, option (b)).
 # The collector may override it with METEOGRAM_TIE_M; the value used is written to each header.
@@ -114,7 +123,8 @@ def dequantize(values, scale):
 class GridSeries:
     """One model cycle: static terrain/land and data[field, lead, lat, lon] in physical units (NaN = missing)."""
 
-    def __init__(self, model, cycle, latitude, longitude, leads, terrain, land, *, data=None, meta=None):
+    def __init__(self, model, cycle, latitude, longitude, leads, terrain, land, *, data=None, meta=None,
+                 extreme_start=None):
         self.model, self.cycle = model, cycle
         self.latitude = np.asarray(latitude, dtype=np.float64)
         self.longitude = np.asarray(longitude, dtype=np.float64)
@@ -126,19 +136,32 @@ class GridSeries:
         if self.data.shape != shape:
             raise ValueError("Grid data shape does not match its axes")
         self.meta = dict(meta or {})
+        self.extreme_start = [None] * len(self.leads) if extreme_start is None else list(extreme_start)
+        if len(self.extreme_start) != len(self.leads):
+            raise ValueError("extreme_start does not match the leads")
 
     def filled(self):
-        """Leads whose every field holds data."""
-        complete = np.isfinite(self.data).all(axis=(0, 2, 3))
+        """Leads whose every required field holds data (tmax/tmin are optional)."""
+        complete = np.isfinite(self.data[list(REQUIRED)]).all(axis=(0, 2, 3))
         return [lead for lead, done in zip(self.leads, complete) if done]
 
     def set_lead(self, lead, fields):
+        """``fields``: every required field, optionally tmax/tmin with ``extreme_start`` (hour)."""
         k = self.leads.index(lead)
-        for f, name in enumerate(FIELD_NAMES):
+        start = fields.get("extreme_start")
+        has_extremes = "tmax" in fields and np.isfinite(np.asarray(fields["tmax"], dtype=np.float64)).any()
+        if has_extremes and (start is None or not 0 <= int(start) < lead):
+            raise ValueError(f"tmax/tmin at +{lead}h need a window start before the lead")
+        for f, field in enumerate(FIELDS):
+            name = field["name"]
+            if name not in fields and field.get("optional"):
+                self.data[f, k] = np.nan
+                continue
             values = np.asarray(fields[name], dtype=np.float64)
             if values.shape != self.data.shape[2:]:
                 raise ValueError(f"{name} does not match the grid")
             self.data[f, k] = values
+        self.extreme_start[k] = int(start) if has_extremes else None
 
     def series(self, j, i):
         return {name: self.data[f, :, j, i] for f, name in enumerate(FIELD_NAMES)}
@@ -152,7 +175,8 @@ class GridSeries:
                 "point_bytes": len(FIELDS) * len(self.leads) * 2,
                 "terrain": [int(round(v)) for v in self.terrain.ravel()],
                 "land": [1 if v >= LAND_THRESHOLD else 0 for v in self.land.ravel()],
-                "land_threshold": LAND_THRESHOLD, "tie_tolerance_m": TIE_TOLERANCE_M, **self.meta}
+                "land_threshold": LAND_THRESHOLD, "tie_tolerance_m": TIE_TOLERANCE_M,
+                "extreme_start": self.extreme_start, **self.meta}
         # self.meta may override tie_tolerance_m with the collector's configured value.
 
     def encode(self):
@@ -174,14 +198,17 @@ class GridSeries:
             raise ValueError("Unsupported meteogram grid format")
         offset = (12 + length + 7) // 8 * 8
         ny, nx, nl = len(header["lat"]), len(header["lon"]), len(header["leads"])
-        raw = np.frombuffer(blob, dtype="<i2", offset=offset, count=ny * nx * len(FIELDS) * nl)
-        raw = raw.reshape(ny, nx, len(FIELDS), nl).transpose(2, 3, 0, 1)
-        names = [field["name"] for field in header["fields"]]
-        if tuple(names) != FIELD_NAMES:
+        stored = header["fields"]
+        names = tuple(field["name"] for field in stored)
+        if names not in (FIELD_NAMES, LEGACY_FIELD_NAMES):
             raise ValueError("Meteogram grid fields changed")
-        data = np.stack([dequantize(raw[f], field["scale"]) for f, field in enumerate(FIELDS)])
+        raw = np.frombuffer(blob, dtype="<i2", offset=offset, count=ny * nx * len(stored) * nl)
+        raw = raw.reshape(ny, nx, len(stored), nl).transpose(2, 3, 0, 1)
+        data = np.full((len(FIELDS), nl, ny, nx), np.nan)
+        for f, field in enumerate(stored):
+            data[f] = dequantize(raw[f], field["scale"])
         static = {"format", "model", "cycle", "lat", "lon", "leads", "filled", "fields", "missing", "layout",
-                  "point_bytes", "terrain", "land", "land_threshold"}
+                  "point_bytes", "terrain", "land", "land_threshold", "extreme_start"}
         return cls(header["model"], header["cycle"], header["lat"], header["lon"], header["leads"],
-                   header["terrain"], header["land"], data=data,
+                   header["terrain"], header["land"], data=data, extreme_start=header.get("extreme_start"),
                    meta={key: value for key, value in header.items() if key not in static})

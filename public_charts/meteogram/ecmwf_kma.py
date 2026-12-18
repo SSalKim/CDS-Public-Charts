@@ -13,6 +13,10 @@ this cycle or, if that is not out yet, of an earlier cycle (both are invariant).
 Every lead's boxed fields are memoised per (cycle, lead) under a per-key lock, so the collector's
 parallel workers never download a file twice (the next lead needs this lead's run total).
 
+2 m max/min temperature (user 12-18): the file's ``mx2t3``/``mn2t3`` (3 h, at leads divisible by 3 to
+144 h) and ``mx2t6``/``mn2t6`` (6 h, every 6 h to 360 h), checked 12-18 on h063/h066/h360. The window
+starting at the previous lead wins, else the shortest; GRIB step ranges give the window.
+
 The key never reaches a log: no raise_for_status, and request errors are re-raised without the URL.
 """
 from datetime import datetime, timedelta
@@ -98,18 +102,30 @@ class KmaEcmwfFiles:
                 self.sleep(5 * (attempt + 1))
 
 
-def decode(path, lead):
-    """{source key: Decoded} for ``SHORT_NAMES`` with ascending axes."""
+def decode(path, lead, previous=None):
+    """{source key: Decoded} for ``SHORT_NAMES`` with ascending axes, plus ``temperature_max_2m`` and
+    ``temperature_min_2m`` (metadata ``startStep``) when the file has a max/min pair ending at ``lead``."""
     import eccodes as ec
-    fields = {}
+    from .sources import ECMWF_EXTREME, extreme_pair
+    fields, extremes = {}, {}
     with open(path, "rb") as stream:
         while True:
             handle = ec.codes_grib_new_from_file(stream)
             if handle is None:
                 break
             try:
-                key = SHORT_NAMES.get(ec.codes_get(handle, "shortName"))
-                if key is None or key in fields:
+                short = ec.codes_get(handle, "shortName")
+                key = SHORT_NAMES.get(short)
+                match = ECMWF_EXTREME.fullmatch(short)
+                if match and ec.codes_get(handle, "endStep") == lead:
+                    kind = "max" if match[1] == "mx2t" else "min"
+                    start = int(ec.codes_get(handle, "startStep"))
+                    key = f"{kind}:{start}"
+                    if 0 <= start < lead and key not in extremes:
+                        extremes[key] = (kind, start)
+                    else:
+                        continue
+                elif key is None or key in fields:
                     continue
                 if ec.codes_get(handle, "endStep") != lead:
                     raise KmaEcmwfError(f"KMA ECMWF message is for +{ec.codes_get(handle, 'endStep')}h, not +{lead}h")
@@ -128,6 +144,14 @@ def decode(path, lead):
     missing = set(SHORT_NAMES.values()) - set(fields)
     if missing:
         raise KmaEcmwfError(f"KMA ECMWF file lacks {sorted(missing)}")
+    found = {}
+    for key, (kind, start) in extremes.items():
+        found.setdefault(kind, []).append((start, fields.pop(key)))
+    pair = extreme_pair(found, previous)
+    if pair is not None:
+        start, high, low = pair
+        fields["temperature_max_2m"] = base.Decoded(high.values, high.latitude, high.longitude, {"startStep": start})
+        fields["temperature_min_2m"] = base.Decoded(low.values, low.latitude, low.longitude, {"startStep": start})
     return fields
 
 
@@ -151,6 +175,7 @@ class KmaEcmwfSource:
     def __init__(self, files, static_source):
         self.files, self.static_source = files, static_source
         self._boxed, self._locks, self._guard = {}, {}, threading.Lock()
+        self._starts = {}
         self._axes = None
 
     def static(self, cycle):
@@ -179,9 +204,10 @@ class KmaEcmwfSource:
             lock = self._locks.setdefault((cycle, lead), threading.Lock())
         with lock:
             if (cycle, lead) not in self._boxed:
+                from .sources import previous_lead
                 path = self.files.get(cycle, lead)
                 try:
-                    fields = decode(path, lead)
+                    fields = decode(path, lead, previous_lead("ecmwf", cycle, lead))
                 finally:
                     os.unlink(path)
                 # Pick the static grid's rows/columns by value (0.01 deg): the two files' axes differ
@@ -190,6 +216,8 @@ class KmaEcmwfSource:
                 rows, columns = _match(reference.latitude, lat_box), _match(reference.longitude, lon_box)
                 self._boxed[cycle, lead] = {key: np.asarray(field.values, dtype=np.float64)[np.ix_(rows, columns)]
                                             for key, field in fields.items()}
+                if "temperature_max_2m" in fields:
+                    self._starts[cycle, lead] = fields["temperature_max_2m"].metadata["startStep"]
             return self._boxed[cycle, lead]
 
     def lead(self, cycle, lead):
@@ -202,4 +230,4 @@ class KmaEcmwfSource:
         else:
             rain = (total - self.boxed(cycle, previous)["total_precipitation"]) * 1000.0
         fields["precipitation"] = np.maximum(rain, 0.0)
-        return physical(fields)
+        return physical(fields, self._starts.get((cycle, lead)))
