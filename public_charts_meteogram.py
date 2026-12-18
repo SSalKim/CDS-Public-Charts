@@ -4,6 +4,7 @@
   python public_charts_meteogram.py stations [--dry-run --out DIR]    (needs KMA_APIHUB_AUTH_KEY)
   python public_charts_meteogram.py dem      [--dry-run --out DIR]
   python public_charts_meteogram.py probe-kma-ecmwf                 (needs KMA_APIHUB_AUTH_KEY; prints only)
+  python public_charts_meteogram.py probe-kma-kim                   (needs KMA_APIHUB_AUTH_KEY; prints only)
   python public_charts_meteogram.py watch-kma-ecmwf --minutes 200   (needs KMA_APIHUB_AUTH_KEY; times arrivals of today's 00/12Z run)
 
 Without --dry-run objects go to the R2 bucket named by PUBLIC_CHARTS_R2_* (the chart bucket);
@@ -20,7 +21,7 @@ import time
 import requests
 
 from public_charts import r2
-from public_charts.meteogram import collector, dem, grid, kma_probe, stations
+from public_charts.meteogram import collector, dem, ecmwf_probe, grid, kim_api_probe, kma_probe, stations
 from public_charts.meteogram.sources import MODELS
 
 
@@ -71,7 +72,8 @@ def run_probe(args, storage):
     if not key:
         raise SystemExit("KMA_APIHUB_AUTH_KEY is not set")
     with requests.Session() as session:
-        kma_probe.probe(session, key, emit=lambda line: print(line, flush=True))
+        module = {"probe-kma-kim": kim_api_probe, "probe-kma-ecmwf": ecmwf_probe}[args.command]
+        module.probe(session, key, emit=lambda line: print(line, flush=True))
     return 0
 
 
@@ -90,7 +92,8 @@ def run_dem(args, storage):
         blob, header = dem.build(dem.http_tile_reader(session))
     rev = hashlib.sha256(blob).hexdigest()[:12]
     key = f"{collector.PREFIX}dem.{rev}.bin"
-    storage.put(key, blob, cache_control=collector.IMMUTABLE, content_type="application/octet-stream")
+    storage.put(key, blob, cache_control=collector.IMMUTABLE, content_type="application/octet-stream",
+                max_bytes=dem.MAX_BYTES)
     index = collector.load_json(storage, collector.INDEX_KEY) or {"format": 1, "models": {}}
     old = (index.get("dem") or {}).get("key")
     index["dem"] = {"key": key, "bytes": len(blob), "nlat": header["nlat"], "nlon": header["nlon"],
@@ -105,7 +108,7 @@ def run_dem(args, storage):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("command", choices=("collect", "stations", "dem", "probe-kma-ecmwf", "watch-kma-ecmwf"))
+    parser.add_argument("command", choices=("collect", "stations", "dem", "probe-kma-ecmwf", "probe-kma-kim", "watch-kma-ecmwf"))
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--out", default="meteogram-out")
     parser.add_argument("--work", default=os.environ.get("RUNNER_TEMP", "/tmp") + "/meteogram-work")
@@ -113,7 +116,7 @@ def main(argv=None):
     parser.add_argument("--minutes", type=float, default=20.0, help="collection time budget")
     parser.add_argument("--workers", type=int, default=collector.WORKERS)
     args = parser.parse_args(argv)
-    if args.command == "probe-kma-ecmwf":
+    if args.command.startswith("probe-kma-"):
         return run_probe(args, None)
     if args.command == "watch-kma-ecmwf":
         return run_watch(args)

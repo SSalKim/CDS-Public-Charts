@@ -10,12 +10,13 @@ does not deploy the Worker or change its Cron Triggers.
 2. Keep its existing `GITHUB_TOKEN` secret. The token must have Actions read/write
    access to both `SSalKim/CDS` and `SSalKim/CDS-Public-Charts`. For a fine-grained
    token, add the new repository to its selected-repository list.
-3. Under Settings / Trigger Events / Cron Triggers, keep only these two schedules:
+3. Under Settings / Trigger Events / Cron Triggers, keep only these three schedules:
 
 | Target | Cron (UTC) | GitHub workflow |
 | --- | --- | --- |
 | Public charts | `*/1 * * * *` | `SSalKim/CDS-Public-Charts`, `public_charts.yml` |
 | Existing VTG | `9,19,29,39,49,59 * * * *` | `SSalKim/CDS`, `vtg.yml` |
+| Meteogram collect | `4,14,24,34,44,54 * * * *` | `SSalKim/CDS-Public-Charts`, `meteogram.yml` (`command=collect`, `dry_run=false`; skipped while any meteogram run is unfinished) |
 
 Replace the previous chart trigger `3,13,23,33,43,53 * * * *` with the every-minute
 trigger; do not leave both installed. Deploy the new code before changing the

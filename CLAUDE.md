@@ -8,7 +8,8 @@
 - **뷰어**: SSalKim/CDS. Pages는 `pages.yml`/`pages_deploy.py`로 배포되며, `?v=`는 배포 때 해시로 바뀐다.
 - **도메인**: 뷰어는 `cds3.uzo1o1.party`, R2 이미지는 `cds.uzo1o1.party`(버킷 cds-public-charts). cds4와 github.io는 12월 중순까지 레거시로 유지한다.
 - **스케줄러**: Cloudflare Worker(`cloudflare/worker.js`)가 1분마다 생산 런을 dispatch한다. **GitHub push로는 배포되지 않는다.** 사용자가 대시보드에 코드를 붙여 넣어 배포한다.
-- **Meteogram**: `meteogram.yml`(GitHub 호스팅, 수동 dispatch, `dry_run` 기본 true, 명령 collect/stations/dem/probe-kma-ecmwf)이 R2 `meteogram/`에 쓴다. 생산 런과 분리되어 있다. 결정 사항은 8장.
+- **Meteogram**: `meteogram.yml`(GitHub 호스팅, 수동 dispatch, `dry_run` 기본 true, 명령 collect/stations/dem/probe-kma-ecmwf/probe-kma-kim)이 R2 `meteogram/`에 쓴다. 생산 런과 분리되어 있다. 결정 사항은 8장.
+- **검증**: `verify.yml`(GitHub 호스팅, 수동 dispatch, `dry_run` 기본 true, 명령 run/probe-kma-obs)이 R2 `verify/`에 쓴다. 지상 예보는 Meteogram 지점 묶음을 그대로 쓴다. 뷰어는 CDS `verify.html`. 결정 사항은 9장.
 - **현재 운영 변수**: R2_IMAGES/STATE=only, R2_MODE=required, WORKERS=4, HOSTED_HELPER=true, 보조 모델 `aifs,ukmo,gfs,cmc,aigfs`, 노트북 헬퍼(DUAL_COMPUTE)=false.
 
 ## 2. 소통 규칙
@@ -57,8 +58,13 @@
 | 12-06 | wnd 기상청 스타일(#64~#70, #72). 화살표 수렴점 멈춤 긴급수정(#71). 뷰어 3.7 |
 | 12-07~08 | R2 상태 행 누적으로 예산 차단 긴급수정(#73). 좀비 queued 런으로 스케줄러 정지 긴급수정(#74) |
 | 12-13 | Meteogram 1단계: ECMWF·AIFS·GFS·CMC 한반도 격자 시계열 수집기, 지점 묶음, DEM, `meteogram.yml` |
+| 12-13 | Meteogram 2단계: ICON·UKMO·AIGFS 수집기, ECMWF 0.25°→0.1° 교체, KIM 탐색 명령 `probe-kma-kim` |
+| 12-17 | Meteogram KIM 수집기: APIHUB `kimgr` `sub=etc` NetCDF(1/12°), 탐색은 Actions에서 |
+| 12-18 | Meteogram ECMWF 00/12Z를 APIHUB e010 아시아 0.1°로 전환, 모든 모델을 원래 최소 시간 간격으로 수집, KIM은 APIHUB 영역 자르기 API로 1시간 |
 | 12-14 | 자원 절감: R2 manifest 조각은 index의 `uploaded` 기준 하루 1회만 재업로드(Class A 약 -13%). Actions 캐시는 런마다 이전 checkpoint·input 캐시를 지우고, checkpoint는 모델별 최신 3사이클만 보관(약 2 GB → 축소) |
 | 12-14 | 신규 산출물 `anltpw`(가강수량·MSLP·500 hPa 바람), `anlsfc`(지상 T-Td·Td·10 m 바람), KIM 스타일. 2026121418 사이클부터 전 모델, 리드의 마지막에 게시. PW는 GFS·IFS·ICON 원본, AIFS·CMC·UKMO·AIGFS는 q 8층 적분(IFS tcwv 대비 MAE 약 0.7 mm). AIGFS 이슬점은 RH 추정(NOMADS에 2 m DPT 없음, 하한 5%) |
+| 12-13 | Meteogram 3단계: 뷰어 `meteogram.html`(CDS #40), SVG 그래프, 지점 묶음·위경도 Range 읽기, `?sample=1` 샘플 모드 |
+| 12-18 | 수치모델 검증 1단계: `public_charts/verify/`(ASOS·존데 관측 파서, 상층 상자 추출, 점수 합계, 요약), `verify.yml`, Meteogram 지점표를 ASOS 전체로 확장(`panel:false`). 뷰어 `verify.html`(범프 차트·누적 점수표·리드 곡선, `?sample=1`) |
 
 ## 7. 앞으로 할 일
 기준: 실제 런, 비밀값, 브라우저 확인이 필요하면 **로컬**, 코드와 테스트로 끝나면 **클라우드**. 항목이 끝나면 그 PR에서 이 목록을 고친다.
@@ -74,12 +80,22 @@
 5. **12월 중순 도메인 정리** (사용자가 진행): cds4 커스텀 도메인 제거, R2 CORS와 Worker `ALLOWED_ORIGINS`에서 github.io 제거, `LEGACY_PUBLIC_BASES`에서 cds4 제거.
 6. **Meteogram 첫 실행** (변수·Worker 변경은 승인 필요):
    - `stations`를 dry_run으로 돌려 78개 지점 좌표·고도와 `missing` 목록을 확인한 뒤 실제로 올린다.
-   - `dem`을 한 번 올린다(약 14 MB).
+   - `dem`을 한 번 올린다(GLO-30, 약 1.1 GB).
    - `collect`를 dry_run으로 돌려 CMC 육지 마스크 파일 이름(`land_source`가 `gfs LAND nearest`면 대체됨)을 확인한 뒤 실제로 돌린다.
-   - APIHUB ECMWF 측정: `gh workflow run meteogram.yml --ref <브랜치> -f command=probe-kma-ecmwf`로 러너에서 다운로드 속도, Range 지원, 리드별 공개 시각(Last-Modified)을 잰다. 결과를 보고 00/12Z 입력 전환을 구현한다(8장).
-   - Worker에 10~15분 간격 meteogram dispatch 대상을 추가하고 배포한다. R2 CORS가 뷰어 출처의 `Range` 요청 헤더를 허용하는지 확인한다.
+   - 2단계 모델(`icon,ukmo,aigfs`)도 dry_run으로 한 번 돌린다. ICON은 클라우드에서 DWD에 접속할 수 없어 실제 자료로 확인하지 못했다. `land_source`가 `icon FR_LAND`인지, 런 시간이 20분 예산 안인지 본다.
+   - ECMWF 00/12Z는 APIHUB에서 리드당 약 60초가 걸려(1시간 간격 144리드) 한 사이클을 채우는 데 여러 런이 든다. 첫 실제 런에서 사이클당 런 수와 다른 모델 지연을 확인한다. collect에 ecmwf나 kim이 있으면 `KMA_APIHUB_AUTH_KEY`가 필요하다.
+   - Worker `20261218-meteogram-v5`를 배포하고 Cron Trigger `4,14,24,34,44,54 * * * *`를 추가한다(meteogram collect, 미완료 런이 있으면 건너뜀). R2 CORS는 `AllowedHeaders: ["*"]`라 Range가 이미 허용된다(12-18 확인).
+   - 실제 자료가 올라가면 뷰어 `meteogram.html`에서 지점과 위경도(예: `?lat=37.6&lon=128.6`)를 열어 확인한다. Range 요청이 CORS로 막히면 위경도 지점만 실패하고 지점 목록은 보인다.
 
 7. **anltpw·anlsfc 첫 실행 확인 (2026121418 사이클)**: 모델별 4장(asia·hkor)이 리드 마지막에 올라오는지, 뷰어에 메뉴가 보이는지 확인한다. UKMO는 이 두 산출물에 리드당 입력 약 +190 MB, 약 +80 초가 더 들므로 UKMO 리드 지연을 함께 본다.
+
+8. **검증 첫 실행** (변수·예약 변경은 승인 필요):
+   - `probe-kma-obs`로 두 관측 응답을 본다. ASOS(`kma_sfctm2`): 열 순서가 문서 순서(TM STN WD WS … PA PS … TA TD HM PV RN)와 같은지, WD 단위 행이 `16`인지, RN이 1시간 강수인지, 무강수 표지가 -9인지. 존데(`upp_raw_down`): 텍스트인지, 열 이름(STN, TM, PA, GH, TA, TD/HM, WD, WS, LAT, LON)과 시각이 UTC인지, 고정 지점 목록. 다르면 `verify/obs.py`를 고친다(클라우드로 넘겨도 된다).
+   - `probe-kma-kim-upper`로 KIM `data=P` 응답의 차원과 기압축 이름(hPa/Pa)을 본다. 한 번에 한 층만 주거나 기압축 이름이 `LEVEL_NAMES`에 없으면 `verify/upper.py`를 고친다.
+   - Meteogram `stations`를 한 번 다시 돌려 ASOS 전체가 `stations.json`에 들어가게 한다(이후 묶음부터 전 지점 포함).
+   - `run`을 dry_run으로 돌린다(R2는 읽기만 한다). 상층 추출 시간, 묶음 크기(ECMWF 0.1°가 가장 큼), 점수 파일을 확인한 뒤 실제로 돌린다.
+   - 예약 방식(GitHub cron 또는 Worker dispatch, 하루 약 4회)을 정한다. 상층은 ICON·CMC 원본이 하루 안에 지워지므로 사이클 뒤 36시간 안에 최소 2번은 돌아야 한다.
+   - 결과가 쌓이면 뷰어 `verify.html`에서 확인하고, 고도차 제외 기준(`VERIFY_MAX_DZ_M`, 기본 300 m)을 조정할지 본다.
 
 ### 클라우드 프로젝트
 1. **듀얼 러너 구현**: 변수로 켜고 끄며, 기본값은 꺼짐.
@@ -93,16 +109,32 @@
    - 등온선·등고선 라벨 간격을 층후 라벨 수준으로 좁히기.
    - 성능: wnd가 #65/#69 이후 약 3배 느리다(GFS Asia 2.3→7.3 s, ICON 4~5→14 s). `STREAM_REGRID_FACTOR`/`STREAM_STEP_SCALE`과 화살표 배치부터 프로파일링한다. 한반도 유선을 촘촘히 하면 더 느려지므로 함께 맞춘다.
 3. **겨울 산출물 후속** (각각 승인 필요, 낮은 우선순위): GFS 눈을 KMA 규칙으로 산출, 0.25 mm/3h 표시 하한, 6시간 리드 검증.
-4. **Meteogram 2단계**: UKMO(10 m 바람 추가)·ICON·AIGFS(추정 이슬점)·KIM 수집. ECMWF는 0.25°를 먼저 올리고 0.1°(`ifs/0p1`, sfc 파일)가 나오면 같은 사이클을 교체한다(8장).
-5. **Meteogram 3단계 (뷰어 SSalKim/CDS)**: `meteogram.html/js`, SVG 그래프, 지점·위경도 선택. 격자 선택 규칙은 `public_charts/meteogram/grid.py`의 `select_point`와 똑같이 구현한다.
+4. **Meteogram 후속**: 2단계 모델과 KIM은 끝났다(8장).
+   - 뷰어(CDS #40 후속): index 사이클 항목의 `grid_note`·`variant`로 출처(ECMWF 00/12Z APIHUB 0.1°, 06/18Z open data 0.1°)를 표시하고, `estimated`(AIGFS `td2m`)는 점선과 "추정"으로 그린다.
+5. **Meteogram 뷰어 후속 (CDS, 낮은 우선순위)**: 지도 클릭으로 위경도 선택, 관측값 겹치기(보류 중), 다중모델 평균·범위.
+6. **검증 후속**: 전운량, 지점별 BIAS 지도(월별 지점 합계), Meteogram에 관측값 겹치기(`verify/obs/asos` 재사용)와 지점별 최근 BIAS 표시.
 
 ## 8. Meteogram 결정 사항 (12-13)
 - 영역 33.0~38.7N, 124.5~132.0E. 모델마다 공개 자료 중 가장 촘촘한 원래 격자를 그대로 자른다. GFS는 sflux 가우시안(약 0.117°)이고, 해면기압만 pgrb2 0.25°를 이중선형 보간한다.
 - 범위 360h(짧은 모델은 자기 최대 리드까지), 모델이 내는 사이클 전부, 관측값은 보류. 강수는 직전 리드부터의 구간값이다.
 - 격자 선택(기상청 지점 기준): 둘러싼 4개 격자 중 육지만 후보로 두고, 최소 고도차에서 50 m(`METEOGRAM_TIE_M`) 안이면 같다고 보아 가장 가까운 격자를 고른다. 모두 바다면 가장 가까운 격자. 기본 표출에 고도 보정은 하지 않는다.
-- 기본 지점은 모델·사이클별 지점 묶음 JSON 1개(R2 쓰기 절약). 사용자 위경도는 브라우저가 격자 파일을 Range로 읽고, 고도는 DEM(Copernicus GLO-90, 9″ 평균)에서 읽는다.
+- 기본 지점은 모델·사이클별 지점 묶음 JSON 1개(R2 쓰기 절약). 사용자 위경도는 브라우저가 격자 파일을 Range로 읽고, 고도는 DEM(Copernicus GLO-30, 1″ 표본 그대로, 약 30 m, 파일 약 1.1 GB, 12-18 사용자)에서 읽는다.
 - KMA APIHUB ECMWF 사용은 사이트가 내부 운영(비공개) 목적이라 괜찮다고 사용자가 판단했다(12-13).
-- APIHUB ECMWF 탐색 결과(12-13): 우리 키는 일반사용자용이라 `apihub.kma.go.kr`은 403("일반사용자용 도메인"), `apihub-pub.kma.go.kr`은 파일 목록(eaph `e010_v025_hfp_asia` 0~240h 1시간 등)만 주고 헤더·필드·지점값은 모두 "file is not exist"다. 목록은 실제 파일이 아니라 이름 틀로 보인다. 활용신청(기관 권한)이 없으면 쓸 수 없다.
-- ECMWF 오픈 데이터 0.1°가 2026-10-20부터 공개된다(`ecmwf-forecasts` S3의 `{date}/{hh}z/ifs/0p1/oper/`, 리드마다 `-sfc`/`-pl` 파일). 0.25°보다 약 2시간 늦고, 리드 간격과 지상 요소는 0.25°와 같다. Meteogram ECMWF는 0.25°를 먼저 올리고 약 2시간 뒤 0.1° sfc가 나오면 같은 사이클을 새 rev로 교체하며, 화면에 해상도를 표시한다(사용자 결정 12-13, 2단계). S3 미러는 사이클 전 리드를 한꺼번에 올린다(12-13 00Z: 0.25° 07:34Z, 0.1° 09:34Z).
-- **APIHUB ECMWF (12-18 재확인, 사용자 결정)**: 실제 파일은 `apihub-pub.../typ06/url/nwp_file_down.php?file=/ARCV/GRIB/MODL/ECMW/T127/{YYYYMM}/{DDHH}/{stem}_h{lead:03}.{cycle}00.gb1`에 있다(12-13의 목록 API는 옛 경로). stem은 `e010_v025_hfp_asia`(0.1°, 20~55N·95~155E), `e025_v025_hfp_nhem`(0.25°, 0~90N), ext(`..._hfp_ext_...gb2`: ptype·MUCAPE·K지수·운저·낙뢰). 00/12Z만 있고 리드는 0~90h 1시간, ~144h 3시간, ~360h 6시간. 값은 오픈 데이터 같은 해상도와 압축 오차 수준으로 같다(12Z +66h·+360h 확인). 기압면 25개, 비습·지형고도 없음(RH에서 계산, 지형은 오픈 데이터). 사용자가 APIHUB가 먼저 공개된다고 보고 **00/12Z ECMWF 입력을 APIHUB로 바꾸기로 했다. 범위는 그대로**(0~240h는 기상청 이미지, 252~360h 직접), **06/18Z는 오픈 데이터 유지**. asia는 nhem 0.25(영역 충분), hkor는 asia 0.1. 파일을 통째로 받아야 해서 리드당 약 240 MB이므로 구현 전에 러너 속도를 잰다. URL에 authKey가 있으므로 소스 기록(metadata `sources`)에 URL을 남기지 않는다.
+- 2단계(12-13): ICON은 공개 위경도 격자가 없어 차트와 같은 방식(4점 역거리)으로 0.125°에 재격자화하되 한반도 주변만 한다. UKMO는 ASDI NetCDF 원격자(이슬점·10 m 바람 직접 제공). AIGFS 이슬점은 차트 파이프라인의 1000/925/850 hPa 습도 추정이며 index·헤더에 `estimated: ["td2m"]`로 표시한다. AIGFS 지형·육지는 같은 사이클 GFS 0.25°. UKMO는 육지 마스크가 없어 GFS LAND 최근접으로 대체하고, ICON은 FR_LAND를 먼저 시도한다.
+- ECMWF 소스(12-18): 00/12Z는 APIHUB `e010_v025_hfp_asia_h{HHH}.{tmfc}00.gb1`(0.1°, 95~155E·20~55N, GRIB1, 리드당 약 68 MB·약 60초, Range 없음)에서 받는다(`ecmwf_kma.py`, variant `kma0p1`, 교체 없음). 강수 `tp`는 0시부터의 누적(m)이라 직전 리드와 차분한다. 이 파일에는 lsm·지형이 없어 같은 사이클(없으면 6시간씩 이전 사이클)의 open data 0.1° sfc에서 읽는다. 06/18Z는 APIHUB에 없어 open data 0.1°를 기다린다(아래).
+- 시간 간격(12-18, 사용자): 모델마다 원래 내는 가장 촘촘한 간격으로 모은다. ECMWF 00/12 1h→90, 3h→144, 6h→360 / 06/18 3h→144. GFS 1h→120, 3h→360. ICON 1h→78, 3h→180(06/18은 120). UKMO 1h→54, 3h→144, 6h→168(06/18은 69). CMC 3h→240. AIFS·AIGFS 6h→360. KIM 1h→135, 3h→288(06/18은 1h→87).
+- KIM 1시간(12-18): 사용자가 활용신청한 APIHUB 영역 자르기 API `apihub-pub.kma.go.kr/api/typ06/url/nwp_nc_vars_down.php`(group=KIMG, data=U, vars 1개, hf 1개, lon1/lat1/lon2/lat2, dataType=NC)로 수집한다(`kim_api.py`). 서버가 전구 1시간 파일에서 박스만 잘라 준다(91×68, 약 33 kB, 0.5~2초, 다섯 번에 한 번꼴로 약 50초 뒤 504 → 재시도). `apihub.kma.go.kr`은 403이다. 리드 00/12는 1h→135, 3h→288, 06/18은 1h→87. 리드당 t2m·td2m·u10m·v10m·psl·prec_acc 6회 호출, 강수는 `prec_acc` 차분, 정적은 topo·slmsk. 지점 시계열 API(`nwp_nc_tser_down.php`)는 최근접 격자라 우리 격자 선택 규칙을 쓸 수 없어 쓰지 않는다. 기존 `sub=etc` 파일 경로(`kim.py`, 3시간)는 예비로 남긴다. `upper7`은 30~1 hPa 성층권 7개 층이다.
+- ECMWF 06/18Z(12-18, 사용자): 0.25°를 먼저 올렸다가 교체하지 않고, open data 0.1° sfc가 나올 때까지(사이클 후 약 7.5시간) 기다렸다가 0.1°로만 모은다(variant `0p1`). 12-13의 0.25°→0.1° 교체 방식(index 항목의 `upgrade`)은 수집기에 남아 있지만 쓰는 모델이 없다(`upgrade_variant`가 None).
+- KIM(12-17): APIHUB `nwp_file_down.php?nwp=kimgr&sub=etc&tmfc=&ef=`(사용자가 찾은 주소)가 리드마다 단일면 NetCDF 1개(`g576_v091_easia_etc.2byte.ft{HHH}.{tmfc}.nc`, 약 30 MB, 1/12° 위경도, int16+scale/offset)를 준다. `sub=prs`는 등압면만(약 124 MB), `unis`는 없다. 00/12는 3시간 간격 288h, 06/18은 87h. 12Z는 약 7시간 뒤 모두 공개. 쓰는 변수: t2m, td2m, u10m, v10m, psl, topo, slmsk(1=육지), 강수는 `precl+precc`(`time_bnds` 3시간 구간, 0.01 mm)이고 구간이 다르면 `prec_acc`(누적, 0.1 mm) 차분. Actions의 `KMA_APIHUB_AUTH_KEY`로 받아진다(30일 이내만).
+- **APIHUB ECMWF (12-18 재확인, 사용자 결정)**: 실제 파일은 `apihub-pub.../typ06/url/nwp_file_down.php?file=/ARCV/GRIB/MODL/ECMW/T127/{YYYYMM}/{DDHH}/{stem}_h{lead:03}.{cycle}00.gb1`에 있다(12-13의 목록 API는 옛 경로). stem은 `e010_v025_hfp_asia`(0.1°, 20~55N·95~155E), `e025_v025_hfp_nhem`(0.25°, 0~90N), ext(`..._hfp_ext_...gb2`: ptype·MUCAPE·K지수·운저·낙뢰). 00/12Z만 있고 리드는 0~90h 1시간, ~144h 3시간, ~360h 6시간. 값은 오픈 데이터 같은 해상도와 압축 오차 수준으로 같다(12Z +66h·+360h 확인). 기압면 25개, 비습·지형고도 없음(RH에서 계산, 지형은 오픈 데이터). 사용자가 APIHUB가 먼저 공개된다고 보고 **00/12Z ECMWF 입력을 APIHUB로 바꾸기로 했다. 범위는 그대로**(0~240h는 기상청 이미지, 252~360h 직접), **06/18Z는 오픈 데이터 유지**. asia는 nhem 0.25(영역 충분), hkor는 asia 0.1. Range가 없어 파일을 통째로 받는다(리드당 nhem 약 165 MB + ext). 00Z 관측(12-18, `watch-kma-ecmwf`): h0 14:47, h240 15:57, h252 16:00, h360 16:36 KST(252 이후 약 2분 간격). 오픈 데이터 0.25°(16:34 KST 일괄)보다 h252가 약 35분 빠르다. 혼자 받으면 5~16 MB/s지만 3개 동시면 각각 0.1~0.5 MB/s로 떨어지고 끊김(ChunkedEncodingError, 504)이 났으므로 **한 번에 하나씩 받고 재시도**한다. URL에 authKey가 있으므로 소스 기록(metadata `sources`)에 URL을 남기지 않는다.
 - 보관 기본 14일(`METEOGRAM_KEEP_DAYS`). index.json이 유일한 상태이고, 격자·묶음은 rev가 붙은 immutable 객체다.
+- 뷰어(12-13, CDS #40): `meteogram.html` + `meteogram-core.js`(형식 해석·격자 선택, `grid.py`와 같은 결과를 픽스처 테스트로 확인) + `meteogram.js`. 모델마다 선택한 사이클 이하의 최신 사이클을 쓴다(CMC 06/18 없음). 강수 기본은 6시간 합(구간이 다 차야 표시). 바람깃은 kt. 시각은 KST. 격자 형식이나 선택 규칙을 바꾸면 `meteogram-core.js`와 CDS `tests/fixtures`도 함께 바꾼다.
+- 기온 고도 보정(12-17, 사용자): Meteogram은 체크박스로 켜고 끈다(기본 꺼짐, `corr=1`). 2 m 기온에 (격자 고도 − 지점 고도) × 0.0065 K/m를 더하고, 이슬점은 보정 기온 이하로만 제한, 바람·강수·기압은 그대로. 검증 페이지는 WMO 표준대로 항상 보정한다.
+
+## 9. 검증 결정 사항 (12-17~18)
+- 관측: ASOS 매시(`kma_sfctm2`, stn=0, KST 요청) + 국내 레윈존데 원시자료(`upp_raw_down`, 고정 지점 상승 관측만, 층별 위경도로 표류 반영). 관측 파일은 `verify/obs/{asos|sonde}/{UTC날짜}.json.gz`에 영구 보관하고 Meteogram 관측 겹치기에도 쓴다.
+- 지상 예보 = Meteogram 지점 묶음(같은 격자 선택 규칙, 묶음의 `grid.terrain_m`). 2 m 기온은 WMO 감률 0.0065 K/m로 보정(보정 전 `t2m_raw`도 저장), 고도차 300 m 초과 지점 제외. 이슬점·기압·바람·강수는 보정 없음.
+- 상층: 00/12 UTC 사이클마다 31.5~40.5N, 122.5~134E 원래 격자 상자(850 T, 700 T·Td, 500 Z, 850·250 바람)를 `verify/upper/`에 잘라 두고(14일), 존데 위치에서 이중선형 내삽. ECMWF 00/12 UTC 상층은 Meteogram 수집기가 어차피 통째로 받는 API허브 e010 gb1(등압면 gh·t·r·u·v 25층 포함, 12-18 확인)에서 12시간 리드마다 같이 잘라 `verify/upper/ecmwf/`에 쓴다(Meteogram index 사이클 항목의 `upper`, 사이클과 함께 만료). 사이클 후 24시간이 지나도 없으면 검증 배치가 오픈데이터 0.1° `-pl`로 채운다. KIM 상층은 API허브 영역 자르기 API `data=P`(사용자 12-18)이고, 변수는 기상청 KIM 표준화 변수목록대로 `hgt`(m)·`T`(K)·`u`·`v`·`rh`(%), 24층 1000~50 hPa(`probe-kma-kim-upper`로 응답 형식 확인).
+- 00/12 UTC만, 지상 6시간·상층 12시간 간격, 240 h까지. 강수는 6 h·24 h 누적, ETS·POD·FAR·FBI(0.1/1/5/10 mm).
+- 저장은 합계(n, Σe, Σe², Σ|e|, 분할표)만: `verify/daily/{초기일}.json.gz`(영구), `verify/summary.json`(120일 일별 Day 1~5 합계 + 최근 30일 리드별 합계). 페이지는 summary 하나만 읽는다.
+- 순위: 변수마다 모든 모델이 Day 1~5를 다 검증한 사이클만 합쳐 매긴다(한 모델이라도 빠지면 그날은 순위 없음, 최신 순위일은 5~6일 늦음).

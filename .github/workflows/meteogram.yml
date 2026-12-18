@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       command:
-        description: collect = new model leads; stations = side-panel station list; dem = elevation file; probe-kma-ecmwf = time APIHUB ECMWF file downloads; watch-kma-ecmwf = time arrivals of the current 00/12Z run (minutes = how long)
+        description: collect = new model leads; stations = side-panel station list; dem = elevation file; probe-kma-ecmwf / probe-kma-kim = log APIHUB answers only; watch-kma-ecmwf = time arrivals of the current 00/12Z run (minutes = how long)
         type: choice
-        options: [collect, stations, dem, probe-kma-ecmwf, watch-kma-ecmwf]
+        options: [collect, stations, dem, probe-kma-ecmwf, probe-kma-kim, watch-kma-ecmwf]
         default: collect
       dry_run:
         description: Write to a run artifact instead of R2
@@ -15,7 +15,7 @@ on:
       models:
         description: Models to collect
         type: string
-        default: ecmwf,aifs,gfs,cmc
+        default: ecmwf,aifs,gfs,cmc,icon,ukmo,aigfs,kim
       minutes:
         description: Collection time budget (minutes)
         type: string
@@ -45,16 +45,24 @@ jobs:
             /public_charts/
             /public_charts_meteogram.py
             /requirements-public-charts.txt
+            /requirements-icon-charts.txt
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12.15'
           cache: pip
-          cache-dependency-path: requirements-public-charts.txt
+          cache-dependency-path: |
+            requirements-public-charts.txt
+            requirements-icon-charts.txt
       - name: Install the meteogram runtime (pinned versions from the chart requirements)
         shell: bash
         run: |
           set -euo pipefail
-          python -m pip install $(grep -E '^(numpy|requests|eccodes)==' requirements-public-charts.txt)
+          if [[ '${{ inputs.command }}' == collect ]]; then
+            # ICON remapping, UKMO NetCDF and the AIGFS humidity estimate use the chart stack.
+            python -m pip install -r requirements-icon-charts.txt
+          else
+            python -m pip install $(grep -E '^(numpy|requests|eccodes|h5py)==' requirements-public-charts.txt)
+          fi
           if [[ '${{ inputs.command }}' == dem ]]; then
             python -m pip install tifffile==2026.12.12 imagecodecs==2026.11.11
           fi
@@ -65,7 +73,7 @@ jobs:
           PUBLIC_CHARTS_R2_ACCESS_KEY_ID: ${{ secrets.PUBLIC_CHARTS_R2_ACCESS_KEY_ID }}
           PUBLIC_CHARTS_R2_SECRET_ACCESS_KEY: ${{ secrets.PUBLIC_CHARTS_R2_SECRET_ACCESS_KEY }}
           PUBLIC_CHARTS_R2_BUCKET: ${{ secrets.PUBLIC_CHARTS_R2_BUCKET }}
-          KMA_APIHUB_AUTH_KEY: ${{ (inputs.command == 'stations' || inputs.command == 'probe-kma-ecmwf' || inputs.command == 'watch-kma-ecmwf') && secrets.KMA_APIHUB_AUTH_KEY || '' }}
+          KMA_APIHUB_AUTH_KEY: ${{ (inputs.command == 'stations' || startsWith(inputs.command, 'probe-kma-') || inputs.command == 'watch-kma-ecmwf' || (inputs.command == 'collect' && (contains(inputs.models, 'kim') || contains(inputs.models, 'ecmwf')))) && secrets.KMA_APIHUB_AUTH_KEY || '' }}
           COMMAND: ${{ inputs.command }}
           MODELS: ${{ inputs.models }}
           MINUTES: ${{ inputs.minutes }}
