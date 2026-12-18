@@ -446,13 +446,13 @@ class MeteogramSource:
     # --- pressure levels (optional) ------------------------------------------------------------
     def with_upper(self, cycle, lead, latitude, longitude, result):
         if self.model in upper_models():
-            upper = optional_upper(lambda: upper_onto(self.upper(cycle, lead), latitude, longitude),
+            upper = optional_upper(lambda: upper_onto(self.upper_fields(cycle, lead), latitude, longitude),
                                    self.model, cycle, lead)
             if upper is not None:
                 result.update(upper)
         return result
 
-    def upper(self, cycle, lead):
+    def upper_fields(self, cycle, lead):
         """Decoded pressure-level fields (``UPPER_KEYS``) on the source's own grid."""
         wanted = set(UPPER_KEYS)
         if self.model == "gfs":
