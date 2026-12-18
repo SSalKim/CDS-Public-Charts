@@ -42,7 +42,7 @@ def nhem_file(hour=252):
     # msl 151, tp 228 (run total, m), t 130, r 157, gh 156 (gpm)
     return b"".join([message(151, 101000, hour=hour), message(228, .012, hour=hour),
                      message(130, 280, level=850, hour=hour), message(157, 50, level=850, hour=hour),
-                     message(156, 5500, level=500, hour=hour)])
+                     message(156, 5500, level=500, hour=hour), message(156, 110, level=1000, hour=hour)])
 
 
 class Response:
@@ -118,7 +118,7 @@ class ApihubEcmwfTest(unittest.TestCase):
         out = io.StringIO()
         with redirect_stdout(out):
             fields = apihub.fetch(client, CYCLE, 252, {"pressure_msl", "precipitation", "geopotential_500",
-                                                         "specific_humidity_850", "temperature_850"}, "nhem")
+                                                         "specific_humidity_850", "temperature_850", "geopotential_1000"}, "nhem")
             again = apihub.fetch(client, CYCLE, 252, {"precipitation"}, "nhem")
             previous = apihub.fetch(client, CYCLE, 240, {"precipitation"}, "nhem")
         self.assertEqual(len(session.calls), 4)  # two retries, then one download per lead

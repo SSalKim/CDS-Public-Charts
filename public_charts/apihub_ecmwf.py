@@ -57,7 +57,8 @@ SURFACE = {"msl": "pressure_msl", "sp": "surface_pressure", "2t": "temperature_2
            "10u": "wind_u_10m", "10v": "wind_v_10m", "tcwv": "precipitable_water"}
 TOTALS = {"tp": "precipitation", "sf": "snowfall_water_equivalent"}
 UPPER = {"gh": "geopotential", "t": "temperature", "u": "wind_u", "v": "wind_v", "r": "relative_humidity"}
-LEVELS = (200, 300, 500, 700, 850, 925)
+# 1000 hPa height/temperature are read by the winter thickness charts (extended_sources).
+LEVELS = (200, 300, 500, 700, 850, 925, 1000)
 HUMIDITY_LEVELS = (700, 850, 925)
 STATIC = frozenset({"terrain_height", "land_mask"})
 
