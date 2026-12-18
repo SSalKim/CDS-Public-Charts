@@ -5,6 +5,7 @@
   python public_charts_meteogram.py dem      [--dry-run --out DIR]
   python public_charts_meteogram.py probe-kma-ecmwf                 (needs KMA_APIHUB_AUTH_KEY; prints only)
   python public_charts_meteogram.py probe-kma-kim                   (needs KMA_APIHUB_AUTH_KEY; prints only)
+  python public_charts_meteogram.py watch-kma-ecmwf --minutes 200   (needs KMA_APIHUB_AUTH_KEY; times arrivals of today's 00/12Z run)
 
 Without --dry-run objects go to the R2 bucket named by PUBLIC_CHARTS_R2_* (the chart bucket);
 with it they are written under --out so the workflow can upload them as an artifact.
@@ -20,7 +21,7 @@ import time
 import requests
 
 from public_charts import r2
-from public_charts.meteogram import collector, dem, ecmwf_probe, grid, kim_api_probe, stations
+from public_charts.meteogram import collector, dem, ecmwf_probe, grid, kim_api_probe, kma_probe, stations
 from public_charts.meteogram.sources import MODELS
 
 
@@ -75,6 +76,16 @@ def run_probe(args, storage):
     return 0
 
 
+def run_watch(args):
+    key = (os.environ.get("KMA_APIHUB_AUTH_KEY") or "").strip()
+    if not key:
+        raise SystemExit("KMA_APIHUB_AUTH_KEY is not set")
+    cycle = kma_probe.recent_cycles(datetime.now(timezone.utc), 1)[0]
+    kma_probe.watch(requests.Session, key, cycle, until=time.time() + args.minutes * 60,
+                    emit=lambda line: print(line, flush=True))
+    return 0
+
+
 def run_dem(args, storage):
     with requests.Session() as session:
         blob, header = dem.build(dem.http_tile_reader(session))
@@ -96,7 +107,7 @@ def run_dem(args, storage):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("command", choices=("collect", "stations", "dem", "probe-kma-ecmwf", "probe-kma-kim"))
+    parser.add_argument("command", choices=("collect", "stations", "dem", "probe-kma-ecmwf", "probe-kma-kim", "watch-kma-ecmwf"))
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--out", default="meteogram-out")
     parser.add_argument("--work", default=os.environ.get("RUNNER_TEMP", "/tmp") + "/meteogram-work")
@@ -106,6 +117,8 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.command.startswith("probe-kma-"):
         return run_probe(args, None)
+    if args.command == "watch-kma-ecmwf":
+        return run_watch(args)
     storage = storage_for(args)
     return {"collect": run_collect, "stations": run_stations, "dem": run_dem}[args.command](args, storage)
 

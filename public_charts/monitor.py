@@ -32,7 +32,12 @@ def probe_sources(target):
     if model in {"aifs","ecmwf"}:
         family="ifs" if model == "ecmwf" else "aifs-single"
         path=f"{cycle[:8]}/{cycle[8:]}z/{family}/0p25/oper/{cycle}0000-{hour}h-oper-fc.index"
-        return [(f"{base}/{path}","ecmwf") for base in ECMWF_BASES]
+        urls=[(f"{base}/{path}","ecmwf") for base in ECMWF_BASES]
+        from . import apihub_ecmwf
+        if apihub_ecmwf.use(model,cycle):
+            # The APIHUB file comes first; the open data still marks the lead ready if APIHUB lags.
+            urls.insert(0,("apihub:"+apihub_ecmwf.file_path("nhem",cycle,hour),"apihub"))
+        return urls
     if model == "gfs":
         path=f"gfs.{cycle[:8]}/{cycle[8:]}/atmos/gfs.t{cycle[8:]}z.pgrb2.0p25.f{hour:03}.idx"
         return [(f"{base}/{path}","ncep") for base in GFS_BASES]
@@ -73,6 +78,21 @@ def probe_source(target):
             if remaining <= 0:
                 break
             started=datetime.now(timezone.utc).isoformat()
+            if kind == "apihub":
+                from . import apihub_ecmwf
+                found=apihub_ecmwf.probe(session,target["cycle"],target["hour"],
+                                         timeout=(min(3,remaining),min(8,remaining)))
+                detected=datetime.now(timezone.utc).isoformat()
+                if found:
+                    return {"available":True,"source_id":hashlib.sha256(url.encode()).hexdigest(),
+                            "source_host":"apihub-pub.kma.go.kr","probe_kind":kind,
+                            "request_started_at":started,"detected_at":detected,
+                            "last_modified":None,"retry_after":60}
+                if found is None:
+                    failures.append("ApihubProbeError")
+                else:
+                    missing=True
+                continue
             try:
                 with session.request("HEAD" if kind == "metadata" else "GET",url,stream=True,
                                      allow_redirects=False,timeout=(min(3,remaining),min(3,remaining))) as response:

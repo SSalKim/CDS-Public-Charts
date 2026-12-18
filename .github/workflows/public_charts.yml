@@ -82,6 +82,9 @@ jobs:
       OPENBLAS_NUM_THREADS: '1'
       OMP_NUM_THREADS: '1'
       PYTHONUTF8: '1'
+      # ECMWF 00/12 UTC inputs from KMA APIHUB (public_charts/apihub_ecmwf.py); off unless the variable is 'on'.
+      ECMWF_APIHUB: ${{ vars.PUBLIC_CHARTS_ECMWF_APIHUB }}
+      KMA_APIHUB_AUTH_KEY: ${{ vars.PUBLIC_CHARTS_ECMWF_APIHUB == 'on' && secrets.KMA_APIHUB_AUTH_KEY || '' }}
       MODEL_INPUT: ${{ inputs.model || 'all' }}
       CYCLE_INPUT: ${{ inputs.cycle }}
       START_CYCLE_INPUT: ${{ vars.PUBLIC_CHARTS_START_CYCLE }}

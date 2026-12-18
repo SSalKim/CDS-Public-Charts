@@ -472,19 +472,67 @@ AWS,AWS,113,영종도,~,~,37.49,126.49,10.0
 
 
 class KmaProbeTest(unittest.TestCase):
-    def test_probe_prints_status_and_lines_but_never_the_key(self):
+    def test_probe_reports_files_but_never_the_key(self):
         class Response:
-            status_code, content = 200, b"file e010 SECRET-KEY\nline2"
+            def __init__(self, content):
+                self.status_code, self.content = 200, content
+                self.headers = {"Content-Length": str(len(content)), "Last-Modified": "Thu, 17 Dec 2026 18:00:00 GMT"}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def iter_content(self, size):
+                yield self.content
 
         class Session:
-            def get(self, url, params, timeout):
-                return Response()
-        lines = []
-        kma_probe.probe(Session(), "SECRET-KEY", now=datetime(2026, 12, 13, tzinfo=timezone.utc), emit=lines.append,
+            def __init__(self):
+                self.files = []
+
+            def get(self, url, params, headers, timeout, stream=False):
+                self.files.append(params["file"])
+                return Response(b"GRIB...." if "h252" in params["file"] else b"error SECRET-KEY")
+        lines, session = [], Session()
+        kma_probe.probe(session, "SECRET-KEY", now=datetime(2026, 12, 17, 21, tzinfo=timezone.utc), emit=lines.append,
                         sleep=lambda seconds: None)
         text = "\n".join(lines)
         self.assertNotIn("SECRET-KEY", text)
-        self.assertIn("file e010 ***", text)
+        self.assertIn("error ***", text)
+        self.assertIn("/ARCV/GRIB/MODL/ECMW/T127/202612/1712/e010_v025_hfp_asia_h252.202612171200.gb1", session.files)
+        self.assertIn('"event": "kma_ecmwf_full"', text)
+        self.assertEqual(kma_probe.recent_cycles(datetime(2026, 12, 18, 5, tzinfo=timezone.utc)), ["2026121800", "2026121712"])
+
+
+class KmaWatchTest(unittest.TestCase):
+    def test_watch_times_arrivals_and_downloads_chart_leads_without_the_key(self):
+        clock = [0.]
+        published = lambda path: int(path.rsplit("_h", 1)[1][:3]) <= clock[0] * 60
+
+        class Response:
+            def __init__(self, ok):
+                self.status_code = 200 if ok else 404
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def iter_content(self, size):
+                yield b"GRIB0000"
+
+        class Session:
+            def get(self, url, params, headers, timeout, stream=False):
+                return Response(published(params["file"]))
+        lines = []
+        kma_probe.watch(Session, "SECRET-KEY", "2026121800", until=100., interval=1., workers=1, emit=lines.append,
+                        clock=lambda: clock[0], sleep=lambda seconds: clock.__setitem__(0, clock[0] + seconds))
+        text = "\n".join(lines)
+        self.assertNotIn("SECRET-KEY", text)
+        self.assertEqual(text.count('"event": "kma_ecmwf_lead_ready"'), 19)
+        self.assertIn('"missing": {}', text)
 
 
 class KimProbeTest(unittest.TestCase):

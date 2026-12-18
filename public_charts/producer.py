@@ -196,7 +196,7 @@ def prepare_diagnostic(model,cycle,hour,root,base,checkpoint_root,progress,*,cum
     started=time.monotonic()
     extra=ExtraFields(root,model,cycle,deadline=started+CUMULATIVE_WORK_BUDGET_SECONDS,progress=progress)
     if checkpoint_root is not None:
-        extra.checkpoints=Path(checkpoint_root)/cycle/model
+        extra.checkpoints=Path(checkpoint_root)/cycle/extra.tag
     if progress:
         progress("surface_phase",{"phase":"total_diagnostics" if cumulative else "window_diagnostics"})
     total=(extra.total_rain(hour) if hour else None) if cumulative else None
