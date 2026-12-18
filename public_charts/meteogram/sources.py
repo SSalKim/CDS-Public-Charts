@@ -29,15 +29,23 @@ when the source has one, else its shortest. ECMWF 3 h (6 h past 144 h), GFS the 
 (18-19 ... 18-24 h), CMC and ICON as their GRIB says, UKMO its 1/3/6 h files tiling the interval,
 KIM the box API's tmax/tmin (window assumed to be the interval since the previous lead). A lead
 without them is still complete; only a transient failure (``SourceDeferred``) retries the lead.
+
+Pressure-level fields (user 12-19: 925/850/700 hPa temperature, 925/850 hPa wind, 500 hPa height)
+are optional in the same way and bilinearly interpolated onto the surface box grid where the source
+grid differs (GFS pgrb2 0.25 deg onto sflux). They are collected for ``UPPER_MODELS`` (variable
+``METEOGRAM_UPPER_MODELS``); the default holds the models whose files are read by byte range or are
+downloaded whole anyway (ECMWF 00/12 APIHUB gb1). CMC and ICON need one global file per field and
+level, UKMO and KIM one request per field and level, so they wait until the cost is measured.
 """
 import json
+import os
 import re
 
 import numpy as np
 import requests
 
 from .. import sources as base
-from .grid import FIELD_NAMES, box_slices
+from .grid import FIELD_NAMES, UPPER_FIELD_NAMES, box_slices
 
 MODELS = ("ecmwf", "aifs", "gfs", "cmc", "icon", "ukmo", "aigfs", "kim")
 SURFACE = ("temperature_2m", "dewpoint_2m", "wind_u_10m", "wind_v_10m", "pressure_msl")
@@ -69,6 +77,63 @@ ICON_EXTREME = {"max": "TMAX_2M", "min": "TMIN_2M"}
 UKMO_EXTREME = {"max": "temperature_at_screen_level_max", "min": "temperature_at_screen_level_min"}
 # ICON is remapped only around the box: one 0.125 deg cell beyond each edge, on the chart lattice.
 ICON_BOUNDS = (32.75, 39.0, 124.25, 132.25)
+# Pressure-level source keys (chart pipeline names; geopotential in m2 s-2) -> meteogram field.
+UPPER_KEYS = {"temperature_925": "t925", "wind_u_925": "u925", "wind_v_925": "v925",
+              "temperature_850": "t850", "wind_u_850": "u850", "wind_v_850": "v850",
+              "temperature_700": "t700", "geopotential_500": "z500"}
+DEFAULT_UPPER_MODELS = ("ecmwf", "gfs", "aifs", "aigfs")
+# Models whose collector code can read pressure levels (UKMO and KIM not yet).
+UPPER_CAPABLE = ("ecmwf", "gfs", "aifs", "aigfs", "cmc", "icon")
+
+
+def upper_models():
+    text = (os.environ.get("METEOGRAM_UPPER_MODELS") or "").strip()
+    if not text:  # unset or an empty repository variable; "none" turns them all off
+        return DEFAULT_UPPER_MODELS
+    return tuple(model for model in (part.strip() for part in text.split(",")) if model in UPPER_CAPABLE)
+
+
+def upper_physical(values):
+    """{source key: array (K, m s-1, m2 s-2)} -> {meteogram field: array (degC, m s-1, gpm)}."""
+    result = {}
+    for key, name in UPPER_KEYS.items():
+        array = np.asarray(values[key], dtype=np.float64)
+        if name.startswith("t"):
+            array = array - 273.15
+        elif name == "z500":
+            array = array / base.GRAVITY
+        result[name] = array
+    if not all(np.isfinite(array).all() for array in result.values()):
+        raise ValueError("Pressure-level fields hold missing values in the box")
+    return result
+
+
+def upper_onto(fields, latitude, longitude):
+    """Decoded pressure-level fields -> meteogram fields on the box axes (bilinear; exact where the
+    source grid is the surface grid)."""
+    values = {}
+    for key in UPPER_KEYS:
+        field = fields[key]
+        lat, lon = np.asarray(field.latitude), np.asarray(field.longitude)
+        if not (lat[0] <= latitude[0] and latitude[-1] <= lat[-1] and lon[0] <= longitude[0] and longitude[-1] <= lon[-1]):
+            raise ValueError(f"{key} does not cover the meteogram box")
+        values[key] = bilinear(field, latitude, longitude)
+    return upper_physical(values)
+
+
+def optional_upper(fetch, model=None, cycle=None, lead=None):
+    """Like ``optional`` for the pressure-level fields: None (with an event) unless they all arrive."""
+    try:
+        return fetch()
+    except base.SourceDeferred:
+        raise
+    except (base.NotReady, ValueError, KeyError) as error:
+        if not isinstance(error, base.NotReady):
+            print(json.dumps({"event": "meteogram_upper_skipped", "model": model, "cycle": cycle, "lead": lead,
+                              "error": type(error).__name__, "detail": str(error)[:160]}), flush=True)
+        return None
+
+
 UKMO_SURFACE = {"temperature_2m": ("temperature_at_screen_level", "K"),
                 "dewpoint_2m": ("temperature_of_dew_point_at_screen_level", "K"),
                 "pressure_msl": ("pressure_at_mean_sea_level", "Pa")}
@@ -373,10 +438,37 @@ class MeteogramSource:
             rain_lat, rain_lon, rain_box = _box({"precipitation": precipitation})
             if not (np.array_equal(lat, rain_lat) and np.array_equal(lon, rain_lon)):
                 raise ValueError("AIGFS precipitation and surface grids differ in the box")
-            return physical({**boxed, **rain_box})
+            return self.with_upper(cycle, lead, lat, lon, physical({**boxed, **rain_box}))
         fields["precipitation"] = precipitation
-        _, _, boxed = _box(fields)
-        return physical(boxed, start)
+        lat, lon, boxed = _box(fields)
+        return self.with_upper(cycle, lead, lat, lon, physical(boxed, start))
+
+    # --- pressure levels (optional) ------------------------------------------------------------
+    def with_upper(self, cycle, lead, latitude, longitude, result):
+        if self.model in upper_models():
+            upper = optional_upper(lambda: upper_onto(self.upper(cycle, lead), latitude, longitude),
+                                   self.model, cycle, lead)
+            if upper is not None:
+                result.update(upper)
+        return result
+
+    def upper(self, cycle, lead):
+        """Decoded pressure-level fields (``UPPER_KEYS``) on the source's own grid."""
+        wanted = set(UPPER_KEYS)
+        if self.model == "gfs":
+            return self.pgrb2(cycle, lead, wanted)
+        if self.model == "ecmwf":
+            from ..verify.upper import FineEcmwfUpper
+            if not hasattr(self, "_upper_provider"):
+                self._upper_provider = FineEcmwfUpper(self.client)
+            return self._upper_provider.fetch(cycle, lead, wanted)
+        if self.model == "cmc":
+            return self.provider.canada(cycle, lead, wanted)
+        if self.model in ("aifs", "aigfs", "icon"):
+            if self.model != "icon":
+                self.client.context = {"model": self.model, "cycle": cycle, "hour": lead, "source_kind": "meteogram"}
+            return self.provider.fetch(cycle, lead, wanted)
+        raise ValueError(f"No pressure-level source for {self.model}")
 
     # --- 2 m max/min temperature -------------------------------------------------------------------
     def extremes(self, cycle, lead, previous):

@@ -36,6 +36,7 @@ jobs:
       OMP_NUM_THREADS: '1'
       METEOGRAM_KEEP_DAYS: ${{ vars.METEOGRAM_KEEP_DAYS }}
       METEOGRAM_TIE_M: ${{ vars.METEOGRAM_TIE_M }}
+      METEOGRAM_UPPER_MODELS: ${{ vars.METEOGRAM_UPPER_MODELS }}
     steps:
       - uses: actions/checkout@v4
         with:

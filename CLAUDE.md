@@ -64,6 +64,7 @@
 | 12-14 | 자원 절감: R2 manifest 조각은 index의 `uploaded` 기준 하루 1회만 재업로드(Class A 약 -13%). Actions 캐시는 런마다 이전 checkpoint·input 캐시를 지우고, checkpoint는 모델별 최신 3사이클만 보관(약 2 GB → 축소) |
 | 12-14 | 신규 산출물 `anltpw`(가강수량·MSLP·500 hPa 바람), `anlsfc`(지상 T-Td·Td·10 m 바람), KIM 스타일. 2026121418 사이클부터 전 모델, 리드의 마지막에 게시. PW는 GFS·IFS·ICON 원본, AIFS·CMC·UKMO·AIGFS는 q 8층 적분(IFS tcwv 대비 MAE 약 0.7 mm). AIGFS 이슬점은 RH 추정(NOMADS에 2 m DPT 없음, 하한 5%) |
 | 12-18 | Meteogram 2 m 최고·최저기온(ECMWF·GFS·CMC·ICON·UKMO·KIM, 8장), 뷰어 기온 그래프에 구간 막대 |
+| 12-19 | 주간예보가이던스(Meteogram 개편, CDS #59): 요소 체크박스, OBS 관측선, 확대 방식, 보정 체크박스. 수집기에 925·850·700 hPa 기온·바람, 500 hPa 고도(ECMWF·GFS·AIFS·AIGFS) |
 | 12-13 | Meteogram 3단계: 뷰어 `meteogram.html`(CDS #40), SVG 그래프, 지점 묶음·위경도 Range 읽기, `?sample=1` 샘플 모드 |
 | 12-18 | 일기도 ECMWF 00/12Z 입력을 APIHUB로 전환하는 코드(`apihub_ecmwf.py`, 변수 `PUBLIC_CHARTS_ECMWF_APIHUB`, 기본 꺼짐). 252~360h 기본장은 nhem 0.25°, 한반도 누적 진단은 asia 0.1° |
 | 12-18 | 수치모델 검증 1단계: `public_charts/verify/`(ASOS·존데 관측 파서, 상층 상자 추출, 점수 합계, 요약), `verify.yml`, Meteogram 지점표를 ASOS 전체로 확장(`panel:false`). 뷰어 `verify.html`(범프 차트·누적 점수표·리드 곡선, `?sample=1`) |
@@ -88,6 +89,7 @@
    - ECMWF 00/12Z는 APIHUB에서 리드당 약 60초가 걸려(1시간 간격 144리드) 한 사이클을 채우는 데 여러 런이 든다. 첫 실제 런에서 사이클당 런 수와 다른 모델 지연을 확인한다. collect에 ecmwf나 kim이 있으면 `KMA_APIHUB_AUTH_KEY`가 필요하다.
    - Worker `20261218-meteogram-v5`를 배포하고 Cron Trigger `4,14,24,34,44,54 * * * *`를 추가한다(meteogram collect, 미완료 런이 있으면 건너뜀). R2 CORS는 `AllowedHeaders: ["*"]`라 Range가 이미 허용된다(12-18 확인).
    - 최고·최저기온(12-18): 첫 collect에서 `meteogram_extremes_skipped` 이벤트가 있는지 본다. CMC·ICON은 클라우드에서 원자료에 접속할 수 없어 구간(GRIB startStep)을 확인하지 못했고, KIM 영역 API의 `tmax`/`tmin`도 미확인이다.
+   - 등압면 요소(12-19): 첫 collect에서 `meteogram_upper_skipped` 이벤트와 런 시간 증가를 본다. ECMWF 00/12 APIHUB gb1에 925 hPa가 실제로 있는지도 여기서 확인된다. CMC·ICON을 켜려면 변수 `METEOGRAM_UPPER_MODELS`를 바꿔야 한다(승인 필요).
    - 실제 자료가 올라가면 뷰어 `meteogram.html`에서 지점과 위경도(예: `?lat=37.6&lon=128.6`)를 열어 확인한다. Range 요청이 CORS로 막히면 위경도 지점만 실패하고 지점 목록은 보인다.
 
 7. **anltpw·anlsfc 첫 실행 확인 (2026121418 사이클)**: 모델별 4장(asia·hkor)이 리드 마지막에 올라오는지, 뷰어에 메뉴가 보이는지 확인한다. UKMO는 이 두 산출물에 리드당 입력 약 +190 MB, 약 +80 초가 더 들므로 UKMO 리드 지연을 함께 본다.
@@ -133,6 +135,8 @@
 - 뷰어(12-13, CDS #40): `meteogram.html` + `meteogram-core.js`(형식 해석·격자 선택, `grid.py`와 같은 결과를 픽스처 테스트로 확인) + `meteogram.js`. 모델마다 선택한 사이클 이하의 최신 사이클을 쓴다(CMC 06/18 없음). 강수 기본은 6시간 합(구간이 다 차야 표시). 바람깃은 kt. 시각은 KST. 격자 형식이나 선택 규칙을 바꾸면 `meteogram-core.js`와 CDS `tests/fixtures`도 함께 바꾼다.
 - 최고·최저기온(12-18, 사용자): Meteogram 기온 그래프에 2 m 최고·최저기온을 함께 그린다(돌풍은 쓰지 않음, AIFS·AIGFS는 자료가 없어 제외). 격자·묶음에 선택 요소 `tmax`·`tmin`과 헤더 `extreme_start`(리드별 구간 시작 시각)를 더했고, 구간은 원자료 그대로다: ECMWF 3시간(144h 뒤 6시간, `mx2t3`/`mx2t6`), GFS sflux 6시간 묶음(`TMAX`/`TMIN`, 18-19…18-24h), UKMO 1·3·6시간 파일, CMC `AirTemp-Max/Min`·ICON `TMAX_2M/TMIN_2M`은 GRIB 구간, KIM은 영역 API `tmax`/`tmin`(직전 리드부터로 가정, API로는 미확인). 없거나 이상하면 그 리드만 빠지고 나머지는 게시된다. 이전 6요소 격자 파일도 읽힌다. 뷰어는 겹치는 GFS 중간 구간을 빼고, 구간 끝 기온보다 낮은 최고(높은 최저)는 그 기온까지 넓혀 그린다.
 - 기온 고도 보정(12-17, 12-18 변경, 사용자): Meteogram은 항상 켠다(체크박스 없음). 2 m 기온에 (격자 고도 − 지점 고도) × 0.0065 K/m를 더하고, 이슬점은 보정 기온 이하로만 제한, 바람·강수·기압은 그대로. 검증 페이지는 WMO 표준대로 항상 보정한다.
+- 주간예보가이던스(12-19, 사용자, CDS #59): Meteogram 페이지 이름은 '주간예보가이던스'(메인 바로가기는 아직 넣지 않음), 화면 너비를 꽉 채운다. 요소는 체크박스로 고른다: 지상기온·지상습도·지상 이슬점·10 m 바람·해면기압·925 hPa 기온·바람·850 hPa 기온·바람·700 hPa 기온·500 hPa 고도·강수 6시간(기본은 일부만). 바람은 바람깃만. 모델 순서는 OBS(ASOS 관측, 검은 실선)·KIM_GDAPS·UKUM·ECMWF·AIFS·GFS·AIGFS·CMC·ICON 고정. 휠은 모든 그래프의 시간축, Shift+휠은 그 그래프의 세로축, 두 번 클릭은 처음으로. 고도 보정은 기본 켬이고 체크박스로 끌 수 있다. ▲▼는 구간 안 시간별 기온이 가장 높은(낮은) 리드에 둔다.
+- 등압면 요소(12-19): 격자·묶음에 선택 요소 `t925`·`u925`·`v925`·`t850`·`u850`·`v850`·`t700`(°C, m/s)·`z500`(gpm)을 더했다. 파일에는 필수 6개 뒤에 **자료가 있는 선택 요소만** 저장하고 읽을 때는 이름으로 맞춘다(뷰어도 같음). 표면 격자와 다르면 이중선형으로 옮긴다(GFS pgrb2 0.25°→sflux). 모으는 모델은 `METEOGRAM_UPPER_MODELS`(기본 `ecmwf,gfs,aifs,aigfs`): ECMWF 00/12는 어차피 받는 APIHUB gb1에서, 06/18은 open data 0.1° `-pl`, GFS·AIFS·AIGFS는 바이트 범위 요청이라 추가 전송이 작다. CMC·ICON은 요소·층마다 전구 파일이라 비용을 재 본 뒤 켜고(코드는 있음), UKMO·KIM은 아직 코드가 없다. 없거나 이상하면 `meteogram_upper_skipped` 이벤트만 남기고 지상 요소는 그대로 게시한다.
 - 뷰어 화면(12-18, 사용자, CDS #55): 이슬점 대신 2 m 상대습도(모델 격자 기온·이슬점으로 계산, 보정 없음, AIGFS는 추정 점선), 선 그래프에 리드마다 점, 바람깃은 켜진 모델 모두 한 줄씩, 모델 켜고 끄기 버튼은 설정 상자 안 고정 카드(사이클·리드·선택 격자 표시)로 대체, 휠·두 손가락 확대와 끌어 옮기기. 지점 제목은 `100 대관령 37.6771N 128.7183E 772.43m`.
 
 ## 9. 검증 결정 사항 (12-17~18)
