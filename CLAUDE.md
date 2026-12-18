@@ -9,7 +9,7 @@
 - **도메인**: 뷰어는 `cds3.uzo1o1.party`, R2 이미지는 `cds.uzo1o1.party`(버킷 cds-public-charts). cds4와 github.io는 12월 중순까지 레거시로 유지한다.
 - **스케줄러**: Cloudflare Worker(`cloudflare/worker.js`)가 1분마다 생산 런을 dispatch한다. **GitHub push로는 배포되지 않는다.** 사용자가 대시보드에 코드를 붙여 넣어 배포한다.
 - **Meteogram**: `meteogram.yml`(GitHub 호스팅, 수동 dispatch, `dry_run` 기본 true, 명령 collect/stations/dem/probe-kma-ecmwf/probe-kma-kim)이 R2 `meteogram/`에 쓴다. 생산 런과 분리되어 있다. 결정 사항은 8장.
-- **검증**: `verify.yml`(GitHub 호스팅, 수동 dispatch, `dry_run` 기본 true, 명령 run/probe-kma-obs)이 R2 `verify/`에 쓴다. 지상 예보는 Meteogram 지점 묶음을 그대로 쓴다. 뷰어는 CDS `verify.html`. 결정 사항은 9장.
+- **검증**: `verify.yml`(GitHub 호스팅, 하루 4번 cron `35 2,8,14,20 * * *` 실제 실행 + 수동 dispatch는 `dry_run` 기본 true, 명령 run/probe-kma-obs/probe-kma-kim-upper)이 R2 `verify/`에 쓴다. 지상 예보는 Meteogram 지점 묶음을 그대로 쓴다. 뷰어는 CDS `verify.html`. 결정 사항은 9장.
 - **현재 운영 변수**: R2_IMAGES/STATE=only, R2_MODE=required, WORKERS=4, HOSTED_HELPER=true, 보조 모델 `aifs,ukmo,gfs,cmc,aigfs`, 노트북 헬퍼(DUAL_COMPUTE)=false.
 
 ## 2. 소통 규칙
@@ -92,15 +92,9 @@
 
 7. **anltpw·anlsfc 첫 실행 확인 (2026121418 사이클)**: 모델별 4장(asia·hkor)이 리드 마지막에 올라오는지, 뷰어에 메뉴가 보이는지 확인한다. UKMO는 이 두 산출물에 리드당 입력 약 +190 MB, 약 +80 초가 더 들므로 UKMO 리드 지연을 함께 본다.
 
-8. **검증 첫 실행** (변수·예약 변경은 승인 필요):
-   - `probe-kma-obs`로 두 관측 응답을 본다. ASOS(`kma_sfctm2`): 열 순서가 문서 순서(TM STN WD WS … PA PS … TA TD HM PV RN)와 같은지, WD 단위 행이 `16`인지, RN이 1시간 강수인지, 무강수 표지가 -9인지. 존데(`upp_raw_down`): 텍스트인지, 열 이름(STN, TM, PA, GH, TA, TD/HM, WD, WS, LAT, LON)과 시각이 UTC인지, 고정 지점 목록. 다르면 `verify/obs.py`를 고친다(클라우드로 넘겨도 된다).
-   - `probe-kma-kim-upper`로 KIM `data=P` 응답의 차원과 기압축 이름(hPa/Pa)을 본다. 한 번에 한 층만 주거나 기압축 이름이 `LEVEL_NAMES`에 없으면 `verify/upper.py`를 고친다.
-   - Meteogram `stations`를 한 번 다시 돌려 ASOS 전체가 `stations.json`에 들어가게 한다(이후 묶음부터 전 지점 포함).
-   - `run`을 dry_run으로 돌린다(R2는 읽기만 한다). 상층 추출 시간, 묶음 크기(ECMWF 0.1°가 가장 큼), 점수 파일을 확인한 뒤 실제로 돌린다.
-   - 예약 방식(GitHub cron 또는 Worker dispatch, 하루 약 4회)을 정한다. 상층은 ICON·CMC 원본이 하루 안에 지워지므로 사이클 뒤 36시간 안에 최소 2번은 돌아야 한다.
+8. **검증 운영 확인**: 응답 점검과 시험 실행은 12-18에 클라우드에서 끝났다(9장). 하루 4번 예약 실행이 돈다.
+   - 첫 며칠 동안 런 로그의 `verify_summary`(upper_leads, scored, errors)와 런 시간(25분 예산)을 본다. ICON은 상층 필드당 약 45초, CMC 미러는 GitHub 러너에서 ConnectTimeout이 난 적이 있다.
    - 결과가 쌓이면 뷰어 `verify.html`에서 확인하고, 고도차 제외 기준(`VERIFY_MAX_DZ_M`, 기본 300 m)을 조정할지 본다.
-
-9. **일기도 ECMWF APIHUB 켜기** (변수 변경은 승인 필요): `PUBLIC_CHARTS_ECMWF_APIHUB=on`으로 켜면 메인 잡이 `KMA_APIHUB_AUTH_KEY`를 받는다. 첫 00/12Z 사이클에서 `apihub_ecmwf_retry`·`apihub_ecmwf_fallback` 이벤트, 252h 게시 시각(목표 16:10 KST 전후), 리드당 다운로드 시간, 하루 APIHUB 전송량(Meteogram 포함 약 35 GB/일, 한도 50 GB)을 본다. 한반도 겨울 산출물(누적 적설·hkor 강수)이 0.1° 격자로 그려지므로 모양을 확인한다. 문제가 있으면 변수를 끄면 그 뒤 사이클부터 오픈 데이터로 돌아간다.
 
 ### 클라우드 프로젝트
 1. **듀얼 러너 구현**: 변수로 켜고 끄며, 기본값은 꺼짐.
@@ -148,3 +142,5 @@
 - 00/12 UTC만, 지상 6시간·상층 12시간 간격, 모델마다 자기 최대 리드까지, 단 240 h에서 자른다(12-18 사용자; ICON 180, UKMO 168). 채점은 초기일 뒤 12일까지 다시 한다(`SCORE_DAYS`). 강수는 6 h·24 h 누적, ETS·POD·FAR·FBI(0.1/1/5/10 mm).
 - 저장은 합계(n, Σe, Σe², Σ|e|, 분할표)만: `verify/daily/{초기일}.json.gz`(영구), `verify/summary.json`(120일 일별 Day 1~7 합계 + 최근 30일 리드별 합계). 페이지는 summary 하나만 읽는다.
 - 순위·기간 누적(12-18 사용자, Day 1~5→1~7): 변수마다 모든 모델이 Day 1~7(6~168 h)을 다 검증한 사이클만 합쳐 매긴다(모든 모델이 +168 h까지 낸다. 한 모델이라도 빠지면 그날은 순위 없음, 최신 순위일은 7~8일 늦음). 리드타임별 점수는 모델마다 최대 리드까지(240 h 상한).
+- 응답 형식(12-18 점검): ASOS `kma_sfctm2` 풍향은 도움말대로 36방위(단위 행은 16이지만 값이 0~36). RN은 4~10월 1시간, 11~3월은 03·06…24 KST의 3시간 값(그 사이 -9)이라 6시간 창 합계로 그대로 맞는다. 존데 `upp_raw_down`은 tar.gz(뒤에 줄바꿈 붙음, 하루 약 6 MB)이고 관측·발사마다 텍스트 파일 1개(1초 간격, 상승·하강 파일 따로, 바람 knot, Geo(gpm), 층별 위경도, 고정 지점 9곳). 상승 파일만 최고점까지 쓰고 00/12 UTC 발사만 검증한다. 원시자료가 없는 날은 `upp_temp`(표준등압면, UTC, 위치 없음 → 발사 지점) 예비. KIM `data=P`는 `lvl_lst`로 한 층씩 호출해야 한다(여러 층 동시 불가, 응답은 2차원).
+- 실행 순서: 관측 → 상층(점수 계산용으로 6분 남김) → 점수 → 요약.

@@ -27,6 +27,7 @@ SUMMARY_DAYS = 120
 LEAD_WINDOW_DAYS = 30
 METEOGRAM_UPPER = ("ecmwf",)
 FALLBACK_HOURS = 24
+UPPER_RESERVE_S = 360
 FRESH = "no-cache"
 IMMUTABLE = mg.IMMUTABLE
 
@@ -101,10 +102,18 @@ class Verifier:
         index = mg.load_json(self.storage, INDEX_KEY) or {"format": 1}
         for name in ("upper", "obs", "daily"):
             index.setdefault(name, {})
-        if "upper" in steps:
-            self.cut_upper(index, upper_models)
+        # Obs first (a few calls) and upper cutting with UPPER_RESERVE_S left for scoring: the first
+        # dry run (12-18) spent the whole budget on upper packs and never scored.
         if "obs" in steps and not self.expired():
             self.fetch_obs(index)
+        if "upper" in steps:
+            deadline = self.deadline
+            if deadline is not None:
+                self.deadline = deadline - UPPER_RESERVE_S
+            try:
+                self.cut_upper(index, upper_models)
+            finally:
+                self.deadline = deadline
         if "score" in steps and not self.expired():
             self.score(index)
         if "summary" in steps:

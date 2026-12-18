@@ -1,8 +1,11 @@
 name: Model verification
-run-name: Verify ${{ inputs.command }}${{ inputs.dry_run && ' (dry run)' || '' }}
-# Manual dispatch only for now. How it is scheduled (GitHub cron or the Cloudflare Worker, ~4 a day)
-# is decided in the local session after the first dry runs (CLAUDE.md 7, local).
+run-name: Verify ${{ inputs.command || 'run (scheduled)' }}${{ inputs.dry_run && ' (dry run)' || '' }}
+# Four runs a day (user 12-18: start collecting after the first dry run). Upper-air sources (ICON,
+# CMC) are deleted within about a day, so every 00/12 UTC cycle gets at least two runs in 36 h.
+# A scheduled run is a real run (dry_run false) with the default steps and models.
 on:
+  schedule:
+    - cron: '35 2,8,14,20 * * *'
   workflow_dispatch:
     inputs:
       command:
@@ -17,7 +20,7 @@ on:
       steps:
         description: Steps of run
         type: string
-        default: upper,obs,score,summary
+        default: obs,upper,score,summary
       models:
         description: Upper-air models to cut
         type: string
@@ -62,7 +65,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if [[ '${{ inputs.command }}' == run ]]; then
+          if [[ '${{ inputs.command || 'run' }}' == run ]]; then
             # ICON remapping and UKMO NetCDF use the chart stack.
             python -m pip install -r requirements-icon-charts.txt
           else
@@ -77,11 +80,11 @@ jobs:
           PUBLIC_CHARTS_R2_SECRET_ACCESS_KEY: ${{ secrets.PUBLIC_CHARTS_R2_SECRET_ACCESS_KEY }}
           PUBLIC_CHARTS_R2_BUCKET: ${{ secrets.PUBLIC_CHARTS_R2_BUCKET }}
           KMA_APIHUB_AUTH_KEY: ${{ secrets.KMA_APIHUB_AUTH_KEY }}
-          COMMAND: ${{ inputs.command }}
-          STEPS: ${{ inputs.steps }}
-          MODELS: ${{ inputs.models }}
-          MINUTES: ${{ inputs.minutes }}
-          DRY_RUN: ${{ inputs.dry_run }}
+          COMMAND: ${{ inputs.command || 'run' }}
+          STEPS: ${{ inputs.steps || 'obs,upper,score,summary' }}
+          MODELS: ${{ inputs.models || 'ecmwf,aifs,gfs,aigfs,cmc,icon,ukmo,kim' }}
+          MINUTES: ${{ inputs.minutes || '25' }}
+          DRY_RUN: ${{ github.event_name == 'schedule' && 'false' || inputs.dry_run }}
         run: |
           set -euo pipefail
           args=("$COMMAND" --steps "$STEPS" --models "$MODELS" --minutes "$MINUTES" --work "$RUNNER_TEMP/verify-work")
@@ -90,7 +93,7 @@ jobs:
           fi
           python public_charts_verify.py "${args[@]}"
       - name: Keep dry-run output
-        if: inputs.dry_run && always()
+        if: github.event_name != 'schedule' && inputs.dry_run && always()
         uses: actions/upload-artifact@v4
         with:
           name: verify-dry-run
