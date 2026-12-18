@@ -6,9 +6,9 @@ on:
   workflow_dispatch:
     inputs:
       command:
-        description: run = upper-air packs, obs, scores, summary; probe-kma-obs = log the two KMA obs answers only
+        description: run = upper-air packs, obs, scores, summary; probe-kma-obs / probe-kma-kim-upper = log KMA answers only
         type: choice
-        options: [run, probe-kma-obs]
+        options: [run, probe-kma-obs, probe-kma-kim-upper]
         default: run
       dry_run:
         description: Write to a run artifact instead of R2 (reads R2 read-only)
@@ -21,7 +21,7 @@ on:
       models:
         description: Upper-air models to cut
         type: string
-        default: ecmwf,aifs,gfs,aigfs,cmc,icon,ukmo
+        default: ecmwf,aifs,gfs,aigfs,cmc,icon,ukmo,kim
       minutes:
         description: Time budget (minutes)
         type: string
@@ -66,7 +66,7 @@ jobs:
             # ICON remapping and UKMO NetCDF use the chart stack.
             python -m pip install -r requirements-icon-charts.txt
           else
-            python -m pip install $(grep -E '^(numpy|requests)==' requirements-public-charts.txt)
+            python -m pip install $(grep -E '^(numpy|requests|h5py)==' requirements-public-charts.txt)
           fi
       - name: Run
         shell: bash

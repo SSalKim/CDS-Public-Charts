@@ -37,3 +37,47 @@ def show(kind, text, emit):
     data = [line for line in lines if line.strip() and not line.lstrip().startswith("#")]
     emit(json.dumps({"event": "probe_obs_text", "kind": kind, "lines": len(lines), "chars": len(text),
                      "headers": headers, "first_rows": data[:6], "last_rows": data[-2:]}, ensure_ascii=False))
+
+
+def probe_kim_upper(session, auth_key, *, emit=print, now=None):
+    """probe-kma-kim-upper: the box API's pressure group (data=P): help text, then each candidate
+    variable name for one lead, with the NetCDF layout (variables, shapes, pressure axis) or the text answer."""
+    import io
+    from ..meteogram.kim_api import BASE
+    from .upper import KIM_AREA, KIM_NAMES
+    now = now or datetime.now(timezone.utc)
+    start = (now - timedelta(hours=12)).replace(minute=0, second=0, microsecond=0)
+    cycle = start.replace(hour=12 if start.hour >= 12 else 0).strftime("%Y%m%d%H")
+    base = {"group": "KIMG", "data": "P", "tmfc": cycle, "dataType": "NC", **KIM_AREA}
+
+    def call(params, label):
+        try:
+            response = session.get(BASE, params={**params, "authKey": auth_key}, timeout=(10, 60))
+        except Exception as error:
+            emit(json.dumps({"event": "probe_kim_upper", "label": label, "error": type(error).__name__}))
+            return None
+        body = response.content
+        record = {"event": "probe_kim_upper", "label": label, "status": response.status_code, "bytes": len(body)}
+        if body.startswith(b"\x89HDF"):
+            import h5py
+            with h5py.File(io.BytesIO(body), "r") as data:
+                layout = {}
+                data.visititems(lambda name, item: layout.__setitem__(name, {
+                    "shape": list(getattr(item, "shape", ()) or ()),
+                    "dims": [dim.label for dim in getattr(item, "dims", [])] if hasattr(item, "dims") else None,
+                    "attrs": {key: str(value)[:60] for key, value in list(item.attrs.items())[:8]}}))
+                record["layout"] = layout
+                for key in ("lev", "level", "plev", "pres", "pressure", "isobaric", "p"):
+                    if key in data and data[key].ndim == 1:
+                        record["levels"] = [float(value) for value in data[key][()]]
+        else:
+            record["text"] = body[:1500].decode("euc-kr", errors="replace").replace(auth_key, "***")
+        emit(json.dumps(record, ensure_ascii=False))
+        return body
+
+    call({**base, "help": "1"}, "help")
+    for kind, names in KIM_NAMES.items():
+        for name in names:
+            body = call({**base, "vars": name, "hf": "12"}, f"{kind}:{name}")
+            if body and body.startswith(b"\x89HDF"):
+                break

@@ -25,6 +25,8 @@ OBS_RECENT_DAYS = 2
 SCORE_DAYS = 12
 SUMMARY_DAYS = 120
 LEAD_WINDOW_DAYS = 30
+METEOGRAM_UPPER = ("ecmwf",)
+FALLBACK_HOURS = 24
 FRESH = "no-cache"
 IMMUTABLE = mg.IMMUTABLE
 
@@ -135,6 +137,16 @@ class Verifier:
             current -= timedelta(hours=1)
         return result
 
+    def meteogram_upper(self, model, cycle):
+        """The upper-air pack the meteogram collector cut from the same downloads (ECMWF APIHUB gb1)."""
+        meteogram = self._meteogram_index()
+        return ((meteogram.get("models", {}).get(model) or {}).get("cycles", {}).get(cycle) or {}).get("upper")
+
+    def _meteogram_index(self):
+        if "meteogram_index" not in self._json_cache:
+            self._json_cache["meteogram_index"] = mg.load_json(self.storage, mg.INDEX_KEY) or {"models": {}}
+        return self._json_cache["meteogram_index"]
+
     def cut_upper(self, index, models):
         for model in models:
             for cycle in self.upper_cycles(model):
@@ -142,6 +154,11 @@ class Verifier:
                     return
                 entry = index["upper"].setdefault(model, {}).get(cycle)
                 if entry and entry.get("complete"):
+                    continue
+                # ECMWF 00/12 UTC comes with the meteogram's APIHUB downloads; open data 0.1 deg only
+                # fills a cycle the meteogram has not covered FALLBACK_HOURS after the cycle.
+                if model in METEOGRAM_UPPER and (self.meteogram_upper(model, cycle) or
+                                                 self.now - scores.parse_cycle(cycle) < timedelta(hours=FALLBACK_HOURS)):
                     continue
                 self.upper_cycle(index, model, cycle, entry)
         limit = self.now - timedelta(days=KEEP_UPPER_DAYS)
@@ -248,7 +265,7 @@ class Verifier:
         return {station["id"]: station for station in record.get("stations", [])}
 
     def station_packs(self, day):
-        meteogram = mg.load_json(self.storage, mg.INDEX_KEY) or {"models": {}}
+        meteogram = self._meteogram_index()
         packs = {}
         for model, record in meteogram.get("models", {}).items():
             for hour in scores.CYCLES:
@@ -260,14 +277,19 @@ class Verifier:
         return packs
 
     def upper_packs(self, index, day):
+        """Own packs, and for ECMWF the meteogram's APIHUB pack (preferred unless it has fewer leads)."""
         packs = {}
-        for model, cycles in index["upper"].items():
+        for model in sorted(set(index["upper"]) | set(METEOGRAM_UPPER)):
             for hour in scores.CYCLES:
-                entry = cycles.get(day + hour)
-                if entry and entry.get("key"):
-                    blob = self.storage.get(entry["key"])
+                cycle = day + hour
+                candidates = []
+                for key in (self.meteogram_upper(model, cycle) if model in METEOGRAM_UPPER else None,
+                            (index["upper"].get(model, {}).get(cycle) or {}).get("key")):
+                    blob = self.storage.get(key) if key else None
                     if blob:
-                        packs[model, day + hour] = upper.UpperPack.decode(blob)
+                        candidates.append(upper.UpperPack.decode(blob))
+                if candidates:
+                    packs[model, cycle] = max(candidates, key=lambda pack: len(pack.filled()))
         return packs
 
     def score(self, index):

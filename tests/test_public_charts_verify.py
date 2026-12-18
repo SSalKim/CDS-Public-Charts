@@ -236,7 +236,7 @@ class UpperSourceTest(unittest.TestCase):
             for model in upper.MODELS:
                 upper.UpperSource(model, base.HttpCache(root))
         with self.assertRaises(ValueError):
-            upper.UpperSource("kim", None)
+            upper.UpperSource("xyz", None)
         values = upper.physical({"temperature_850": np.array([273.15]), "temperature_700": np.array([263.15]),
                                  "specific_humidity_700": np.array([0.002]), "geopotential_500": np.array([5600 * upper.G]),
                                  "wind_u_850": np.array([1.0]), "wind_v_850": np.array([2.0]),
@@ -245,6 +245,131 @@ class UpperSourceTest(unittest.TestCase):
         self.assertAlmostEqual(values["z500"][0], 5600.0)
         self.assertTrue(-20 < values["td700"][0] < -10)
         self.assertEqual(upper.leads("ukmo")[-1], 168)
+
+
+def kma_upper_file(path, lead):
+    """GRIB1 like the APIHUB e010 file: surface fields plus t/r/gh/u/v on pressure levels, 20-45N 115-140E."""
+    import eccodes as ec
+    geometry = (("Ni", 51), ("Nj", 51), ("latitudeOfFirstGridPointInDegrees", 45.0),
+                ("latitudeOfLastGridPointInDegrees", 20.0), ("longitudeOfFirstGridPointInDegrees", 115.0),
+                ("longitudeOfLastGridPointInDegrees", 140.0), ("iDirectionIncrementInDegrees", 0.5),
+                ("jDirectionIncrementInDegrees", 0.5), ("jScansPositively", 0))
+    with open(path, "wb") as stream:
+        messages = [("regular_ll_sfc_grib1", param, None, value) for param, value in
+                    ((167, 280.0), (168, 270.0), (165, 2.0), (166, -1.0), (151, 101000.0), (228, 0.001 * lead))]
+        for level in (850, 700, 500, 250):
+            messages += [("regular_ll_pl_grib1", 130, level, 273.15 - level / 100.0), ("regular_ll_pl_grib1", 157, level, 50.0),
+                         ("regular_ll_pl_grib1", 156, level, 5600.0 + level), ("regular_ll_pl_grib1", 131, level, 20.0),
+                         ("regular_ll_pl_grib1", 132, level, 0.0)]
+        for sample, param, level, value in messages:
+            handle = ec.codes_grib_new_from_samples(sample)
+            for key, setting in geometry + (("paramId", param), ("stepRange", str(lead))):
+                ec.codes_set(handle, key, setting)
+            if level is not None:
+                ec.codes_set(handle, "level", level)
+            ec.codes_set_values(handle, np.full(51 * 51, value))
+            ec.codes_write(handle, stream)
+            ec.codes_release(handle)
+
+
+class EcmwfFromMeteogramTest(unittest.TestCase):
+    def test_apihub_gb1_upper_fields_become_a_pack_beside_the_meteogram_cycle(self):
+        from public_charts.meteogram import ecmwf_kma, grid
+
+        class Files:
+            def __init__(self, work):
+                self.work = work
+
+            def get(self, cycle, lead):
+                if lead > 24:
+                    raise base.NotReady("later")
+                path = f"{self.work}/{lead}.gb1"
+                kma_upper_file(path, lead)
+                return path
+
+        class Static:
+            def static(self, cycle):
+                lat, lon = np.arange(20.0, 45.01, 0.5), np.arange(115.0, 140.01, 0.5)
+                rows, columns = grid.box_slices(lat, lon)
+                terrain = np.zeros((rows.stop - rows.start, columns.stop - columns.start))
+                return lat[rows], lon[columns], terrain, np.ones_like(terrain), "ecmwf lsm"
+
+        with tempfile.TemporaryDirectory() as work, tempfile.TemporaryDirectory() as root:
+            def factory(model, variant=None):
+                source = ecmwf_kma.KmaEcmwfSource(Files(work), Static())
+                source.upper_leads = set(upper.leads("ecmwf"))
+                return source
+
+            storage = collector.LocalStorage(root)
+            now = datetime(2026, 12, 18, 12, tzinfo=UTC)
+            job_ = collector.Collector(storage, source_factory=factory, now=now, emit=lambda event: None)
+            job_.stations = []
+            index = {"format": 1, "models": {}}
+            job_.cycle(index, "ecmwf", "2026121800")
+            entry = index["models"]["ecmwf"]["cycles"]["2026121800"]
+            self.assertTrue(entry["upper"].startswith("verify/upper/ecmwf/2026121800."))
+            self.assertRegex(entry["upper"], r2.KEY_PATTERN)
+            pack = upper.UpperPack.decode(storage.get(entry["upper"]))
+            self.assertEqual(pack.filled(), [12, 24])
+            self.assertAlmostEqual(pack.at("t850", 24, 36.0, 127.0), -8.5, places=2)
+            self.assertAlmostEqual(pack.at("z500", 12, 36.0, 127.0), 6100.0)
+            self.assertTrue(-9 < pack.at("td700", 12, 36.0, 127.0) + 7 < 0)  # 50 % RH at -7 C
+            # Verification reads it and does not cut ECMWF itself.
+            collector.put_json(storage, collector.INDEX_KEY, index, "no-cache")
+            verifier = job.Verifier(storage, now=now, emit=lambda event: None,
+                                    upper_factory=lambda model: self.fail("ECMWF must not be cut"))
+            self.assertEqual(verifier.upper_packs({"upper": {}}, "20261218")[("ecmwf", "2026121800")].filled(), [12, 24])
+            verifier.upper_cycles = lambda model: ["2026121800"]
+            verifier.cut_upper({"upper": {}}, ("ecmwf",))
+            # A cycle the meteogram missed is cut from open data once it is FALLBACK_HOURS old.
+            cut = []
+            late = job.Verifier(storage, now=now, emit=lambda event: None, upper_factory=lambda model: cut.append(model) or FakeUpper())
+            late.upper_cycles = lambda model: ["2026121712", "2026121800"]
+            late.cut_upper({"upper": {}}, ("ecmwf",))
+            self.assertEqual(cut, ["ecmwf"])
+            # Retention drops the pack with its cycle.
+            job_.discard(entry)
+            self.assertIsNone(storage.get(entry["upper"]))
+
+
+class KimUpperTest(unittest.TestCase):
+    def test_names_are_found_once_and_levels_read_from_the_pressure_axis(self):
+        import io
+        import h5py
+
+        def netcdf(name, scale):
+            buffer = io.BytesIO()
+            with h5py.File(buffer, "w") as data:
+                data["lat"] = np.arange(40.75, 31.24, -0.25)
+                data["lon"] = np.arange(122.25, 134.26, 0.25)
+                data["lev"] = np.array([1000.0, 850.0, 700.0, 500.0, 250.0])
+                values = np.stack([np.full((len(data["lat"]), len(data["lon"])), level * scale)
+                                   for level in (1000, 850, 700, 500, 250)])
+                data[name] = values
+            return buffer.getvalue()
+
+        from public_charts.meteogram.kim_api import KimUnknownVariable
+
+        class Api:
+            calls = []
+
+            def get(self, cycle, lead, name, *, data, area, reader):
+                self.calls.append(name)
+                known = {"T": 0.4, "rh": 0.08, "gh": 11.0, "u": 0.02, "v": 0.0}
+                if name not in known:
+                    raise KimUnknownVariable(name)
+                return reader(netcdf(name, known[name]), name)
+
+        source = upper.UpperSource("kim", None)
+        source._kim, source._kim_names = Api(), {}
+        lat, lon, fields = source.kim("2026121800", 12)
+        self.assertEqual((lat[0], lon[-1]), (31.5, 134.0))
+        self.assertAlmostEqual(float(fields["t850"].mean()), 340.0 - 273.15)
+        self.assertAlmostEqual(float(fields["z500"].mean()), 5500.0)
+        self.assertEqual(Api.calls[:2], ["t", "T"])
+        Api.calls.clear()
+        source.kim("2026121800", 24)
+        self.assertEqual(Api.calls, ["T", "rh", "gh", "u", "v"])  # one call per variable, names remembered
 
 
 class LayoutTest(unittest.TestCase):

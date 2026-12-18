@@ -91,6 +91,7 @@
 
 8. **검증 첫 실행** (변수·예약 변경은 승인 필요):
    - `probe-kma-obs`로 두 관측 응답을 본다. ASOS(`kma_sfctm2`): 열 순서가 문서 순서(TM STN WD WS … PA PS … TA TD HM PV RN)와 같은지, WD 단위 행이 `16`인지, RN이 1시간 강수인지, 무강수 표지가 -9인지. 존데(`upp_raw_down`): 텍스트인지, 열 이름(STN, TM, PA, GH, TA, TD/HM, WD, WS, LAT, LON)과 시각이 UTC인지, 고정 지점 목록. 다르면 `verify/obs.py`를 고친다(클라우드로 넘겨도 된다).
+   - `probe-kma-kim-upper`로 KIM `data=P`의 변수 이름, 차원, 기압축(hPa/Pa)을 본다. 이름이 후보(`verify/upper.py` `KIM_NAMES`)에 없거나 한 번에 한 층만 주면 고친다.
    - Meteogram `stations`를 한 번 다시 돌려 ASOS 전체가 `stations.json`에 들어가게 한다(이후 묶음부터 전 지점 포함).
    - `run`을 dry_run으로 돌린다(R2는 읽기만 한다). 상층 추출 시간, 묶음 크기(ECMWF 0.1°가 가장 큼), 점수 파일을 확인한 뒤 실제로 돌린다.
    - 예약 방식(GitHub cron 또는 Worker dispatch, 하루 약 4회)을 정한다. 상층은 ICON·CMC 원본이 하루 안에 지워지므로 사이클 뒤 36시간 안에 최소 2번은 돌아야 한다.
@@ -111,7 +112,7 @@
 4. **Meteogram 후속**: 2단계 모델과 KIM은 끝났다(8장).
    - 뷰어(CDS #40 후속): index 사이클 항목의 `grid_note`·`variant`로 출처(ECMWF 00/12Z APIHUB 0.1°, 06/18Z open data 0.1°)를 표시하고, `estimated`(AIGFS `td2m`)는 점선과 "추정"으로 그린다.
 5. **Meteogram 뷰어 후속 (CDS, 낮은 우선순위)**: 지도 클릭으로 위경도 선택, 관측값 겹치기(보류 중), 다중모델 평균·범위.
-6. **검증 후속**: KIM 상층(APIHUB 등압면 자료 경로 확인 후), 전운량, 지점별 BIAS 지도(월별 지점 합계), Meteogram에 관측값 겹치기(`verify/obs/asos` 재사용)와 지점별 최근 BIAS 표시.
+6. **검증 후속**: 전운량, 지점별 BIAS 지도(월별 지점 합계), Meteogram에 관측값 겹치기(`verify/obs/asos` 재사용)와 지점별 최근 BIAS 표시.
 
 ## 8. Meteogram 결정 사항 (12-13)
 - 영역 33.0~38.7N, 124.5~132.0E. 모델마다 공개 자료 중 가장 촘촘한 원래 격자를 그대로 자른다. GFS는 sflux 가우시안(약 0.117°)이고, 해면기압만 pgrb2 0.25°를 이중선형 보간한다.
@@ -132,7 +133,7 @@
 ## 9. 검증 결정 사항 (12-17~18)
 - 관측: ASOS 매시(`kma_sfctm2`, stn=0, KST 요청) + 국내 레윈존데 원시자료(`upp_raw_down`, 고정 지점 상승 관측만, 층별 위경도로 표류 반영). 관측 파일은 `verify/obs/{asos|sonde}/{UTC날짜}.json.gz`에 영구 보관하고 Meteogram 관측 겹치기에도 쓴다.
 - 지상 예보 = Meteogram 지점 묶음(같은 격자 선택 규칙, 묶음의 `grid.terrain_m`). 2 m 기온은 WMO 감률 0.0065 K/m로 보정(보정 전 `t2m_raw`도 저장), 고도차 300 m 초과 지점 제외. 이슬점·기압·바람·강수는 보정 없음.
-- 상층: 00/12 UTC 사이클마다 31.5~40.5N, 122.5~134E 원래 격자 상자(850 T, 700 T·Td, 500 Z, 850·250 바람)를 `verify/upper/`에 잘라 두고(14일), 존데 위치에서 이중선형 내삽. ECMWF 상층은 오픈데이터 0.1° `-pl`(API허브 e010과 같은 값, 바이트 범위로 리드당 약 17 MB). KIM 상층은 아직 없음.
+- 상층: 00/12 UTC 사이클마다 31.5~40.5N, 122.5~134E 원래 격자 상자(850 T, 700 T·Td, 500 Z, 850·250 바람)를 `verify/upper/`에 잘라 두고(14일), 존데 위치에서 이중선형 내삽. ECMWF 00/12 UTC 상층은 Meteogram 수집기가 어차피 통째로 받는 API허브 e010 gb1(등압면 gh·t·r·u·v 25층 포함, 12-18 확인)에서 12시간 리드마다 같이 잘라 `verify/upper/ecmwf/`에 쓴다(Meteogram index 사이클 항목의 `upper`, 사이클과 함께 만료). 사이클 후 24시간이 지나도 없으면 검증 배치가 오픈데이터 0.1° `-pl`로 채운다. KIM 상층은 API허브 영역 자르기 API `data=P`(사용자 12-18)이고, 변수 이름은 후보(`KIM_NAMES`) 중 API가 아는 첫 이름을 쓴다(`probe-kma-kim-upper`로 확인).
 - 00/12 UTC만, 지상 6시간·상층 12시간 간격, 240 h까지. 강수는 6 h·24 h 누적, ETS·POD·FAR·FBI(0.1/1/5/10 mm).
 - 저장은 합계(n, Σe, Σe², Σ|e|, 분할표)만: `verify/daily/{초기일}.json.gz`(영구), `verify/summary.json`(120일 일별 Day 1~5 합계 + 최근 30일 리드별 합계). 페이지는 summary 하나만 읽는다.
 - 순위: 변수마다 모든 모델이 Day 1~5를 다 검증한 사이클만 합쳐 매긴다(한 모델이라도 빠지면 그날은 순위 없음, 최신 순위일은 5~6일 늦음).

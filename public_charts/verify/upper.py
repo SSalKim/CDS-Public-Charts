@@ -9,10 +9,11 @@ Pack (gzip): b"CDSVUPR1", uint32 header length, JSON header, then int16 [field][
 Fields: t850, t700, td700 (degC), z500 (gpm), u850, v850, u250, v250 (m/s).
 
 Sources: the chart pipeline's providers (byte-range GRIB) for AIFS, GFS, AIGFS and CMC; ICON
-remapped to 0.125 deg over the box only; UKMO from its native NetCDF; ECMWF from the 0.1 deg open
-data pressure-level file (same values as the KMA APIHUB e010 file, ~3 MB per lead with byte ranges
-instead of ~68 MB; verification waits days anyway). KIM has no upper-air source yet (the APIHUB box
-API serves the single-level group only so far); its surface is verified.
+remapped to 0.125 deg over the box only; UKMO from its native NetCDF. ECMWF 00/12 UTC is cut by the
+meteogram collector from the KMA APIHUB e010 gb1 files it downloads anyway (they hold gh/t/r/u/v on
+25 pressure levels, checked 12-18); the 0.1 deg open-data ``-pl`` file only fills a cycle the
+meteogram missed. KIM comes from the APIHUB box API's pressure group (``data=P``, user 12-18); its
+variable names are found at run time among ``KIM_NAMES`` and confirmed by ``probe-kma-kim-upper``.
 """
 import gzip
 import json
@@ -33,8 +34,14 @@ FIELDS = (("t850", 0.01), ("t700", 0.01), ("td700", 0.01), ("z500", 1.0),
 FIELD_NAMES = tuple(name for name, _ in FIELDS)
 SOURCE_KEYS = ("temperature_850", "temperature_700", "specific_humidity_700", "geopotential_500",
                "wind_u_850", "wind_v_850", "wind_u_250", "wind_v_250")
-MODELS = ("ecmwf", "aifs", "gfs", "aigfs", "cmc", "icon", "ukmo")
-MAX_LEAD = {"ecmwf": 240, "aifs": 240, "gfs": 240, "aigfs": 240, "cmc": 240, "icon": 180, "ukmo": 168}
+MODELS = ("ecmwf", "aifs", "gfs", "aigfs", "cmc", "icon", "ukmo", "kim")
+MAX_LEAD = {"ecmwf": 240, "aifs": 240, "gfs": 240, "aigfs": 240, "cmc": 240, "icon": 180, "ukmo": 168, "kim": 240}
+# KIM pressure-group variable names to try, first that the API knows wins (not yet confirmed).
+KIM_NAMES = {"t": ("t", "T", "temp", "ta"), "rh": ("rh", "RH", "r", "hur", "reh"),
+             "gh": ("gh", "hgt", "z", "gph", "geop", "Z"), "u": ("u", "U", "ua"), "v": ("v", "V", "va")}
+LEVEL_NAMES = ("lev", "level", "plev", "pres", "pressure", "isobaric", "p", "z")
+# Box API area around the sonde box (one row/column beyond each edge).
+KIM_AREA = {"lon1": "122.4", "lat1": "31.4", "lon2": "134.1", "lat2": "40.6"}
 G = 9.80665
 
 
@@ -56,6 +63,32 @@ def physical(fields):
             "z500": fields["geopotential_500"] / G,
             "u850": fields["wind_u_850"], "v850": fields["wind_v_850"],
             "u250": fields["wind_u_250"], "v250": fields["wind_v_250"]}
+
+
+def from_kma_ecmwf(fields):
+    """KMA APIHUB e010 pressure-level fields (t K, r %, gh gpm, u/v m/s) -> (lat, lon, pack fields)."""
+    lat, lon, values = boxed(fields)
+    t700 = values["temperature_700"] - 273.15
+    rh = np.clip(values["relative_humidity_700"], 0.1, 100.0)
+    gamma = np.log(rh / 100.0) + 17.67 * t700 / (t700 + 243.5)
+    return lat, lon, {"t850": values["temperature_850"] - 273.15, "t700": t700,
+                      "td700": 243.5 * gamma / (17.67 - gamma), "z500": values["geopotential_height_500"],
+                      "u850": values["wind_u_850"], "v850": values["wind_v_850"],
+                      "u250": values["wind_u_250"], "v250": values["wind_v_250"]}
+
+
+def merge_pack(blob, model, cycle, collected, meta=None):
+    """Add {lead: (lat, lon, fields)} to an encoded pack (or a new one); returns the pack or None."""
+    pack = UpperPack.decode(blob) if blob else None
+    for lead, (lat, lon, fields) in sorted(collected.items()):
+        if lead not in leads(model):
+            continue
+        if pack is None:
+            pack = UpperPack(model, cycle, lat, lon, leads(model), meta=meta)
+        elif not (np.allclose(pack.latitude, lat) and np.allclose(pack.longitude, lon)):
+            raise ValueError("Upper-air box changed within a cycle")
+        pack.set_lead(lead, fields)
+    return pack
 
 
 class UpperPack:
@@ -159,7 +192,9 @@ class UpperSource:
         if model not in MODELS:
             raise ValueError(f"No upper-air source for {model}")
         self.model, self.client = model, client
-        if model == "ecmwf":
+        if model == "kim":
+            self.provider = None
+        elif model == "ecmwf":
             self.provider = FineEcmwfUpper(client)
         elif model == "icon":
             from ..icon import IconProvider
@@ -171,6 +206,8 @@ class UpperSource:
             self.provider = base.Provider(model, client)
 
     def lead(self, cycle, lead):
+        if self.model == "kim":
+            return self.kim(cycle, lead)
         if self.model == "ukmo":
             fields = self.ukmo(cycle, lead)
         else:
@@ -205,3 +242,97 @@ class UpperSource:
             fields[f"wind_u_{level}"] = decoded(-speed[f"value_{level}"] * np.sin(rad))
             fields[f"wind_v_{level}"] = decoded(-speed[f"value_{level}"] * np.cos(rad))
         return fields
+
+    # --- KIM (APIHUB box API, pressure group) -------------------------------------------------
+    def kim_api(self):
+        if getattr(self, "_kim", None) is None:
+            import os
+            import requests
+            from ..meteogram.kim_api import KimApi
+            self._session = requests.Session()
+            self._kim = KimApi(self._session, (os.environ.get("KMA_APIHUB_AUTH_KEY") or "").strip())
+            self._kim_names = {}
+            previous = getattr(self, "cleanup", None)
+
+            def cleanup():
+                self._session.close()
+                if previous:
+                    previous()
+            self.cleanup = cleanup
+        return self._kim
+
+    def kim_field(self, cycle, lead, kind, levels):
+        """{level: Decoded} of one KIM pressure-group variable; the name is the first candidate the API knows."""
+        from ..meteogram.kim_api import KimUnknownVariable
+        api = self.kim_api()
+        names = [self._kim_names[kind]] if kind in self._kim_names else list(KIM_NAMES[kind])
+        for name in names:
+            try:
+                lat, lon, values = api.get(cycle, lead, name, data="P", area=KIM_AREA,
+                                           reader=lambda body, var: read_levels(body, var, levels))
+            except KimUnknownVariable:
+                continue
+            self._kim_names[kind] = name
+            return {level: base.Decoded(values[level], lat, lon, {}) for level in levels}
+        raise ValueError(f"KIM pressure group has none of {KIM_NAMES[kind]}")
+
+    def kim(self, cycle, lead):
+        t = self.kim_field(cycle, lead, "t", (850, 700))
+        rh = self.kim_field(cycle, lead, "rh", (700,))[700]
+        gh = self.kim_field(cycle, lead, "gh", (500,))[500]
+        u = self.kim_field(cycle, lead, "u", (850, 250))
+        v = self.kim_field(cycle, lead, "v", (850, 250))
+        fields = {"t850": t[850], "t700": t[700], "rh700": rh, "z500": gh, "u850": u[850], "v850": v[850],
+                  "u250": u[250], "v250": v[250]}
+        lat, lon, values = boxed(fields)
+        kelvin = lambda array: array - 273.15 if np.nanmean(array) > 150 else array
+        t700 = kelvin(values["t700"])
+        rh700 = values["rh700"] * (100.0 if np.nanmax(values["rh700"]) <= 1.5 else 1.0)
+        gamma = np.log(np.clip(rh700, 0.1, 100.0) / 100.0) + 17.67 * t700 / (t700 + 243.5)
+        z500 = values["z500"] / G if np.nanmean(values["z500"]) > 20000 else values["z500"]
+        return lat, lon, {"t850": kelvin(values["t850"]), "t700": t700, "td700": 243.5 * gamma / (17.67 - gamma),
+                          "z500": z500, "u850": values["u850"], "v850": values["v850"],
+                          "u250": values["u250"], "v250": values["v250"]}
+
+
+def read_levels(body, name, levels):
+    """(lat, lon, {level hPa: values}) from a box-API NetCDF whose variable has a pressure dimension."""
+    import io
+    import h5py
+    from ..meteogram.kim import unpack
+    with h5py.File(io.BytesIO(body), "r") as data:
+        lat = np.asarray(data["lat"][()], dtype=np.float64)
+        lon = np.asarray(data["lon"][()], dtype=np.float64)
+        variable = data[name]
+        axis = next((data[key] for key in LEVEL_NAMES if key in data and data[key].ndim == 1), None)
+        if axis is None:
+            raise ValueError(f"KIM {name} has no pressure axis")
+        pressure = np.asarray(axis[()], dtype=np.float64)
+        if np.nanmax(pressure) > 2000:  # Pa
+            pressure = pressure / 100.0
+        raw = np.asarray(variable[()])
+        raw = raw.reshape((-1,) + raw.shape[-2:])
+        if raw.shape[0] != len(pressure):
+            raise ValueError(f"KIM {name} levels do not match its pressure axis")
+        result = {}
+        for level in levels:
+            matches = np.flatnonzero(np.isclose(pressure, level))
+            if not len(matches):
+                raise ValueError(f"KIM {name} has no {level} hPa")
+            result[level] = unpack(_Slice(variable, raw[matches[0]]))
+    flip = lat[0] > lat[-1]
+    if flip:
+        lat = lat[::-1]
+        result = {level: values[::-1] for level, values in result.items()}
+    return np.round(lat, 4), np.round(lon, 4), result
+
+
+class _Slice:
+    """One level of an h5py variable for ``kim.unpack`` (keeps its scale/offset/fill attributes)."""
+
+    def __init__(self, variable, values):
+        self.attrs, self._values = variable.attrs, values
+        self.shape = values.shape
+
+    def __getitem__(self, key):
+        return self._values
