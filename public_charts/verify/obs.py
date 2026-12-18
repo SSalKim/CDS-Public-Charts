@@ -9,7 +9,6 @@ ASOS times are KST in the request (``tm``) and in the answer; everything stored 
 """
 from datetime import datetime, timedelta, timezone
 import bz2
-import gzip
 import io
 import json
 import math
@@ -17,6 +16,7 @@ import re
 import tarfile
 import time
 import zipfile
+import zlib
 
 import requests
 
@@ -59,12 +59,24 @@ def kst_tm(valid_utc):
     return (valid_utc + KST).strftime("%Y%m%d%H%M")
 
 
+def _gunzip(body):
+    """gzip members in a row; upp_raw_down appends newlines after the stream (probe 12-18), so
+    anything after the last member that is not another member is ignored."""
+    out = []
+    while body[:2] == b"\x1f\x8b":
+        inflater = zlib.decompressobj(wbits=31)
+        out.append(inflater.decompress(body))
+        out.append(inflater.flush())
+        body = inflater.unused_data
+    return b"".join(out)
+
+
 def unpack(body):
     """Raw bytes of a possibly compressed answer (upp_raw_down came back compressed, probe 12-18):
     gzip / bzip2 / zip / tar members are joined in name order."""
     for _ in range(3):
         if body[:2] == b"\x1f\x8b":
-            body = gzip.decompress(body)
+            body = _gunzip(body)
         elif body[:3] == b"BZh":
             body = bz2.decompress(body)
         elif body[:4] == b"PK\x03\x04":

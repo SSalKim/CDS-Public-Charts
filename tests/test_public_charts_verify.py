@@ -37,7 +37,16 @@ SONDE_TEXT = """# STN TM PA GH TA TD WD WS LAT LON
 class AsosTest(unittest.TestCase):
     def test_compressed_answers_are_unpacked(self):
         import gzip
-        self.assertEqual(obs.decode_text(gzip.compress(SONDE_TEXT.encode("euc-kr"))), SONDE_TEXT)
+        import io
+        import tarfile
+        payload = SONDE_TEXT.encode("euc-kr")
+        buffer = io.BytesIO()
+        with tarfile.open(fileobj=buffer, mode="w") as archive:
+            info = tarfile.TarInfo("UPP_RAW_20261217.txt")
+            info.size = len(payload)
+            archive.addfile(info, io.BytesIO(payload))
+        # A .tar.gz with newlines after the gzip stream, as upp_raw_down sends it.
+        self.assertEqual(obs.decode_text(gzip.compress(buffer.getvalue()) + b"\n\n"), SONDE_TEXT)
 
     def test_asos_wind_unit_follows_the_help_line(self):
         # Live answer 12-18: help says 36방위, the unit row still says 16, codes run 0-36.
