@@ -4,7 +4,7 @@ Each run reads ``meteogram/index.json`` (the only state), fetches the leads each
 lacks, rewrites that cycle's grid file and station pack under a new content revision, updates the
 index, then deletes the replaced objects and cycles past the retention window.
 
-A model with a finer grid that arrives later (ECMWF 06/18 UTC 0.1 deg, ``sources.upgrade_variant``) is published from
+A model with a finer grid that arrives later (``sources.upgrade_variant``; none since 12-18) is published from
 its first grid, then collected again from the finer one; the finer grid is kept as a pending
 ``upgrade`` (grid file only) until it has at least as many leads, and then replaces the cycle.
 """

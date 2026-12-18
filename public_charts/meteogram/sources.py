@@ -9,9 +9,8 @@ is computed from 2 m specific humidity and surface pressure; precipitation integ
 chart pipeline. sflux has no MSLP, so the smooth pgrb2 PRMSL is bilinearly interpolated onto it.
 
 ECMWF 00/12 UTC comes from the KMA APIHUB 0.1 deg Asia files (``ecmwf_kma``, user 12-18: earlier
-than open data, hourly to 90 h). 06/18 UTC is not on APIHUB: it is first collected from the 0.25 deg
-open data and, once the 0.1 deg open data of the same cycle appears (about 2 h later), collected
-again from it and swapped in (``upgrade_variant``, user 12-13).
+than open data, hourly to 90 h). 06/18 UTC is not on APIHUB: it waits for the 0.1 deg open data
+(user 12-18; the earlier 0.25-then-0.1 swap was dropped).
 
 ICON has no public lat/lon grid; its icosahedral cells are remapped to 0.125 deg exactly like the
 charts (four-neighbour inverse distance), over a small box only. UKMO is read from the ASDI NetCDF
@@ -59,15 +58,17 @@ UKMO_SURFACE = {"temperature_2m": ("temperature_at_screen_level", "K"),
 
 
 def base_variant(model, cycle=None):
-    """The variant a new cycle starts from."""
-    if model == "ecmwf" and cycle is not None and int(cycle[8:]) in (0, 12):
-        return "kma0p1"
+    """The variant a new cycle starts from. ECMWF: APIHUB 0.1 deg at 00/12 UTC; open data 0.1 deg
+    at 06/18 UTC, waited for (user 12-18: no 0.25 deg first, the meteogram needs 0.1 deg)."""
+    if model == "ecmwf":
+        return "kma0p1" if cycle is not None and int(cycle[8:]) in (0, 12) else "0p1"
     return VARIANTS.get(model, (None,))[0]
 
 
 def upgrade_variant(model, cycle=None):
-    """The finer variant that later replaces ``base_variant`` (ECMWF 06/18 UTC only), or None."""
-    return "0p1" if model == "ecmwf" and base_variant(model, cycle) == "0p25" else None
+    """A finer variant that later replaces ``base_variant``, or None. No model uses one since 12-18
+    (ECMWF 06/18 UTC waits for 0.1 deg); the collector keeps the mechanism."""
+    return None
 
 
 def grid_note(model, variant=None):

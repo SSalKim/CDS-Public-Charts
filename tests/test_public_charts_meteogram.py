@@ -146,7 +146,7 @@ class PlanTest(unittest.TestCase):
         self.assertAlmostEqual(float(mg.dewpoint_from_relative_humidity(293.15, 50)) - 273.15, 9.3, delta=0.1)
 
     def test_variants_and_grid_notes(self):
-        self.assertEqual((mg.base_variant("ecmwf", "2026121306"), mg.upgrade_variant("ecmwf", "2026121306")), ("0p25", "0p1"))
+        self.assertEqual((mg.base_variant("ecmwf", "2026121306"), mg.upgrade_variant("ecmwf", "2026121306")), ("0p1", None))
         self.assertEqual((mg.base_variant("ecmwf", "2026121312"), mg.upgrade_variant("ecmwf", "2026121312")), ("kma0p1", None))
         self.assertIsNone(mg.upgrade_variant("gfs", "2026121306"))
         self.assertIn("APIHUB", mg.grid_note("ecmwf", "kma0p1"))
@@ -278,7 +278,14 @@ class CollectorTest(unittest.TestCase):
             return sources[-1]
         job = collector.Collector(self.storage, source_factory=factory, now=datetime(2026, 12, 13, 13, tzinfo=timezone.utc),
                                   emit=self.events.append)
-        index = job.run(["ecmwf"])
+        # The swap is no longer used by any model (user 12-18); exercise the mechanism with the old rule.
+        from unittest import mock
+
+        def old_base(model, cycle=None):
+            return "kma0p1" if int(cycle[8:]) in (0, 12) else "0p25"
+        with mock.patch.object(mg, "base_variant", old_base), \
+                mock.patch.object(mg, "upgrade_variant", lambda model, cycle=None: "0p1" if old_base(model, cycle) == "0p25" else None):
+            index = job.run(["ecmwf"])
         self.ecmwf_index = index["models"]["ecmwf"]["cycles"]
         return self.ecmwf_index["2026121306"], sources
 
