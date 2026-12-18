@@ -355,7 +355,7 @@ class KimUpperTest(unittest.TestCase):
 
             def get(self, cycle, lead, name, *, data, area, reader):
                 self.calls.append(name)
-                known = {"T": 0.4, "rh": 0.08, "gh": 11.0, "u": 0.02, "v": 0.0}
+                known = {"T": 0.4, "rh": 0.08, "gh": 11.0, "u": 0.02, "V": 0.0}
                 if name not in known:
                     raise KimUnknownVariable(name)
                 return reader(netcdf(name, known[name]), name)
@@ -366,10 +366,10 @@ class KimUpperTest(unittest.TestCase):
         self.assertEqual((lat[0], lon[-1]), (31.5, 134.0))
         self.assertAlmostEqual(float(fields["t850"].mean()), 340.0 - 273.15)
         self.assertAlmostEqual(float(fields["z500"].mean()), 5500.0)
-        self.assertEqual(Api.calls[:2], ["t", "T"])
+        self.assertEqual(Api.calls, ["T", "rh", "hgt", "gh", "u", "v", "V"])  # documented names first, then fallbacks
         Api.calls.clear()
         source.kim("2026121800", 24)
-        self.assertEqual(Api.calls, ["T", "rh", "gh", "u", "v"])  # one call per variable, names remembered
+        self.assertEqual(Api.calls, ["T", "rh", "gh", "u", "V"])  # one call per variable, names remembered
 
 
 class LayoutTest(unittest.TestCase):

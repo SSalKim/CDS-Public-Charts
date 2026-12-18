@@ -13,7 +13,7 @@ remapped to 0.125 deg over the box only; UKMO from its native NetCDF. ECMWF 00/1
 meteogram collector from the KMA APIHUB e010 gb1 files it downloads anyway (they hold gh/t/r/u/v on
 25 pressure levels, checked 12-18); the 0.1 deg open-data ``-pl`` file only fills a cycle the
 meteogram missed. KIM comes from the APIHUB box API's pressure group (``data=P``, user 12-18); its
-variable names are found at run time among ``KIM_NAMES`` and confirmed by ``probe-kma-kim-upper``.
+variable names are KMA's documented ones (``KIM_NAMES``); ``probe-kma-kim-upper`` shows the layout.
 """
 import gzip
 import json
@@ -36,9 +36,10 @@ SOURCE_KEYS = ("temperature_850", "temperature_700", "specific_humidity_700", "g
                "wind_u_850", "wind_v_850", "wind_u_250", "wind_v_250")
 MODELS = ("ecmwf", "aifs", "gfs", "aigfs", "cmc", "icon", "ukmo", "kim")
 MAX_LEAD = {"ecmwf": 240, "aifs": 240, "gfs": 240, "aigfs": 240, "cmc": 240, "icon": 180, "ukmo": 168, "kim": 240}
-# KIM pressure-group variable names to try, first that the API knows wins (not yet confirmed).
-KIM_NAMES = {"t": ("t", "T", "temp", "ta"), "rh": ("rh", "RH", "r", "hur", "reh"),
-             "gh": ("gh", "hgt", "z", "gph", "geop", "Z"), "u": ("u", "U", "ua"), "v": ("v", "V", "va")}
+# KIM pressure-group variable names: KMA "KIM 표준화 데이터 변수목록" (user 12-18) gives hgt (m), T (K),
+# u, v (m/s), rh (%) on 24 levels 1000-50 hPa. The first name is the documented one; the rest are
+# only tried if the API answers "변수 없음".
+KIM_NAMES = {"t": ("T", "t"), "rh": ("rh", "RH"), "gh": ("hgt", "gh", "z"), "u": ("u", "U"), "v": ("v", "V")}
 LEVEL_NAMES = ("lev", "level", "plev", "pres", "pressure", "isobaric", "p", "z")
 # Box API area around the sonde box (one row/column beyond each edge).
 KIM_AREA = {"lon1": "122.4", "lat1": "31.4", "lon2": "134.1", "lat2": "40.6"}
