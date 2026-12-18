@@ -1,0 +1,344 @@
+"""One verification pass: cut new upper-air packs, fetch observations, score init dates, summarize.
+
+``verify/index.json`` is the only state. Each step is incremental and bounded by the time budget,
+so a scheduled run can stop anywhere and the next one continues.
+"""
+from datetime import datetime, timedelta, timezone
+import gzip
+import hashlib
+import json
+from pathlib import Path
+import shutil
+import time
+
+from .. import sources as base
+from ..meteogram import collector as mg
+from ..meteogram.sources import FIRST_FILE_DELAY_HOURS, MODELS as SURFACE_MODELS
+from . import obs, scores, upper
+
+PREFIX = "verify/"
+INDEX_KEY = PREFIX + "index.json"
+SUMMARY_KEY = PREFIX + "summary.json"
+KEEP_UPPER_DAYS = 14
+UPPER_LOOKBACK_HOURS = 36
+OBS_RECENT_DAYS = 2
+SCORE_DAYS = 12
+SUMMARY_DAYS = 120
+LEAD_WINDOW_DAYS = 30
+FRESH = "no-cache"
+IMMUTABLE = mg.IMMUTABLE
+
+
+class ReadThroughStorage:
+    """Dry run: writes and deletes stay local; reads fall back to ``remote`` (read-only) when the
+    object was not written locally."""
+
+    def __init__(self, local, remote=None):
+        self.local, self.remote = local, remote
+        self.deleted = set()
+
+    @property
+    def writes(self):
+        return self.local.writes
+
+    def put(self, key, body, *, cache_control, content_type):
+        self.deleted.discard(key)
+        self.local.put(key, body, cache_control=cache_control, content_type=content_type)
+
+    def get(self, key):
+        body = self.local.get(key)
+        if body is None and self.remote is not None and key not in self.deleted:
+            body = self.remote.get(key)
+        return body
+
+    def delete(self, key):
+        self.deleted.add(key)
+        self.local.delete(key)
+
+
+def day_key(kind, day):
+    return f"{PREFIX}obs/{kind}/{day}.json.gz"
+
+
+def daily_key(day):
+    return f"{PREFIX}daily/{day}.json.gz"
+
+
+def upper_key(model, cycle, rev):
+    return f"{PREFIX}upper/{model}/{cycle}.{rev}.bin.gz"
+
+
+def put_gz(storage, key, value, cache_control=FRESH):
+    body = gzip.compress(obs.dumps(value).encode("utf-8"), compresslevel=6, mtime=0)
+    storage.put(key, body, cache_control=cache_control, content_type="application/gzip")
+    return hashlib.sha256(body).hexdigest()[:12]
+
+
+def get_gz(storage, key):
+    body = storage.get(key)
+    return None if body is None else json.loads(gzip.decompress(body).decode("utf-8"))
+
+
+class Verifier:
+    def __init__(self, storage, *, session=None, auth_key="", work="/tmp/verify-work", now=None, deadline=None,
+                 clock=time.monotonic, emit=None, upper_factory=None, max_dz=scores.MAX_DZ_M):
+        self.storage, self.session, self.auth_key = storage, session, auth_key
+        self.work = Path(work)
+        self.now = now or datetime.now(timezone.utc)
+        self.deadline, self.clock = deadline, clock
+        self.emit = emit or (lambda event: print(json.dumps(event, ensure_ascii=False), flush=True))
+        self.upper_factory = upper_factory or self.http_upper
+        self.max_dz = max_dz
+        self.summary = {"upper_leads": 0, "obs_days": [], "scored": [], "errors": []}
+        self._json_cache = {}
+
+    def expired(self):
+        return self.deadline is not None and self.clock() >= self.deadline
+
+    def run(self, steps=("upper", "obs", "score", "summary"), upper_models=upper.MODELS):
+        index = mg.load_json(self.storage, INDEX_KEY) or {"format": 1}
+        for name in ("upper", "obs", "daily"):
+            index.setdefault(name, {})
+        if "upper" in steps:
+            self.cut_upper(index, upper_models)
+        if "obs" in steps and not self.expired():
+            self.fetch_obs(index)
+        if "score" in steps and not self.expired():
+            self.score(index)
+        if "summary" in steps:
+            self.write_summary(index)
+        index.update(format=1, updated_at=self.now.isoformat(timespec="seconds"))
+        mg.put_json(self.storage, INDEX_KEY, index, FRESH)
+        self.summary["writes"] = self.storage.writes
+        self.emit({"event": "verify_summary", **self.summary})
+        return index
+
+    def failed(self, step, error, **where):
+        record = {"step": step, **where, "error": type(error).__name__, "detail": str(error)[:200]}
+        self.summary["errors"].append(record)
+        self.emit({"event": "verify_failed", **record})
+
+    # --- upper-air packs ---------------------------------------------------------------------
+    def http_upper(self, model):
+        root = self.work / f"upper-{model}-{time.monotonic_ns()}"
+        source = upper.UpperSource(model, base.HttpCache(root))
+        source.cleanup = lambda: shutil.rmtree(root, ignore_errors=True)
+        return source
+
+    def upper_cycles(self, model):
+        latest = self.now - timedelta(hours=FIRST_FILE_DELAY_HOURS.get(model, 4.0))
+        current = latest.replace(minute=0, second=0, microsecond=0)
+        result = []
+        while current >= self.now - timedelta(hours=UPPER_LOOKBACK_HOURS):
+            if current.hour in (0, 12):
+                result.append(current.strftime("%Y%m%d%H"))
+            current -= timedelta(hours=1)
+        return result
+
+    def cut_upper(self, index, models):
+        for model in models:
+            for cycle in self.upper_cycles(model):
+                if self.expired():
+                    return
+                entry = index["upper"].setdefault(model, {}).get(cycle)
+                if entry and entry.get("complete"):
+                    continue
+                self.upper_cycle(index, model, cycle, entry)
+        limit = self.now - timedelta(days=KEEP_UPPER_DAYS)
+        for model, cycles in index["upper"].items():
+            for cycle in [cycle for cycle in cycles if scores.parse_cycle(cycle) < limit]:
+                self.drop(cycles.pop(cycle).get("key"))
+
+    def upper_cycle(self, index, model, cycle, entry):
+        source = self.upper_factory(model)
+        try:
+            pack = None
+            if entry and entry.get("key"):
+                blob = self.storage.get(entry["key"])
+                pack = upper.UpperPack.decode(blob) if blob else None
+            added = []
+            for lead in upper.leads(model):
+                if pack is not None and lead in pack.filled():
+                    continue
+                if self.expired():
+                    break
+                try:
+                    lat, lon, fields = source.lead(cycle, lead)
+                except base.NotReady as error:
+                    self.emit({"event": "verify_upper_waiting", "model": model, "cycle": cycle, "lead": lead,
+                               "reason": str(error)[:120]})
+                    break
+                if pack is None:
+                    pack = upper.UpperPack(model, cycle, lat, lon, upper.leads(model),
+                                           meta={"attribution": mg.ATTRIBUTION.get(model)})
+                pack.set_lead(lead, fields)
+                added.append(lead)
+        except Exception as error:  # one model's failure must not stop the others
+            self.failed("upper", error, model=model, cycle=cycle)
+            added = []
+        finally:
+            cleanup = getattr(source, "cleanup", None)
+            if cleanup:
+                cleanup()
+        if not added:
+            return
+        blob = pack.encode()
+        rev = hashlib.sha256(blob).hexdigest()[:12]
+        key = upper_key(model, cycle, rev)
+        self.storage.put(key, blob, cache_control=IMMUTABLE, content_type="application/gzip")
+        filled = pack.filled()
+        index["upper"][model][cycle] = {"key": key, "filled": len(filled), "leads": len(pack.leads),
+                                        "complete": len(filled) == len(pack.leads), "bytes": len(blob)}
+        if entry and entry.get("key") != key:
+            self.drop(entry.get("key"))
+        self.summary["upper_leads"] += len(added)
+        self.emit({"event": "verify_upper", "model": model, "cycle": cycle, "added": added, "bytes": len(blob)})
+
+    def drop(self, key):
+        if key:
+            try:
+                self.storage.delete(key)
+            except Exception as error:
+                self.emit({"event": "verify_delete_failed", "key": key, "error": type(error).__name__})
+
+    # --- observations ------------------------------------------------------------------------
+    def fetch_obs(self, index):
+        if not self.auth_key or self.session is None:
+            self.emit({"event": "verify_obs_skipped", "reason": "no KMA_APIHUB_AUTH_KEY"})
+            return
+        today = self.now.replace(hour=0, minute=0, second=0, microsecond=0)
+        for back in range(OBS_RECENT_DAYS, -1, -1):
+            day = (today - timedelta(days=back)).strftime("%Y%m%d")
+            settled = self.now >= today - timedelta(days=back - 1) + timedelta(hours=3)
+            for kind, fetch in (("asos", obs.asos_day), ("sonde", obs.sonde_day)):
+                record = index["obs"].setdefault(kind, {}).get(day)
+                if (record and record.get("complete")) or self.expired():
+                    continue
+                if kind == "sonde" and back == 0 and self.now.hour < 3:
+                    continue
+                try:
+                    value = fetch(self.session, self.auth_key, day, emit=self.emit)
+                except obs.ObsError as error:
+                    self.failed("obs", error, kind=kind, day=day)
+                    continue
+                count = len(value["hours"])
+                if kind == "asos" and not count:
+                    continue
+                complete = settled and (kind == "sonde" or (count >= 24 and not value.get("failed_hours")))
+                put_gz(self.storage, day_key(kind, day), value)
+                index["obs"][kind][day] = {"key": day_key(kind, day), "hours": count, "complete": complete,
+                                           "fetched_at": self.now.isoformat(timespec="seconds")}
+                self._json_cache.pop(day_key(kind, day), None)
+                self.summary["obs_days"].append({"kind": kind, "day": day, "hours": count})
+
+    def obs_files(self, index, kind, days):
+        records = []
+        for day in days:
+            key = day_key(kind, day)
+            if day not in index["obs"].get(kind, {}):
+                continue
+            if key not in self._json_cache:
+                self._json_cache[key] = get_gz(self.storage, key)
+            records.append(self._json_cache[key])
+        return records
+
+    # --- scores ------------------------------------------------------------------------------
+    def stations(self):
+        record = mg.load_json(self.storage, mg.STATIONS_KEY) or {}
+        return {station["id"]: station for station in record.get("stations", [])}
+
+    def station_packs(self, day):
+        meteogram = mg.load_json(self.storage, mg.INDEX_KEY) or {"models": {}}
+        packs = {}
+        for model, record in meteogram.get("models", {}).items():
+            for hour in scores.CYCLES:
+                entry = (record.get("cycles") or {}).get(day + hour)
+                if entry and entry.get("stations"):
+                    pack = mg.load_json(self.storage, entry["stations"])
+                    if pack:
+                        packs[model, day + hour] = pack
+        return packs
+
+    def upper_packs(self, index, day):
+        packs = {}
+        for model, cycles in index["upper"].items():
+            for hour in scores.CYCLES:
+                entry = cycles.get(day + hour)
+                if entry and entry.get("key"):
+                    blob = self.storage.get(entry["key"])
+                    if blob:
+                        packs[model, day + hour] = upper.UpperPack.decode(blob)
+        return packs
+
+    def score(self, index):
+        stations = self.stations()
+        positions = {station["stn"]: (station["lat"], station["lon"]) for station in stations.values()}
+        today = self.now.replace(hour=0, minute=0, second=0, microsecond=0)
+        for back in range(SCORE_DAYS, 0, -1):
+            if self.expired():
+                return
+            start = today - timedelta(days=back)
+            day = start.strftime("%Y%m%d")
+            done = index["daily"].get(day)
+            if done and done.get("final"):
+                continue
+            obs_days = [(start + timedelta(days=n)).strftime("%Y%m%d") for n in range(0, 12)]
+            try:
+                packs = self.station_packs(day)
+                uppers = self.upper_packs(index, day)
+                if not packs and not uppers:
+                    continue
+                sums = scores.Sums()
+                scores.surface_scores(sums, packs, stations, obs.asos_lookup(self.obs_files(index, "asos", obs_days)),
+                                      max_dz=self.max_dz)
+                scores.upper_scores(sums, uppers, obs.sonde_lookup(self.obs_files(index, "sonde", obs_days)), positions)
+            except Exception as error:
+                self.failed("score", error, day=day)
+                continue
+            models = sorted({model for model, _ in packs} | {model for model, _ in uppers})
+            record = scores.daily_record(day, sums, models, generated_at=self.now.isoformat(timespec="seconds"))
+            digest = hashlib.sha256(obs.dumps({**record, "generated_at": None}).encode()).hexdigest()[:12]
+            # Final once the last 240 h lead and its obs are in and the packs are about to expire.
+            final = back >= SCORE_DAYS
+            if done and done.get("digest") == digest:
+                done["final"] = final
+                continue
+            put_gz(self.storage, daily_key(day), record)
+            self._json_cache[daily_key(day)] = record
+            index["daily"][day] = {"key": daily_key(day), "digest": digest, "final": final, "models": models}
+            self.summary["scored"].append(day)
+            self.emit({"event": "verify_daily", "day": day, "models": models, "final": final})
+
+    # --- summary -----------------------------------------------------------------------------
+    def write_summary(self, index):
+        groups = {"surface": list(SURFACE_MODELS), "upper": list(upper.MODELS)}
+        today = self.now.replace(hour=0, minute=0, second=0, microsecond=0)
+        days, recent = [], []
+        for day in sorted(index["daily"]):
+            age = (today - datetime.strptime(day, "%Y%m%d").replace(tzinfo=timezone.utc)).days
+            if age > SUMMARY_DAYS:
+                continue
+            key = daily_key(day)
+            if key not in self._json_cache:
+                self._json_cache[key] = get_gz(self.storage, key)
+            record = self._json_cache[key]
+            if not record:
+                continue
+            present = {group: [model for model in models if model in record.get("models", [])]
+                       for group, models in groups.items()}
+            # A model that has no data for the day at all keeps the day from being ranked.
+            days.append({**scores.summarize_day(record, groups), "models": record.get("models", []),
+                         "final": index["daily"][day].get("final", False),
+                         "missing": sorted(set(groups["surface"]) - set(present["surface"]))})
+            if age <= LEAD_WINDOW_DAYS:
+                recent.append(record)
+        summary = {"format": 1, "updated_at": self.now.isoformat(timespec="seconds"),
+                   "models": list(SURFACE_MODELS), "upper_models": list(upper.MODELS),
+                   "variables": scores.VARIABLES, "thresholds": list(scores.THRESHOLDS),
+                   "rules": {"lapse_rate_k_per_m": scores.LAPSE_RATE, "max_dz_m": self.max_dz,
+                             "day_leads": list(scores.DAY15), "cycles": list(scores.CYCLES),
+                             "surface_point": "meteogram grid-point rule (KMA)", "upper_point": "bilinear at sonde position"},
+                   "days": days,
+                   "leads": {"days": LEAD_WINDOW_DAYS, "sums": scores.lead_sums(recent),
+                             "contingency": scores.lead_sums(recent, table=True)}}
+        mg.put_json(self.storage, SUMMARY_KEY, summary, FRESH)

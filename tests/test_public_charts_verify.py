@@ -1,0 +1,270 @@
+import gzip
+import json
+import tempfile
+import unittest
+from datetime import datetime, timedelta, timezone
+
+import numpy as np
+
+from public_charts import r2
+from public_charts import sources as base
+from public_charts.meteogram import collector, stations
+from public_charts.verify import job, obs, scores, upper
+
+UTC = timezone.utc
+
+ASOS_TEXT = """#START7777
+# YYMMDDHHMI STN  WD   WS GST  GST  GST     PA     PS PT    PR    TA    TD    HM    PV     RN  RN  RN  RN
+#        KST  ID  16  m/s  WD   WS   TM    hPa    hPa  -   hPa     C     C     %   hPa     mm DAY JUN INT
+202612181200 108  4   2.0  -9  -9.0  -9 1010.0 1020.5 -9 -9.0   3.5  -5.0  50.0   4.0   -9.0 -9 -9 -9
+202612181200 159  8   5.5  -9  -9.0  -9 1012.0 1021.0 -9 -9.0  80.0  -2.0  60.0   5.0    1.5 -9 -9 -9
+202612181200 184 -9  -9.0  -9  -9.0  -9 1013.0 -999.0 -9 -9.0 -99.0 -99.0 -9.0  -9.0   -9.0 -9 -9 -9
+#7777END
+"""
+
+SONDE_TEXT = """# STN TM PA GH TA TD WD WS LAT LON
+47138 202612172315 1000 100 5.0 1.0 270 5 36.03 129.38
+47138 202612172318 900 950 0.0 -2.0 270 10 36.04 129.40
+47138 202612172320 800 1900 -4.0 -10.0 270 15 36.05 129.45
+47138 202612172325 700 3000 -10.0 -20.0 270 20 36.06 129.50
+47138 202612172335 500 5600 -25.0 -40.0 270 30 36.10 129.80
+47138 202612172345 260 10200 -50.0 -60.0 270 50 36.20 130.30
+47138 202612172346 240 10500 -52.0 -62.0 270 52 36.21 130.35
+47138 202612172350 300 9000 -45.0 -55.0 270 40 36.25 130.50
+"""
+
+
+class AsosTest(unittest.TestCase):
+    def test_parse_converts_kst_units_missing_and_limits(self):
+        rows = obs.parse_asos(ASOS_TEXT)
+        when = datetime(2026, 12, 18, 3, tzinfo=UTC)
+        self.assertEqual(rows[when, 108], {"ta": 3.5, "td": -5.0, "ps": 1020.5, "ws": 2.0, "wd": 90.0, "rn": 0.0})
+        self.assertIsNone(rows[when, 159]["ta"])  # 80 C is outside the limits
+        self.assertEqual(rows[when, 159]["wd"], 180.0)
+        self.assertEqual(rows[when, 159]["rn"], 1.5)
+        missing = rows[when, 184]
+        self.assertIsNone(missing["ps"])
+        self.assertIsNone(missing["rn"])  # -9 without a temperature is missing, not zero
+
+    def test_day_fetch_masks_key_and_never_raises_with_url(self):
+        class Response:
+            status_code = 200
+            content = ASOS_TEXT.encode()
+
+        class Session:
+            calls = []
+
+            def get(self, url, params, timeout):
+                self.calls.append(params["tm"])
+                return Response()
+
+        events = []
+        record = obs.asos_day(Session(), "SECRET", "20261218", emit=events.append, sleep=lambda _: None)
+        self.assertEqual(Session.calls[0], "202612180900")
+        self.assertEqual(list(record["hours"]), ["03"])
+        self.assertNotIn("SECRET", json.dumps(events))
+        lookup = obs.asos_lookup([record])
+        self.assertEqual(lookup[datetime(2026, 12, 18, 3, tzinfo=UTC), 108]["ta"], 3.5)
+
+
+class SondeTest(unittest.TestCase):
+    def test_raw_ascent_interpolates_standard_levels_and_stops_at_descent(self):
+        ascents = obs.parse_sonde_raw(SONDE_TEXT)
+        (stn, launch), levels = next(iter(ascents.items()))
+        self.assertEqual((stn, launch), (138, datetime(2026, 12, 17, 23, 15, tzinfo=UTC)))
+        values = obs.standard_levels(levels[:7])
+        self.assertAlmostEqual(values["700"]["t"], -10.0)
+        self.assertAlmostEqual(values["500"]["z"], 5600.0)
+        self.assertTrue(0.0 > values["850"]["t"] > -4.0)  # between the 900 and 800 hPa values
+        self.assertGreater(values["850"]["u"], 10.0)  # westerly
+        self.assertGreater(values["250"]["lon"], 130.3)
+
+    def test_day_keeps_the_ascent_under_its_synoptic_hour(self):
+        class Response:
+            status_code = 200
+            content = SONDE_TEXT.encode()
+
+        class Session:
+            def get(self, url, params, timeout):
+                return Response()
+
+        record = obs.sonde_day(Session(), "k", "20261218")
+        self.assertEqual(list(record["hours"]), ["00"])
+        self.assertIn("850", record["hours"]["00"]["138"])
+        lookup = obs.sonde_lookup([record])
+        self.assertIn((datetime(2026, 12, 18, 0, tzinfo=UTC), 138), lookup)
+
+
+def pack(model, cycle, leads, t2m, terrain, precip=0.5, stn="47108"):
+    n = len(leads)
+    return {"leads": leads, "stations": {stn: {"grid": {"terrain_m": terrain}, "t2m": [t2m] * n, "td2m": [-6.0] * n,
+                                              "u10": [0.0] * n, "v10": [3.0] * n, "mslp": [1021.5] * n,
+                                              "precip": [precip] * n}}}
+
+
+class ScoreTest(unittest.TestCase):
+    def setUp(self):
+        self.stations = {"47108": {"stn": 108, "lat": 37.57, "lon": 126.97, "elevation_m": 86.0}}
+        start = datetime(2026, 12, 18, tzinfo=UTC)
+        self.asos = {}
+        for hour in range(0, 24 * 12):
+            when = start + timedelta(hours=hour)
+            self.asos[when, 108] = {"ta": 3.0, "td": -5.0, "ps": 1020.0, "ws": 2.0, "wd": 180.0, "rn": 0.1}
+
+    def test_surface_sums_use_lapse_rate_correction_and_dz_limit(self):
+        leads = list(range(0, 241, 3))
+        packs = {("gfs", "2026121800"): pack("gfs", "2026121800", leads, 2.0, 186.0),
+                 ("cmc", "2026121800"): pack("cmc", "2026121800", leads, 2.0, 500.0)}
+        sums = scores.Sums()
+        scores.surface_scores(sums, packs, self.stations, self.asos)
+        gfs = sums.sums["00"]["gfs"]
+        n, total, _, _ = gfs["t2m"]["6"]
+        self.assertEqual(n, 1)
+        self.assertAlmostEqual(total, 2.0 + 0.65 - 3.0)
+        self.assertAlmostEqual(gfs["t2m_raw"]["6"][1], -1.0)
+        self.assertAlmostEqual(gfs["mslp"]["6"][1], 1.5)
+        self.assertAlmostEqual(gfs["ws10"]["6"][1], 1.0)
+        self.assertAlmostEqual(gfs["wind10"]["6"][1], 1.0)  # forecast from south 3 m/s, obs from south 2 m/s
+        self.assertAlmostEqual(gfs["precip6"]["6"][1], 1.0 - 0.6)  # two 3 h intervals vs six hours of 0.1
+        self.assertEqual(sums.table["00"]["gfs"]["precip6_0.1"]["6"], [1, 0, 0, 0])
+        self.assertEqual(sums.table["00"]["gfs"]["precip6_1"]["6"], [0, 1, 0, 0])  # 1.0 mm forecast, 0.6 observed
+        self.assertIn("precip24", gfs)
+        self.assertNotIn("cmc", sums.sums["00"])  # |dz| = 414 m > 300 m
+
+    def test_gross_temperature_check_uses_all_models(self):
+        leads = list(range(0, 241, 6))
+        packs = {(model, "2026121800"): pack(model, "2026121800", leads, 25.0, 86.0) for model in ("gfs", "aifs")}
+        sums = scores.Sums()
+        scores.surface_scores(sums, packs, self.stations, self.asos)
+        self.assertNotIn("t2m", sums.sums["00"]["gfs"])
+        self.assertIn("mslp", sums.sums["00"]["gfs"])
+
+    def test_upper_sums_follow_the_drifting_sonde(self):
+        lat, lon = np.arange(31.25, 40.76, 0.25), np.arange(122.25, 134.26, 0.25)
+        up = upper.UpperPack("gfs", "2026121800", lat, lon, upper.leads("gfs"))
+        grid_lon = np.broadcast_to(lon, (len(lat), len(lon)))
+        fields = {name: np.zeros((len(lat), len(lon))) for name in upper.FIELD_NAMES}
+        fields["t850"] = grid_lon - 130.0  # value grows eastward
+        fields["z500"] = np.full_like(grid_lon, 5600.0)
+        fields["u250"] = np.full_like(grid_lon, 40.0)
+        up.set_lead(24, fields)
+        decoded = upper.UpperPack.decode(up.encode())
+        self.assertEqual(decoded.filled(), [24])
+        sondes = {(datetime(2026, 12, 19, tzinfo=UTC), 138): {"850": {"t": 0.0, "lat": 36.0, "lon": 131.0},
+                                                               "500": {"z": 5590.0}, "250": {"u": 50.0, "v": 0.0}}}
+        sums = scores.Sums()
+        scores.upper_scores(sums, {("gfs", "2026121800"): decoded}, sondes, {138: (36.03, 129.38)})
+        cell = sums.sums["00"]["gfs"]
+        self.assertAlmostEqual(cell["t850"]["24"][1], 1.0, places=2)  # read at 131E, not at the launch site
+        self.assertAlmostEqual(cell["z500"]["24"][1], 10.0)
+        self.assertAlmostEqual(cell["ws250"]["24"][1], -10.0, places=2)
+
+    def test_day_summary_ranks_only_when_every_model_completed(self):
+        sums = scores.Sums()
+        for model in ("gfs", "cmc"):
+            for lead in scores.SURFACE_LEADS:
+                if model == "cmc" and lead == 120:
+                    continue
+                sums.add("00", model, "mslp", lead, 1.0)
+        record = scores.daily_record("20261218", sums, ["gfs", "cmc"], generated_at="x")
+        day = scores.summarize_day(record, {"surface": ["gfs", "cmc"], "upper": []})
+        self.assertNotIn("mslp", day["ranked"])
+        self.assertEqual(day["sums"]["mslp"]["gfs"][0], 20)
+        sums.add("00", "cmc", "mslp", 120, 1.0)
+        record = scores.daily_record("20261218", sums, ["gfs", "cmc"], generated_at="x")
+        self.assertIn("mslp", scores.summarize_day(record, {"surface": ["gfs", "cmc"], "upper": []})["ranked"])
+
+
+class FakeUpper:
+    def lead(self, cycle, lead):
+        if lead > 24:
+            raise base.NotReady("later")
+        lat, lon = np.arange(31.25, 40.76, 0.25), np.arange(122.25, 134.26, 0.25)
+        return lat, lon, {name: np.ones((len(lat), len(lon))) for name in upper.FIELD_NAMES}
+
+
+class JobTest(unittest.TestCase):
+    def test_run_cuts_upper_scores_and_summarizes_without_obs_key(self):
+        with tempfile.TemporaryDirectory() as root:
+            storage = collector.LocalStorage(root)
+            now = datetime(2026, 12, 19, 12, tzinfo=UTC)
+            leads = list(range(0, 241, 6))
+            collector.put_json(storage, collector.STATIONS_KEY,
+                               {"stations": [{"id": "47108", "stn": 108, "lat": 37.57, "lon": 126.97, "elevation_m": 86.0}]},
+                               "no-cache")
+            collector.put_json(storage, "meteogram/station/gfs/2026121800.aaaaaaaaaaaa.json",
+                               pack("gfs", "2026121800", leads, 2.0, 86.0), "x")
+            collector.put_json(storage, collector.INDEX_KEY, {"models": {"gfs": {"cycles": {
+                "2026121800": {"stations": "meteogram/station/gfs/2026121800.aaaaaaaaaaaa.json"}}}}}, "x")
+            obs_day = {"format": 1, "date": "20261218", "columns": list(obs.ASOS_FIELDS),
+                       "hours": {"06": {"108": [3.0, -5.0, 1020.0, 2.0, 180.0, 0.0]}}}
+            job.put_gz(storage, job.day_key("asos", "20261218"), obs_day)
+            events = []
+            verifier = job.Verifier(storage, now=now, emit=events.append, upper_factory=lambda model: FakeUpper())
+            index = mg_index = verifier.run(upper_models=("gfs",))
+            self.assertIn("2026121900", index["upper"]["gfs"])
+            self.assertEqual(index["upper"]["gfs"]["2026121900"]["filled"], 2)
+            self.assertFalse(index["upper"]["gfs"]["2026121900"]["complete"])
+            # The obs file was not registered by this run (no key), so register it and score again.
+            index["obs"]["asos"] = {"20261218": {"key": job.day_key("asos", "20261218"), "complete": True}}
+            collector.put_json(storage, job.INDEX_KEY, index, "no-cache")
+            job.Verifier(storage, now=now, emit=events.append, upper_factory=lambda model: FakeUpper()).run(
+                steps=("score", "summary"))
+            daily = job.get_gz(storage, job.daily_key("20261218"))
+            self.assertEqual(daily["sums"]["00"]["gfs"]["t2m"]["6"][0], 1)
+            summary = json.loads(storage.get(job.SUMMARY_KEY))
+            self.assertEqual(summary["days"][0]["date"], "20261218")
+            self.assertIn("t2m", summary["leads"]["sums"])
+            self.assertTrue(any(event["event"] == "verify_obs_skipped" for event in events))
+
+    def test_read_through_storage_never_writes_remote(self):
+        with tempfile.TemporaryDirectory() as a, tempfile.TemporaryDirectory() as b:
+            remote = collector.LocalStorage(b)
+            remote.put("x", b"remote", cache_control="", content_type="")
+            storage = job.ReadThroughStorage(collector.LocalStorage(a), remote)
+            self.assertEqual(storage.get("x"), b"remote")
+            storage.put("x", b"local", cache_control="", content_type="")
+            self.assertEqual(storage.get("x"), b"local")
+            storage.delete("x")
+            self.assertIsNone(storage.get("x"))
+            self.assertEqual(remote.get("x"), b"remote")
+
+
+class UpperSourceTest(unittest.TestCase):
+    def test_every_upper_model_has_a_source_and_physical_units(self):
+        with tempfile.TemporaryDirectory() as root:
+            for model in upper.MODELS:
+                upper.UpperSource(model, base.HttpCache(root))
+        with self.assertRaises(ValueError):
+            upper.UpperSource("kim", None)
+        values = upper.physical({"temperature_850": np.array([273.15]), "temperature_700": np.array([263.15]),
+                                 "specific_humidity_700": np.array([0.002]), "geopotential_500": np.array([5600 * upper.G]),
+                                 "wind_u_850": np.array([1.0]), "wind_v_850": np.array([2.0]),
+                                 "wind_u_250": np.array([3.0]), "wind_v_250": np.array([4.0])})
+        self.assertAlmostEqual(values["t850"][0], 0.0)
+        self.assertAlmostEqual(values["z500"][0], 5600.0)
+        self.assertTrue(-20 < values["td700"][0] < -10)
+        self.assertEqual(upper.leads("ukmo")[-1], 168)
+
+
+class LayoutTest(unittest.TestCase):
+    def test_r2_accepts_verify_keys(self):
+        for key in ("verify/index.json", "verify/summary.json", "verify/obs/asos/20261218.json.gz",
+                    "verify/obs/sonde/20261218.json.gz", "verify/daily/20261218.json.gz",
+                    "verify/upper/gfs/2026121800.0123456789ab.bin.gz"):
+            self.assertRegex(key, r2.KEY_PATTERN)
+        self.assertIsNone(r2.KEY_PATTERN.fullmatch("verify/other.json"))
+
+    def test_stations_add_every_asos_hidden_from_the_panel(self):
+        info = {108: {"lat": 37.57, "lon": 126.97, "elevation_m": 86.0, "source": "SFC"},
+                211: {"lat": 38.06, "lon": 128.17, "elevation_m": 200.0, "source": "SFC", "kma_name": "인제"},
+                999: {"lat": 37.0, "lon": 127.0, "elevation_m": 10.0, "source": "AWS"}}
+        built = stations.build_stations(info, "t")
+        ids = {station["id"]: station for station in built["stations"]}
+        self.assertTrue(ids["47108"]["panel"])
+        self.assertEqual((ids["47211"]["panel"], ids["47211"]["name"]), (False, "인제"))
+        self.assertNotIn("47999", ids)
+
+
+if __name__ == "__main__":
+    unittest.main()

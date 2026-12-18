@@ -1,0 +1,98 @@
+name: Model verification
+run-name: Verify ${{ inputs.command }}${{ inputs.dry_run && ' (dry run)' || '' }}
+# Manual dispatch only for now. How it is scheduled (GitHub cron or the Cloudflare Worker, ~4 a day)
+# is decided in the local session after the first dry runs (CLAUDE.md 7, local).
+on:
+  workflow_dispatch:
+    inputs:
+      command:
+        description: run = upper-air packs, obs, scores, summary; probe-kma-obs = log the two KMA obs answers only
+        type: choice
+        options: [run, probe-kma-obs]
+        default: run
+      dry_run:
+        description: Write to a run artifact instead of R2 (reads R2 read-only)
+        type: boolean
+        default: true
+      steps:
+        description: Steps of run
+        type: string
+        default: upper,obs,score,summary
+      models:
+        description: Upper-air models to cut
+        type: string
+        default: ecmwf,aifs,gfs,aigfs,cmc,icon,ukmo
+      minutes:
+        description: Time budget (minutes)
+        type: string
+        default: '25'
+permissions:
+  contents: read
+concurrency:
+  # One writer of verify/index.json at a time.
+  group: cds-verify
+  cancel-in-progress: false
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      PYTHONUTF8: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+      VERIFY_MAX_DZ_M: ${{ vars.VERIFY_MAX_DZ_M }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /public_charts/
+            /public_charts_verify.py
+            /requirements-public-charts.txt
+            /requirements-icon-charts.txt
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12.15'
+          cache: pip
+          cache-dependency-path: |
+            requirements-public-charts.txt
+            requirements-icon-charts.txt
+      - name: Install the runtime (pinned versions from the chart requirements)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ '${{ inputs.command }}' == run ]]; then
+            # ICON remapping and UKMO NetCDF use the chart stack.
+            python -m pip install -r requirements-icon-charts.txt
+          else
+            python -m pip install $(grep -E '^(numpy|requests)==' requirements-public-charts.txt)
+          fi
+      - name: Run
+        shell: bash
+        env:
+          PUBLIC_CHARTS_R2_ACCOUNT_ID: ${{ secrets.PUBLIC_CHARTS_R2_ACCOUNT_ID }}
+          PUBLIC_CHARTS_R2_ACCESS_KEY_ID: ${{ secrets.PUBLIC_CHARTS_R2_ACCESS_KEY_ID }}
+          PUBLIC_CHARTS_R2_SECRET_ACCESS_KEY: ${{ secrets.PUBLIC_CHARTS_R2_SECRET_ACCESS_KEY }}
+          PUBLIC_CHARTS_R2_BUCKET: ${{ secrets.PUBLIC_CHARTS_R2_BUCKET }}
+          KMA_APIHUB_AUTH_KEY: ${{ secrets.KMA_APIHUB_AUTH_KEY }}
+          COMMAND: ${{ inputs.command }}
+          STEPS: ${{ inputs.steps }}
+          MODELS: ${{ inputs.models }}
+          MINUTES: ${{ inputs.minutes }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          args=("$COMMAND" --steps "$STEPS" --models "$MODELS" --minutes "$MINUTES" --work "$RUNNER_TEMP/verify-work")
+          if [[ "$DRY_RUN" == true ]]; then
+            args+=(--dry-run --out "$RUNNER_TEMP/verify-out")
+          fi
+          python public_charts_verify.py "${args[@]}"
+      - name: Keep dry-run output
+        if: inputs.dry_run && always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: verify-dry-run
+          path: ${{ runner.temp }}/verify-out
+          if-no-files-found: ignore
+          retention-days: 3
