@@ -242,6 +242,28 @@ class CollectorTest(unittest.TestCase):
         # Complete cycles are skipped; only the index (and the still-open older cycle, none here) is written.
         self.assertEqual(self.storage.writes - writes, 1)
 
+    def test_station_list_uploaded_later_repacks_complete_cycles(self):
+        self.storage.delete(collector.STATIONS_KEY)
+        index, _, _ = self.run_once(360)
+        entry = index["models"]["gfs"]["cycles"]["2026121300"]
+        self.assertTrue(entry["complete"])
+        self.assertEqual(collector.load_json(self.storage, entry["stations"])["stations"], {})
+        old_pack, old_grid = entry["stations"], entry["grid"]
+
+        collector.put_json(self.storage, collector.STATIONS_KEY, {"stations": [
+            {"id": "47108", "lat": 37.57, "lon": 126.97, "elevation_m": 86.0}]}, collector.FRESH)
+        index, _, _ = self.run_once(360)
+        entry = index["models"]["gfs"]["cycles"]["2026121300"]
+        self.assertEqual(entry["grid"], old_grid)
+        self.assertNotEqual(entry["stations"], old_pack)
+        self.assertIsNone(self.storage.get(old_pack))
+        self.assertEqual(list(collector.load_json(self.storage, entry["stations"])["stations"]), ["47108"])
+        self.assertTrue(any(e.get("event") == "meteogram_repacked" for e in self.events))
+
+        writes = self.storage.writes
+        self.run_once(360)
+        self.assertEqual(self.storage.writes - writes, 1)
+
     def test_a_failed_lead_keeps_the_leads_before_it(self):
         index, job, _ = self.run_once(30, fail={12})
         entry = index["models"]["gfs"]["cycles"]["2026121300"]

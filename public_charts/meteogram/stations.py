@@ -89,7 +89,9 @@ SIDE_PANEL = (
     ("47188", "- 188 성산"),
     ("47189", "- 189 서귀포"),
 )
-STN_INF_URLS = ("https://apihub.kma.go.kr/api/typ01/url/stn_inf.php",)
+# 12-18: our key is answered only by apihub-pub (apihub.kma.go.kr timed out / 403 in Actions).
+STN_INF_URLS = ("https://apihub-pub.kma.go.kr/api/typ01/url/stn_inf.php",
+                "https://apihub.kma.go.kr/api/typ01/url/stn_inf.php")
 KOREA = {"south": 32.0, "north": 39.5, "west": 124.0, "east": 132.5}
 
 

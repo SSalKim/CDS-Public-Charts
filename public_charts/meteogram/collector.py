@@ -127,6 +127,12 @@ def grid_key(model, cycle, rev):
     return f"{PREFIX}grid/{model}/{cycle}.{rev}.bin"
 
 
+def stations_rev(stations):
+    """Short content hash of the station list a pack was built from."""
+    text = json.dumps(stations, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(text.encode()).hexdigest()[:8]
+
+
 def pack_key(model, cycle, rev):
     return f"{PREFIX}station/{model}/{cycle}.{rev}.json"
 
@@ -148,6 +154,7 @@ class Collector:
         index = load_json(self.storage, INDEX_KEY) or {"format": 1, "models": {}}
         stations = load_json(self.storage, STATIONS_KEY)
         self.stations = [station for station in (stations or {}).get("stations", []) if inside(station, BOX)]
+        self.stations_rev = stations_rev(self.stations)
         if stations is None:
             self.emit({"event": "meteogram_stations_missing"})
         for model, cycle in self.order(models):
@@ -173,6 +180,8 @@ class Collector:
         upgrade = mg.upgrade_variant(model, cycle)
         if upgrade and entry and entry.get("variant") != upgrade and self.upgrade(cycles, entry, model, cycle, upgrade):
             return
+        if entry and entry.get("stations_rev") != self.stations_rev and self.stations:
+            self.repack(entry, model, cycle)
         if entry and entry.get("complete"):
             return
         variant = entry.get("variant") if entry else mg.base_variant(model, cycle)
@@ -299,14 +308,16 @@ class Collector:
     def publish(self, cycles, entry, grid):
         blob = grid.encode()
         rev = hashlib.sha256(blob).hexdigest()[:12]
-        keys = {"grid": grid_key(grid.model, grid.cycle, rev), "stations": pack_key(grid.model, grid.cycle, rev)}
+        keys = {"grid": grid_key(grid.model, grid.cycle, rev),
+                "stations": pack_key(grid.model, grid.cycle, f"{rev}-{self.stations_rev}")}
         self.storage.put(keys["grid"], blob, cache_control=IMMUTABLE, content_type="application/octet-stream")
         put_json(self.storage, keys["stations"], station_pack(grid, self.stations, self.tie_m), IMMUTABLE)
         filled = grid.filled()
         record = {"rev": rev, **keys, "leads": len(grid.leads), "filled": len(filled),
                   "last_lead": max(filled) if filled else None,
                   "complete": len(filled) == len(grid.leads), "bytes": len(blob),
-                  "grid_note": grid.meta.get("grid_note"), "updated_at": self.now.isoformat(timespec="seconds")}
+                  "grid_note": grid.meta.get("grid_note"), "stations_rev": self.stations_rev,
+                  "updated_at": self.now.isoformat(timespec="seconds")}
         for name in ("variant", "estimated"):
             if grid.meta.get(name):
                 record[name] = grid.meta[name]
@@ -317,6 +328,24 @@ class Collector:
                    "filled": len(filled), "leads": len(grid.leads), "bytes": len(blob)})
         if entry:
             self.discard(entry, keep=keys)
+
+    def repack(self, entry, model, cycle):
+        """Rewrite a cycle's station pack after the station list changed (e.g. the list was uploaded
+        after the first collection, 12-18); the grid file stays."""
+        try:
+            grid = self.load(entry.get("grid"))
+            if grid is None:
+                return
+            key = pack_key(model, cycle, f"{entry['rev']}-{self.stations_rev}")
+            put_json(self.storage, key, station_pack(grid, self.stations, self.tie_m), IMMUTABLE)
+        except Exception as error:  # the next run tries again
+            self.failed(model, cycle, error)
+            return
+        old = entry.get("stations")
+        entry.update(stations=key, stations_rev=self.stations_rev)
+        if old and old != key:
+            self.drop(old)
+        self.emit({"event": "meteogram_repacked", "model": model, "cycle": cycle, "stations": len(self.stations)})
 
     def discard(self, entry, keep=None):
         for name in ("grid", "stations"):
