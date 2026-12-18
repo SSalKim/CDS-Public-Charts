@@ -2,7 +2,7 @@ const GITHUB_API = "https://api.github.com";
 const OWNER = "SSalKim";
 const REF = "main";
 const USER_AGENT = "cds-cloudflare-scheduler";
-const SCHEDULER_VERSION = "20261216-silent-run-watchdog-v4";
+const SCHEDULER_VERSION = "20261218-meteogram-v5";
 const ACTIVE_STATUSES = ["in_progress", "queued", "waiting", "pending", "requested"];
 // Once the production run has been going this long, one more run is dispatched to wait behind
 // it in the workflow's concurrency group, so GitHub starts it as soon as the slot frees instead
@@ -30,17 +30,26 @@ const WATCHDOG_MIN_RUN_MS = 10 * 60 * 1000;
 const CANCEL_AFTER_MS = 8 * 60 * 1000;
 const FORCE_CANCEL_AFTER_MS = 12 * 60 * 1000;
 const RETIRED_TARGETS = new Set(["gdm", "gdm-check", "dmdw"]);
+// Meteogram collection (meteogram.yml) shares one concurrency group across branches and a new
+// dispatch would replace a pending run, so any run that has not completed (and is not a stale
+// unstarted one) means skip. A collect run lasts up to ~25 minutes; ticks every 10 minutes.
 const TARGETS = {
   vtg: { repo: "CDS", workflow: "vtg.yml" },
   charts: {
     repo: "CDS-Public-Charts",
     workflow: "public_charts.yml",
     inputs: { dry_run: false, runner_mode: "auto", model: "all", max_leads: "2", force: false }
+  },
+  meteogram: {
+    repo: "CDS-Public-Charts",
+    workflow: "meteogram.yml",
+    inputs: { command: "collect", dry_run: false }
   }
 };
 const CRONS = {
   charts: "*/1 * * * *",
-  vtg: "9,19,29,39,49,59 * * * *"
+  vtg: "9,19,29,39,49,59 * * * *",
+  meteogram: "4,14,24,34,44,54 * * * *"
 };
 const LEGACY_CHARTS_CRON = "3,13,23,33,43,53 * * * *";
 const MINUTE_CHART_CRONS = new Set([CRONS.charts, "* * * * *", "0-59 * * * *", "0-59/1 * * * *"]);
@@ -151,6 +160,19 @@ export function createDispatcher(fetcher = fetch, now = () => Date.now()) {
         }
       }
     }
+    if (target === "meteogram") {
+      const recent = await githubRequest(`${base}/runs?per_page=10`, env.GITHUB_TOKEN);
+      if (!recent.ok || !Array.isArray(recent.data?.workflow_runs)) {
+        return { ok: false, target, skipped: true, status: recent.status,
+          reason: "Workflow status unavailable; dispatch skipped" };
+      }
+      const active = recent.data.workflow_runs.find(run => run.status !== "completed" &&
+        (run.status === "in_progress" || !(now() - Date.parse(run.created_at ?? "") >= STALE_UNSTARTED_MS)));
+      if (active) {
+        return { ok: true, target, skipped: true, run_id: active.id, run_status: active.status,
+          reason: "A meteogram run is already active or waiting" };
+      }
+    }
     if (target === "charts") {
       const recent = await githubRequest(`${base}/runs?branch=${REF}&per_page=5`, env.GITHUB_TOKEN);
       if (!recent.ok || !Array.isArray(recent.data?.workflow_runs)) {
@@ -180,10 +202,11 @@ export function createDispatcher(fetcher = fetch, now = () => Date.now()) {
     }
     if (!target && request.method === "GET") {
       return Response.json({ ok: true, service: USER_AGENT, version: SCHEDULER_VERSION, crons: CRONS,
-        allowedTargets: ["vtg", "cds", "charts", "both", "all"] });
+        allowedTargets: ["vtg", "cds", "charts", "meteogram", "both", "all"] });
     }
     const targets = target === "all" || target === "both" ? ["vtg", "charts"]
-      : target === "cds" || target === "vtg" ? ["vtg"] : target === "charts" ? ["charts"] : [];
+      : target === "cds" || target === "vtg" ? ["vtg"] : target === "charts" ? ["charts"]
+      : target === "meteogram" ? ["meteogram"] : [];
     if (!targets.length) return Response.json({ ok: false, reason: "Unknown target" }, { status: 400 });
     if (request.method !== "POST") {
       return Response.json({ ok: false, reason: "Manual dispatch requires authenticated POST" },
@@ -206,7 +229,7 @@ export function createDispatcher(fetcher = fetch, now = () => Date.now()) {
     // The two triggers overlap at VTG minutes; route by trigger, not minute.
     const cron = String(event.cron || "").trim().replace(/\s+/g, " ");
     const target = MINUTE_CHART_CRONS.has(cron) || cron === LEGACY_CHARTS_CRON ? "charts"
-      : cron === CRONS.vtg ? "vtg" : null;
+      : cron === CRONS.vtg ? "vtg" : cron === CRONS.meteogram ? "meteogram" : null;
     if (!target) {
       console.warn(JSON.stringify({ event: "scheduler_skipped", version: SCHEDULER_VERSION,
         cron: event.cron, ok: false, skipped: true, reason: "Unrecognized cron expression" }));

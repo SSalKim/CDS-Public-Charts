@@ -350,26 +350,30 @@ class CollectorTest(unittest.TestCase):
 
 
 class DemTest(unittest.TestCase):
-    def test_build_averages_blocks_places_tiles_and_crops_the_box(self):
+    def test_build_keeps_point_samples_places_tiles_and_crops_the_box(self):
         def reader(lat, lon):
             if (lat, lon) != (37, 127):
                 return None
             tile = np.zeros((dem.TILE, dem.TILE), dtype=np.float32)
-            tile[:3, :3] = [[90, 90, 90], [90, 90, 90], [90, 90, 120]]  # north-west corner block
-            tile[-3:, -3:] = 30  # south-east corner block
+            tile[0, 0] = 93.4  # north-west sample: 38.0 N, 127.0 E
+            tile[-1, -1] = 30  # south-east sample: 37 + 1/3600 N, 128 - 1/3600 E
+            tile[5, 5] = np.nan  # void
             return tile
-        blob, header = dem.build(reader)
+        box = {"south": 36.5, "north": 38.0, "west": 126.5, "east": 128.0}
+        blob, header = dem.build(reader, box)
         decoded, values = dem.decode(blob)
-        self.assertEqual(values.shape, (2280, 3000))
+        self.assertEqual(values.shape, (5400, 5400))
         self.assertEqual(decoded["tiles"], ["37N127E"])
-        self.assertEqual(dem.lookup(decoded, values, 37.999, 127.001), 93)
-        self.assertEqual(dem.lookup(decoded, values, 37.001, 127.999), 30)
-        self.assertEqual(dem.lookup(decoded, values, 36.5, 127.5), 0)
+        self.assertAlmostEqual(decoded["step_deg"], 1 / 3600)
+        self.assertEqual(dem.lookup(decoded, values, 38.0, 127.0), 93)
+        self.assertEqual(dem.lookup(decoded, values, 37.0 + 1 / 3600, 128.0 - 1 / 3600), 30)
+        self.assertEqual(dem.lookup(decoded, values, 37.9986, 127.0014), 0)
+        self.assertEqual(dem.lookup(decoded, values, 36.7, 126.7), 0)
         with self.assertRaises(ValueError):
-            dem.lookup(decoded, values, 38.8, 127.0)
+            dem.lookup(decoded, values, 38.1, 127.0)
 
     def test_tile_url(self):
-        self.assertTrue(dem.tile_url(33, 124).endswith("Copernicus_DSM_COG_30_N33_00_E124_00_DEM.tif"))
+        self.assertTrue(dem.tile_url(33, 124).endswith("Copernicus_DSM_COG_10_N33_00_E124_00_DEM.tif"))
 
 
 class StationsTest(unittest.TestCase):

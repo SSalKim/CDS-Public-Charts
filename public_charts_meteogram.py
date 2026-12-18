@@ -81,7 +81,8 @@ def run_dem(args, storage):
         blob, header = dem.build(dem.http_tile_reader(session))
     rev = hashlib.sha256(blob).hexdigest()[:12]
     key = f"{collector.PREFIX}dem.{rev}.bin"
-    storage.put(key, blob, cache_control=collector.IMMUTABLE, content_type="application/octet-stream")
+    storage.put(key, blob, cache_control=collector.IMMUTABLE, content_type="application/octet-stream",
+                max_bytes=dem.MAX_BYTES)
     index = collector.load_json(storage, collector.INDEX_KEY) or {"format": 1, "models": {}}
     old = (index.get("dem") or {}).get("key")
     index["dem"] = {"key": key, "bytes": len(blob), "nlat": header["nlat"], "nlon": header["nlon"],
