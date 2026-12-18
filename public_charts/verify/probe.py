@@ -12,8 +12,12 @@ from . import obs
 def probe(session, auth_key, *, emit=print, now=None):
     now = now or datetime.now(timezone.utc)
     valid = (now - timedelta(hours=3)).replace(minute=0, second=0, microsecond=0)
-    text = obs.fetch_text(session, obs.ASOS_URL, {"tm": obs.kst_tm(valid), "stn": "0", "help": "1"}, auth_key,
-                          label="asos") or ""
+    try:
+        text = obs.fetch_text(session, obs.ASOS_URL, {"tm": obs.kst_tm(valid), "stn": "0", "help": "1"}, auth_key,
+                              label="asos") or ""
+    except obs.ObsError as error:  # the sonde part still runs
+        emit(json.dumps({"event": "probe_asos_failed", "error": str(error)}))
+        text = ""
     show("asos", text, emit)
     rows = obs.parse_asos(text)
     emit(json.dumps({"event": "probe_asos_parsed", "rows": len(rows), "wd_degrees_per_unit": obs.wind_unit(text),
