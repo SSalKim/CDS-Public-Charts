@@ -675,7 +675,8 @@ class R2KeyTest(unittest.TestCase):
     def test_meteogram_keys_are_allowed_and_others_are_not(self):
         for key in ("meteogram/index.json", "meteogram/stations.json", "meteogram/dem.0123456789ab.bin",
                     "meteogram/grid/gfs/2026121300.0123456789ab.bin",
-                    "meteogram/station/ecmwf/2026121312.0123456789ab.json"):
+                    "meteogram/station/ecmwf/2026121312.0123456789ab.json",
+                    collector.pack_key("ecmwf", "2026121312", f"0123456789ab-{collector.stations_rev([])}")):
             self.assertTrue(r2.KEY_PATTERN.fullmatch(key), key)
         for key in ("meteogram/other.json", "meteogram/grid/gfs/2026121300.bin", "meteogram/../state/x"):
             self.assertFalse(r2.KEY_PATTERN.fullmatch(key), key)
