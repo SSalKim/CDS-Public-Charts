@@ -1,13 +1,16 @@
 """Meteogram stations: the viewer side-panel list (CDS aux-data.js kmaStations) plus every other ASOS
 station (``panel: false``, used by verification and hidden from the meteogram list).
 
-Coordinates and elevations come from KMA APIHUB station information (``stn_inf.php``), fetched in
-the workflow with the KMA_APIHUB_AUTH_KEY secret. The key is never printed: no raise_for_status(),
-no request URL in logs or errors, only the HTTP status and byte count.
+Coordinates and elevations come from the user's KMA station sheet (12-18), snapshotted into
+``kma_stations.csv`` (sheets 자동(AWS) and 공항(AIR)); the row whose observation period covers today is
+used. Refresh the CSV from the sheet when it changes. The APIHUB ``stn_inf.php`` reader is kept as a
+fallback; its key is never printed: no raise_for_status(), no request URL in logs or errors.
 """
+import csv
 import json
 import re
 import time
+from pathlib import Path
 
 # (WMO id, side-panel label). A label starting with "- " is a station under the regional centre above it.
 SIDE_PANEL = (
@@ -90,7 +93,11 @@ SIDE_PANEL = (
     ("47188", "- 188 성산"),
     ("47189", "- 189 서귀포"),
 )
-STN_INF_URLS = ("https://apihub.kma.go.kr/api/typ01/url/stn_inf.php",)
+# 12-18: our key is answered only by apihub-pub (apihub.kma.go.kr timed out / 403 in Actions).
+STN_INF_URLS = ("https://apihub-pub.kma.go.kr/api/typ01/url/stn_inf.php",
+                "https://apihub.kma.go.kr/api/typ01/url/stn_inf.php")
+SHEET_CSV = Path(__file__).with_name("kma_stations.csv")
+TYPE_RANK = {"ASOS": 0, "AMOS": 1, "AWS": 2}
 KOREA = {"south": 32.0, "north": 39.5, "west": 124.0, "east": 132.5}
 
 
@@ -169,6 +176,36 @@ def fetch_stn_inf(session, auth_key, *, kinds=("SFC", "AWS"), emit=print):
     return merged
 
 
+def current(row, today):
+    """True when the row's observation period (관측 시작일 ~ 관측 종료일, "~" = open) covers ``today``."""
+    start, end = row["start"].strip(), row["end"].strip()
+    return (start in ("~", "") or start <= today) and (end in ("~", "") or end >= today)
+
+
+def load_sheet(today, path=SHEET_CSV):
+    """{stn: {lat, lon, elevation_m, kma_name, source}} from the station sheet snapshot, current rows only.
+    ``today`` is an ISO date (KST). Two current rows for one number: ASOS, then AMOS, then AWS."""
+    result = {}
+    with open(path, encoding="utf-8", newline="") as handle:
+        for row in csv.DictReader(handle):
+            if not row["stn"].strip().isdigit() or not current(row, today):
+                continue
+            try:
+                lat, lon, elevation = float(row["lat"]), float(row["lon"]), float(row["elevation_m"])
+            except ValueError:
+                continue
+            if not (KOREA["south"] <= lat <= KOREA["north"] and KOREA["west"] <= lon <= KOREA["east"]):
+                continue
+            kind = row["type"].strip()
+            stn = int(row["stn"])
+            old = result.get(stn)
+            if old and TYPE_RANK.get(old["source"], 9) <= TYPE_RANK.get(kind, 9):
+                continue
+            result[stn] = {"lat": round(lat, 5), "lon": round(lon, 5), "elevation_m": round(elevation, 2),
+                           "kma_name": row["name"].strip().rstrip(" *"), "source": kind}
+    return result
+
+
 def decode_text(body):
     for encoding in ("utf-8", "euc-kr"):
         try:
@@ -178,7 +215,7 @@ def decode_text(body):
     return body.decode("utf-8", errors="replace")
 
 
-def build_stations(info, generated_at):
+def build_stations(info, generated_at, source="KMA APIHUB stn_inf"):
     """Side-panel stations first (``panel: true``, the meteogram list), then every other ASOS (SFC)
     station (``panel: false``) so the station packs double as the verification forecasts (plan 12-18)."""
     stations, missing = [], []
@@ -191,12 +228,12 @@ def build_stations(info, generated_at):
                          "elevation_m": entry["elevation_m"], "source": entry.get("source")})
     listed = {station["stn"] for station in side_panel_stations()}
     for stn, entry in sorted(info.items()):
-        if stn in listed or entry.get("source") != "SFC":
+        if stn in listed or entry.get("source") not in ("SFC", "ASOS"):
             continue
         stations.append({"id": f"47{stn:03}", "stn": stn, "name": entry.get("kma_name") or str(stn), "group": None,
                          "panel": False, "lat": entry["lat"], "lon": entry["lon"],
-                         "elevation_m": entry["elevation_m"], "source": "SFC"})
-    return {"format": 1, "generated_at": generated_at, "source": "KMA APIHUB stn_inf", "stations": stations,
+                         "elevation_m": entry["elevation_m"], "source": entry["source"]})
+    return {"format": 1, "generated_at": generated_at, "source": source, "stations": stations,
             "missing": missing}
 
 

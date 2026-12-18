@@ -1,4 +1,5 @@
 import json
+import os
 import struct
 import tempfile
 import unittest
@@ -242,6 +243,28 @@ class CollectorTest(unittest.TestCase):
         # Complete cycles are skipped; only the index (and the still-open older cycle, none here) is written.
         self.assertEqual(self.storage.writes - writes, 1)
 
+    def test_station_list_uploaded_later_repacks_complete_cycles(self):
+        self.storage.delete(collector.STATIONS_KEY)
+        index, _, _ = self.run_once(360)
+        entry = index["models"]["gfs"]["cycles"]["2026121300"]
+        self.assertTrue(entry["complete"])
+        self.assertEqual(collector.load_json(self.storage, entry["stations"])["stations"], {})
+        old_pack, old_grid = entry["stations"], entry["grid"]
+
+        collector.put_json(self.storage, collector.STATIONS_KEY, {"stations": [
+            {"id": "47108", "lat": 37.57, "lon": 126.97, "elevation_m": 86.0}]}, collector.FRESH)
+        index, _, _ = self.run_once(360)
+        entry = index["models"]["gfs"]["cycles"]["2026121300"]
+        self.assertEqual(entry["grid"], old_grid)
+        self.assertNotEqual(entry["stations"], old_pack)
+        self.assertIsNone(self.storage.get(old_pack))
+        self.assertEqual(list(collector.load_json(self.storage, entry["stations"])["stations"]), ["47108"])
+        self.assertTrue(any(e.get("event") == "meteogram_repacked" for e in self.events))
+
+        writes = self.storage.writes
+        self.run_once(360)
+        self.assertEqual(self.storage.writes - writes, 1)
+
     def test_a_failed_lead_keeps_the_leads_before_it(self):
         index, job, _ = self.run_once(30, fail={12})
         entry = index["models"]["gfs"]["cycles"]["2026121300"]
@@ -414,6 +437,38 @@ class StationsTest(unittest.TestCase):
 
 
 SAMPLE_BYTES = StationsTest.SAMPLE.encode("euc-kr")
+
+
+class StationSheetTest(unittest.TestCase):
+    CSV = """sheet,type,stn,name,end,start,lat,lon,elevation_m
+AWS,ASOS,100,대관령,2006-11-06,~,37.68691,128.75876,842.52
+AWS,ASOS,100,대관령,~,2006-11-07,37.67713,128.71834,772.43
+AWS,ASOS,108,서울,~,~,37.57142,126.96580,85.67
+AWS,AWS,175,진도(레) *,~,2019-08-01,34.47211,126.32380,478.51
+AWS,ASOS,175,진도(첨찰산),2019-08-01,~,34.47211,126.32380,478.51
+AWS,ASOS,211,인제,~,2027-01-01,38.06,128.17,200.0
+AIR,AMOS,113,인천공항,~,~,37.46282,126.43881,7.10
+AWS,AWS,113,영종도,~,~,37.49,126.49,10.0
+"""
+
+    def test_rows_current_today_with_asos_before_amos_before_aws(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = os.path.join(temp, "sheet.csv")
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write(self.CSV)
+            info = stations.load_sheet("2026-12-19", path)
+        self.assertEqual(info[100]["elevation_m"], 772.43)
+        self.assertEqual((info[175]["source"], info[175]["kma_name"]), ("AWS", "진도(레)"))
+        self.assertNotIn(211, info)  # starts in the future
+        self.assertEqual((info[113]["source"], info[113]["kma_name"]), ("AMOS", "인천공항"))
+        built = stations.build_stations(info, "t", source="sheet")
+        others = [s["stn"] for s in built["stations"] if not s["panel"]]
+        self.assertEqual(others, [])  # 108/100/113/175 are side-panel stations; no other ASOS here
+
+    def test_snapshot_covers_the_side_panel(self):
+        built = stations.build_stations(stations.load_sheet("2026-12-19"), "t", source="sheet")
+        self.assertEqual(built["missing"], ["47118"])  # 원주공항 is not in the sheet
+        self.assertGreater(sum(not s["panel"] for s in built["stations"]), 30)
 
 
 class KmaProbeTest(unittest.TestCase):
