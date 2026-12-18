@@ -113,6 +113,38 @@ class SondeTest(unittest.TestCase):
         lookup = obs.sonde_lookup([record])
         self.assertIn((datetime(2026, 12, 18, 0, tzinfo=UTC), 138), lookup)
 
+    def test_archive_files_keep_the_00_and_12_utc_ascents(self):
+        # upp_raw_down layout (probe 12-18): one file per sounding, descent files too, wind in knots.
+        def block(utc, rows):
+            head = (f"Date: 2026-12-18 08:19:55 (UTC {utc})\tNumber of  probe: X1\n\nStation information\n"
+                    "Station No : 47138\nLongitude  :  129.38\nLatitude   :  36.03\nAltitude(m):  44\n\nSounding Data\n\n"
+                    "Time(min:sec)   P(hPa)   T(C)   U(%)   Wspd(knot)   Wdir(deg)   Lon(deg)   Lat(deg)   Alt(m)   "
+                    "Geo(gpm)   Dew(deg)   Asc(m/m)\n")
+            return head + "".join(f"000:{n:02d} {p} {t} 50.0 {ws} 270.0 {129.38 + n / 100:.4f} 36.03 {z} {z} {td} {asc}\n"
+                                  for n, (p, t, td, z, ws, asc) in enumerate(rows))
+        up = [(1000, 5.0, 1.0, 100, 10, 300), (900, 0.0, -2.0, 950, 20, 300), (800, -4.0, -10.0, 1900, 30, 300),
+              (700, -10.0, -20.0, 3000, 40, 300), (500, -25.0, -40.0, 5600, 60, 300), (300, -45, -60, 9100, 80, 300),
+              (200, -55, -70, 11800, 90, 300), (250, -40, -65, 10300, 100, -300)]
+        down = [(10, -40, -80, 30000, 30, 0), (12, -40, -80, 29000, 30, -2000), (14, -40, -80, 28000, 30, -2000)]
+        text = (block("2026-12-17 23:19:55", down) + block("2026-12-17 23:19:55", up)
+                + block("2026-12-18 05:19:55", up))
+        ascents = obs.parse_sonde_raw(text)
+        self.assertEqual(len(ascents[138, datetime(2026, 12, 17, 23, 19, 55, tzinfo=UTC)]), 7)  # stops at the top
+
+        class Response:
+            status_code = 200
+            content = text.encode()
+
+        class Session:
+            def get(self, url, params, timeout):
+                return Response()
+
+        record = obs.sonde_day(Session(), "secret-key", "20261218")
+        self.assertEqual(list(record["hours"]), ["00"])  # the 06 UTC sounding is not verified
+        level = record["hours"]["00"]["138"]["700"]
+        self.assertAlmostEqual(level["z"], 3000.0)
+        self.assertAlmostEqual(level["u"], 40 * obs.KNOT, places=1)  # knots -> m/s, westerly
+
 
 def pack(model, cycle, leads, t2m, terrain, precip=0.5, stn="47108"):
     n = len(leads)

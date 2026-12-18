@@ -249,9 +249,63 @@ def _sonde_time(token):
     return None
 
 
+KNOT = 0.514444
+SONDE_BLOCK_COLUMNS = {"p": "P(hPa)", "t": "T(C)", "rh": "U(%)", "ws": "Wspd(knot)", "wd": "Wdir(deg)",
+                       "lon": "Lon(deg)", "lat": "Lat(deg)", "z": "Geo(gpm)", "td": "Dew(deg)", "asc": "Asc(m/m)"}
+
+
+def parse_sonde_files(text):
+    """{(stn, launch utc): [level dicts]} from the upp_raw_down archive (probe 12-18): one text file per
+    sounding, each "Date: <KST> (UTC <launch>) Number of probe: ...", "Station No : 47102", then a
+    "Time(min:sec) P(hPa) T(C) U(%) Wspd(knot) Wdir(deg) Lon(deg) Lat(deg) Alt(m) Geo(gpm) Dew(deg)
+    Asc(m/m)" table of 1 s rows. A launch comes as an ascent file and a descent file (Asc < 0); only
+    the ascent up to its highest point is kept, and of two ascents of one launch the longer one."""
+    ascents = {}
+    lines = text.splitlines()
+    starts = [n for n, line in enumerate(lines) if line.startswith("Date:")] + [len(lines)]
+    for begin, end in zip(starts, starts[1:]):
+        block = lines[begin:end]
+        match = re.search(r"UTC\s+(\d{4}-\d{2}-\d{2})\s+(\d{2}:\d{2}:\d{2})", block[0])
+        station = next((re.search(r"Station\s+No\s*:\s*(\d+)", line) for line in block[:12]
+                        if re.search(r"Station\s+No\s*:", line)), None)
+        header = next((n for n, line in enumerate(block) if "P(hPa)" in line and "T(C)" in line), None)
+        if not match or not station or header is None:
+            continue
+        launch = datetime.strptime(" ".join(match.groups()), "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
+        names = block[header].split()
+        index = {key: names.index(label) for key, label in SONDE_BLOCK_COLUMNS.items() if label in names}
+        if not {"p", "t"} <= index.keys():
+            continue
+        rows = []
+        for line in block[header + 1:]:
+            parts = line.split()
+            if len(parts) < len(names):
+                continue
+            value = lambda key: _number(parts[index[key]]) if key in index else None
+            level = {"p": value("p"), "z": value("z"), "t": value("t"), "td": value("td"), "rh": value("rh"),
+                     "wd": value("wd"), "ws": value("ws"), "lat": value("lat"), "lon": value("lon"), "asc": value("asc")}
+            if level["ws"] is not None and level["ws"] >= 0:
+                level["ws"] *= KNOT
+            rows.append(level)
+        rising = [row["asc"] for row in rows if row["asc"] is not None]
+        if not rows or (rising and sorted(rising)[len(rising) // 2] < 0):
+            continue  # descent file
+        heights = [row["z"] if row["z"] is not None else -1e9 for row in rows]
+        top = max(range(len(rows)), key=heights.__getitem__)
+        levels = [{key: value for key, value in row.items() if key != "asc"} for row in rows[:top + 1]
+                  if row["p"] is not None and 50 <= row["p"] <= 1100]
+        key = (int(station.group(1)) % 1000, launch)
+        if levels and len(levels) > len(ascents.get(key, [])):
+            ascents[key] = levels
+    return ascents
+
+
 def parse_sonde_raw(text):
-    """{(stn, launch utc): [level dicts]} from upp_raw_down text. Columns are found by name in the
-    last '#' header line that names a pressure and a temperature column."""
+    """{(stn, launch utc): [level dicts]} from upp_raw_down text. The archive of per-sounding files
+    goes to ``parse_sonde_files``; otherwise columns are found by name in the last '#' header line
+    that names a pressure and a temperature column."""
+    if re.search(r"^Date:.*UTC", text[:2000], re.M):
+        return parse_sonde_files(text)
     columns = None
     ascents, rows = {}, []
     for line in text.splitlines():
@@ -341,9 +395,13 @@ def sonde_day(session, auth_key, day, *, emit=None, sleep=time.sleep, synoptic_w
     ascents = parse_sonde_raw(text)
     result = {}
     for (stn, launch), levels in ascents.items():
-        nominal = (launch + timedelta(hours=synoptic_window_h)).replace(minute=0, second=0)
+        # The synoptic hour this launch is for: the next 00 or 12 UTC at most synoptic_window_h ahead
+        # (launches run ~40 min early; 06/18 UTC soundings fall outside and are skipped).
+        nominal = (launch + timedelta(hours=synoptic_window_h)).replace(minute=0, second=0, microsecond=0)
         nominal = nominal.replace(hour=12 if nominal.hour >= 12 else 0)
-        if launch < nominal - timedelta(hours=synoptic_window_h) or not start <= nominal < start + timedelta(days=1):
+        if not launch <= nominal + timedelta(minutes=30) or nominal - launch > timedelta(hours=synoptic_window_h):
+            continue
+        if not start <= nominal < start + timedelta(days=1):
             continue
         # Descent records repeat pressures after the burst; keep the ascending part only.
         ascending, lowest = [], None

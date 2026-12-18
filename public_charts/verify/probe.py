@@ -40,6 +40,14 @@ def probe(session, auth_key, *, emit=print, now=None):
                      "head": lines[:70], "second_file_head": lines[starts[1]:starts[1] + 40] if len(starts) > 1 else []},
                     ensure_ascii=False))
     ascents = obs.parse_sonde_raw(text)
+    temp_tm = (now - timedelta(hours=12)).replace(hour=0, minute=0, second=0, microsecond=0)
+    try:
+        temp = obs.fetch_text(session, obs.SONDE_URL.replace("upp_raw_down.php", "upp_temp.php"),
+                              {"tm": temp_tm.strftime("%Y%m%d%H%M"), "stn": "0", "pa": "0", "help": "1"},
+                              auth_key, label="upp_temp") or ""
+        show("upp_temp", temp, emit)
+    except obs.ObsError as error:
+        emit(json.dumps({"event": "probe_upp_temp_failed", "error": str(error)}))
     emit(json.dumps({"event": "probe_sonde_parsed", "ascents": len(ascents),
                      "stations": sorted({stn for stn, _ in ascents}),
                      "launches": sorted({launch.isoformat() for _, launch in ascents})[:12],
