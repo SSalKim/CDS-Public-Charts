@@ -28,6 +28,13 @@ def probe(session, auth_key, *, emit=print, now=None):
                      "disposition": response.headers.get("Content-Disposition")}))
     text = obs.decode_text(raw).replace(auth_key, "***") if response.status_code == 200 else ""
     show("sonde", text, emit)
+    lines = text.splitlines()
+    starts = [n for n, line in enumerate(lines) if line.startswith("Date:")]
+    emit(json.dumps({"event": "probe_sonde_layout", "files": len(starts),
+                     "stations": [lines[n + 2].strip() for n in starts if n + 2 < len(lines)][:80],
+                     "dates": [lines[n][:60] for n in starts][:80],
+                     "head": lines[:70], "second_file_head": lines[starts[1]:starts[1] + 40] if len(starts) > 1 else []},
+                    ensure_ascii=False))
     ascents = obs.parse_sonde_raw(text)
     emit(json.dumps({"event": "probe_sonde_parsed", "ascents": len(ascents),
                      "stations": sorted({stn for stn, _ in ascents}),
