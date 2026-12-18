@@ -1,4 +1,5 @@
-"""Default meteogram stations: the viewer side-panel list (CDS aux-data.js kmaStations).
+"""Meteogram stations: the viewer side-panel list (CDS aux-data.js kmaStations) plus every other ASOS
+station (``panel: false``, used by verification and hidden from the meteogram list).
 
 Coordinates and elevations come from KMA APIHUB station information (``stn_inf.php``), fetched in
 the workflow with the KMA_APIHUB_AUTH_KEY secret. The key is never printed: no raise_for_status(),
@@ -180,14 +181,23 @@ def decode_text(body):
 
 
 def build_stations(info, generated_at):
+    """Side-panel stations first (``panel: true``, the meteogram list), then every other ASOS (SFC)
+    station (``panel: false``) so the station packs double as the verification forecasts (plan 12-18)."""
     stations, missing = [], []
     for station in side_panel_stations():
         entry = info.get(station["stn"])
         if entry is None:
             missing.append(station["id"])
             continue
-        stations.append({**station, "lat": entry["lat"], "lon": entry["lon"],
+        stations.append({**station, "panel": True, "lat": entry["lat"], "lon": entry["lon"],
                          "elevation_m": entry["elevation_m"], "source": entry.get("source")})
+    listed = {station["stn"] for station in side_panel_stations()}
+    for stn, entry in sorted(info.items()):
+        if stn in listed or entry.get("source") != "SFC":
+            continue
+        stations.append({"id": f"47{stn:03}", "stn": stn, "name": entry.get("kma_name") or str(stn), "group": None,
+                         "panel": False, "lat": entry["lat"], "lon": entry["lon"],
+                         "elevation_m": entry["elevation_m"], "source": "SFC"})
     return {"format": 1, "generated_at": generated_at, "source": "KMA APIHUB stn_inf", "stations": stations,
             "missing": missing}
 

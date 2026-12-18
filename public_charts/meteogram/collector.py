@@ -147,6 +147,10 @@ class Collector:
         self.emit = emit or (lambda event: print(json.dumps(event, ensure_ascii=False), flush=True))
         self.summary = {"published": [], "added_leads": 0, "errors": []}
 
+    @property
+    def stations_rev(self):
+        return stations_rev(getattr(self, "stations", []))
+
     def expired(self):
         return self.deadline is not None and self.clock() >= self.deadline
 
@@ -154,7 +158,6 @@ class Collector:
         index = load_json(self.storage, INDEX_KEY) or {"format": 1, "models": {}}
         stations = load_json(self.storage, STATIONS_KEY)
         self.stations = [station for station in (stations or {}).get("stations", []) if inside(station, BOX)]
-        self.stations_rev = stations_rev(self.stations)
         if stations is None:
             self.emit({"event": "meteogram_stations_missing"})
         for model, cycle in self.order(models):
@@ -200,7 +203,30 @@ class Collector:
             self.close(source)
         if not added:
             return
-        self.publish(cycles, entry, grid)
+        self.publish(cycles, entry, grid, upper=self.upper_pack(entry, grid, source))
+
+    def upper_pack(self, entry, grid, source):
+        """Upper-air verification pack from the fields the source kept while downloading (ECMWF
+        APIHUB gb1 holds the pressure levels too); returns its key, the previous key, or None."""
+        previous = (entry or {}).get("upper")
+        collected = {lead: value for (cycle, lead), value in getattr(source, "upper", {}).items() if cycle == grid.cycle}
+        if not collected:
+            return previous
+        from ..verify import upper
+        try:
+            pack = upper.merge_pack(self.storage.get(previous) if previous else None, grid.model, grid.cycle, collected,
+                                    meta={"attribution": grid.meta.get("attribution"), "source": grid.meta.get("grid_note")})
+        except Exception as error:  # the meteogram must not fail because of verification
+            self.failed(grid.model, grid.cycle, error, lead="upper")
+            return previous
+        if pack is None:
+            return previous
+        blob = pack.encode()
+        key = f"verify/upper/{grid.model}/{grid.cycle}.{hashlib.sha256(blob).hexdigest()[:12]}.bin.gz"
+        self.storage.put(key, blob, cache_control=IMMUTABLE, content_type="application/gzip")
+        self.emit({"event": "meteogram_upper", "model": grid.model, "cycle": grid.cycle,
+                   "leads": sorted(collected), "filled": len(pack.filled()), "bytes": len(blob)})
+        return key
 
     def upgrade(self, cycles, entry, model, cycle, variant):
         """Collect ``variant`` once it exists; True while it does (the first grid then stops)."""
@@ -305,11 +331,14 @@ class Collector:
             self.emit({"event": "meteogram_leads", "model": grid.model, "cycle": grid.cycle, "added": added})
         return added
 
-    def publish(self, cycles, entry, grid):
+    def publish(self, cycles, entry, grid, upper=None):
         blob = grid.encode()
         rev = hashlib.sha256(blob).hexdigest()[:12]
         keys = {"grid": grid_key(grid.model, grid.cycle, rev),
                 "stations": pack_key(grid.model, grid.cycle, f"{rev}-{self.stations_rev}")}
+        upper = upper if upper is not None else (entry or {}).get("upper")
+        if upper:
+            keys["upper"] = upper
         self.storage.put(keys["grid"], blob, cache_control=IMMUTABLE, content_type="application/octet-stream")
         put_json(self.storage, keys["stations"], station_pack(grid, self.stations, self.tie_m), IMMUTABLE)
         filled = grid.filled()
@@ -348,7 +377,7 @@ class Collector:
         self.emit({"event": "meteogram_repacked", "model": model, "cycle": cycle, "stations": len(self.stations)})
 
     def discard(self, entry, keep=None):
-        for name in ("grid", "stations"):
+        for name in ("grid", "stations", "upper"):
             key = entry.get(name)
             if key and (keep is None or key != keep.get(name)):
                 self.drop(key)
@@ -390,8 +419,10 @@ def http_source_factory(work):
             from .ecmwf_kma import KmaEcmwfFiles, KmaEcmwfSource
             root.mkdir(parents=True, exist_ok=True)
             session = requests.Session()
+            from ..verify.upper import leads as upper_leads
             files = KmaEcmwfFiles(session, (os.environ.get("KMA_APIHUB_AUTH_KEY") or "").strip(), str(root))
             source = KmaEcmwfSource(files, mg.MeteogramSource(model, base.HttpCache(root / "static"), "0p1"))
+            source.upper_leads = set(upper_leads("ecmwf"))
 
             def cleanup():
                 session.close()
