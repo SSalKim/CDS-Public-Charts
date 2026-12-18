@@ -1,0 +1,147 @@
+"""KIM global (KIMG, ne57) through the APIHUB box API ``nwp_nc_vars_down.php`` (user applied 12-18).
+
+The API cuts one variable of one lead out of the global 1 h files (``g576_v091_glob_etc.2byte.1hr``)
+on the server and returns a small NetCDF-4 (91 x 68 points for the meteogram box, ~33 kB), so KIM
+can be hourly without downloading 340 MB per lead. Probe 12-18 (Actions, ``probe-kma-kim``):
+
+- Only ``apihub-pub.kma.go.kr`` takes our key (``apihub.kma.go.kr`` answers 403).
+- 00/12 UTC: hourly 0-135 h, then 3-hourly to 288 h; 06/18 UTC: hourly 0-87 h.
+- One variable per call (``vars`` takes a single name). Names as in the files: t2m, td2m, u10m,
+  v10m, psl, topo, slmsk, prec_acc (run total, mm), precl/precc, rh2m, q2m, ps.
+- 0.5-2 s per call, but about one call in five hangs and ends in a 504 after ~50 s: retried.
+- Grid 1/12 deg, latitudes at 1/24 deg offsets (33.0417 ...), ascending axes.
+- "파일 없음" (no file) for a lead not out yet; "변수 없음" for an unknown variable.
+
+Per lead: t2m, td2m, u10m, v10m, psl and prec_acc (6 calls); precipitation is the prec_acc
+difference with the previous lead. Static: topo and slmsk (1 = land) from lead 0.
+
+The key never reaches a log: no raise_for_status, errors are re-raised without the URL.
+"""
+import io
+import threading
+
+import numpy as np
+import requests
+
+from .. import sources as base
+
+BASE = "https://apihub-pub.kma.go.kr/api/typ06/url/nwp_nc_vars_down.php"
+# One grid row/column beyond the meteogram box on every side (box_slices keeps those).
+AREA = {"lon1": "124.4", "lat1": "32.9", "lon2": "132.1", "lat2": "38.8"}
+SURFACE = {"temperature_2m": "t2m", "dewpoint_2m": "td2m", "wind_u_10m": "u10m", "wind_v_10m": "v10m",
+           "pressure_msl": "psl"}
+ATTEMPTS = 4
+MAX_BYTES = 4 * 1024 * 1024
+
+
+class KimApiError(RuntimeError):
+    """A KIM API request failed; the message never holds the request URL."""
+
+
+def leads(cycle):
+    if int(cycle[8:]) in (0, 12):
+        return list(range(0, 136)) + list(range(138, 289, 3))
+    return list(range(0, 88))
+
+
+class KimApi:
+    def __init__(self, session, auth_key, *, sleep=None):
+        import time
+        self.session, self.auth_key = session, auth_key
+        self.sleep = sleep or time.sleep
+        self.requests = self.retries = 0
+
+    def get(self, cycle, lead, name):
+        """(lat, lon, values) of one variable on the box, ascending axes."""
+        if not self.auth_key:
+            raise KimApiError("KMA_APIHUB_AUTH_KEY is not set")
+        params = {"group": "KIMG", "data": "U", "vars": name, "tmfc": cycle, "hf": str(lead), "dataType": "NC",
+                  **AREA, "authKey": self.auth_key}
+        for attempt in range(ATTEMPTS):
+            last = attempt == ATTEMPTS - 1
+            try:
+                response = self.session.get(BASE, params=params, timeout=(10, 40))
+            except requests.RequestException as error:
+                if last:
+                    raise base.SourceDeferred(f"kim_api_{type(error).__name__}") from None
+                self.retries += 1
+                self.sleep(2 * (attempt + 1))
+                continue
+            self.requests += 1
+            body, status = response.content, response.status_code
+            response.close()
+            if status in (429, 500, 502, 503, 504):
+                if last:
+                    raise base.SourceDeferred(f"kim_api_http_{status}")
+                self.retries += 1
+                self.sleep(2 * (attempt + 1))
+                continue
+            if status != 200:
+                raise KimApiError(f"KIM API HTTP {status}")
+            if len(body) > MAX_BYTES:
+                raise KimApiError("KIM API answer larger than expected")
+            if body.startswith(b"\x89HDF"):
+                return read(body, name)
+            text = body[:300].decode("euc-kr", errors="replace").replace(self.auth_key, "***")
+            if "파일 없음" in text or "not exist" in text:
+                raise base.NotReady(f"KIM {cycle} +{lead}h not published")
+            raise KimApiError(f"KIM API answered text: {' '.join(text.split())[:120]}")
+        raise AssertionError("unreachable")
+
+
+def read(body, name):
+    import h5py
+    from .kim import unpack
+    with h5py.File(io.BytesIO(body), "r") as data:
+        lat = np.asarray(data["lat"][()], dtype=np.float64)
+        lon = np.asarray(data["lon"][()], dtype=np.float64)
+        values = unpack(data[name])
+    if lat[0] > lat[-1]:
+        lat, values = lat[::-1], values[::-1]
+    if np.any(np.diff(lat) <= 0) or np.any(np.diff(lon) <= 0):
+        raise KimApiError("KIM API axes are not monotonic")
+    return np.round(lat, 4), np.round(lon, 4), values
+
+
+class KimApiSource:
+    """Meteogram source: ``static`` and ``lead`` like ``sources.MeteogramSource``."""
+
+    model = "kim"
+
+    def __init__(self, api):
+        self.api = api
+        self._totals, self._locks, self._guard = {}, {}, threading.Lock()
+
+    def _boxed(self, cycle, lead, names):
+        from .sources import _box
+        decoded = {}
+        for key, name in names.items():
+            lat, lon, values = self.api.get(cycle, lead, name)
+            decoded[key] = base.Decoded(values, lat, lon, {})
+        return _box(decoded)
+
+    def static(self, cycle):
+        lat, lon, boxed = self._boxed(cycle, 0, {"terrain_height": "topo", "land_mask": "slmsk"})
+        land = (np.rint(boxed["land_mask"]) == 1).astype(np.float64)
+        return lat, lon, boxed["terrain_height"], land, "kim slmsk"
+
+    def total(self, cycle, lead):
+        """Boxed run-total precipitation (mm), fetched once per (cycle, lead)."""
+        with self._guard:
+            lock = self._locks.setdefault((cycle, lead), threading.Lock())
+        with lock:
+            if (cycle, lead) not in self._totals:
+                self._totals[cycle, lead] = self._boxed(cycle, lead, {"precipitation": "prec_acc"})[2]["precipitation"]
+            return self._totals[cycle, lead]
+
+    def lead(self, cycle, lead):
+        from .sources import physical, previous_lead
+        _, _, fields = self._boxed(cycle, lead, SURFACE)
+        previous = previous_lead("kim", cycle, lead)
+        total = self.total(cycle, lead)
+        if previous is None:
+            rain = np.zeros_like(total)
+        else:
+            rain = total - self.total(cycle, previous)
+        fields["precipitation"] = np.maximum(np.nan_to_num(rain), 0.0)
+        return physical(fields)

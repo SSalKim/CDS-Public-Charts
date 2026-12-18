@@ -8,7 +8,7 @@ import numpy as np
 
 from public_charts import r2
 from public_charts import sources as base
-from public_charts.meteogram import collector, dem, grid, kma_probe, stations
+from public_charts.meteogram import collector, dem, ecmwf_kma, grid, kim, kim_api, kim_probe, kma_probe, stations
 from public_charts.meteogram import sources as mg
 
 
@@ -105,10 +105,17 @@ class PlanTest(unittest.TestCase):
     def test_lead_plans(self):
         self.assertEqual(mg.leads("ecmwf", "2026121300")[-3:], [348, 354, 360])
         self.assertEqual(mg.leads("ecmwf", "2026121306")[-1], 144)
-        self.assertEqual(len(mg.leads("gfs", "2026121300")), 121)
+        self.assertEqual(mg.leads("ecmwf", "2026121300")[88:94], [88, 89, 90, 93, 96, 99])
+        self.assertEqual(mg.leads("ecmwf", "2026121300")[108:111], [144, 150, 156])
+        self.assertEqual(len(mg.leads("gfs", "2026121300")), 201)
         self.assertEqual(mg.leads("aifs", "2026121300")[:3], [0, 6, 12])
         self.assertEqual(mg.leads("cmc", "2026121312")[-1], 240)
         self.assertEqual(mg.previous_lead("ecmwf", "2026121300", 150), 144)
+        self.assertEqual((len(mg.leads("icon", "2026121300")), mg.leads("icon", "2026121306")[-1]), (113, 120))
+        self.assertEqual((len(mg.leads("ukmo", "2026121312")), mg.leads("ukmo", "2026121318")[-1]), (89, 69))
+        self.assertEqual(mg.leads("ukmo", "2026121300")[53:57], [53, 54, 57, 60])
+        self.assertEqual(mg.leads("ukmo", "2026121300")[84:87], [144, 150, 156])
+        self.assertEqual(mg.leads("aigfs", "2026121300")[-1], 360)
         self.assertIsNone(mg.previous_lead("gfs", "2026121300", 0))
 
     def test_candidate_cycles_respect_delay_lookback_and_cycle_hours(self):
@@ -124,6 +131,31 @@ class PlanTest(unittest.TestCase):
         np.testing.assert_allclose(mg.bilinear(field, np.array([0.5, 1.5]), np.array([0.25, 2.5])),
                                    [[3.0, 25.5], [4.0, 26.5]])
 
+    def test_ukmo_rain_windows_tile_the_previous_lead_interval(self):
+        from public_charts.ukmo import native_interval
+        for cycle in ("2026121300", "2026121306"):
+            plan = mg.leads("ukmo", cycle)
+            for previous, lead in zip(plan, plan[1:]):
+                windows = [(hour - native_interval(hour), hour) for hour in mg.ukmo_rain_hours(lead, previous)]
+                self.assertEqual(windows[0][0], previous, lead)
+                self.assertEqual(windows[-1][1], lead)
+                self.assertTrue(all(a[1] == b[0] for a, b in zip(windows, windows[1:])))
+
+    def test_dewpoint_from_relative_humidity(self):
+        self.assertAlmostEqual(float(mg.dewpoint_from_relative_humidity(293.15, 100)), 293.15, places=6)
+        self.assertAlmostEqual(float(mg.dewpoint_from_relative_humidity(293.15, 50)) - 273.15, 9.3, delta=0.1)
+
+    def test_variants_and_grid_notes(self):
+        self.assertEqual((mg.base_variant("ecmwf", "2026121306"), mg.upgrade_variant("ecmwf", "2026121306")), ("0p1", None))
+        self.assertEqual((mg.base_variant("ecmwf", "2026121312"), mg.upgrade_variant("ecmwf", "2026121312")), ("kma0p1", None))
+        self.assertIsNone(mg.upgrade_variant("gfs", "2026121306"))
+        self.assertIn("APIHUB", mg.grid_note("ecmwf", "kma0p1"))
+        self.assertIsNone(mg.base_variant("gfs"))
+        self.assertIn("0.1 deg", mg.grid_note("ecmwf", "0p1"))
+        self.assertIn("0.25 deg", mg.grid_note("ecmwf", "0p25"))
+        with self.assertRaises(ValueError):
+            mg.MeteogramSource("gfs", None, "0p1")
+
     def test_physical_units(self):
         boxed = {"temperature_2m": np.array([273.15]), "dewpoint_2m": np.array([263.15]),
                  "wind_u_10m": np.array([1.0]), "wind_v_10m": np.array([-2.0]),
@@ -137,11 +169,14 @@ class PlanTest(unittest.TestCase):
 
 
 class FakeSource:
-    def __init__(self, model, ready_until, fail=None):
+    def __init__(self, model, ready_until, fail=None, variant=None, absent=False):
         self.model, self.ready_until, self.fail = model, ready_until, fail or set()
+        self.variant, self.absent = variant, absent
         self.cleaned = 0
 
     def static(self, cycle):
+        if self.absent:
+            raise base.NotReady("variant not published yet")
         lat, lon = axes()
         terrain = np.full((len(lat), len(lon)), 100.0)
         return lat, lon, terrain, np.ones_like(terrain), "fake"
@@ -152,7 +187,8 @@ class FakeSource:
         if lead > self.ready_until:
             raise base.NotReady("not yet")
         lat, lon = axes()
-        return {name: np.full((len(lat), len(lon)), float(lead)) for name in grid.FIELD_NAMES}
+        value = float(lead) + (0.5 if self.variant == "0p1" else 0.0)
+        return {name: np.full((len(lat), len(lon)), value) for name in grid.FIELD_NAMES}
 
     def cleanup(self):
         self.cleaned += 1
@@ -185,12 +221,12 @@ class CollectorTest(unittest.TestCase):
     def test_incremental_runs_replace_revisions_and_finish_the_cycle(self):
         index, job, sources = self.run_once(9)
         entry = index["models"]["gfs"]["cycles"]["2026121300"]
-        self.assertEqual((entry["filled"], entry["last_lead"], entry["complete"]), (4, 9, False))
+        self.assertEqual((entry["filled"], entry["last_lead"], entry["complete"]), (10, 9, False))
         self.assertTrue(all(source.cleaned for source in sources))
         first = entry["grid"]
         pack = collector.load_json(self.storage, entry["stations"])
         self.assertEqual(list(pack["stations"]), ["47108"])
-        self.assertEqual(pack["stations"]["47108"]["t2m"][:5], [0.0, 3.0, 6.0, 9.0, None])
+        self.assertEqual(pack["stations"]["47108"]["t2m"][8:11], [8.0, 9.0, None])
         self.assertEqual(pack["stations"]["47108"]["grid"]["rule"], "land_min_elevation_diff")
 
         index, _, _ = self.run_once(360)
@@ -211,7 +247,7 @@ class CollectorTest(unittest.TestCase):
         entry = index["models"]["gfs"]["cycles"]["2026121300"]
         series = grid.GridSeries.decode(self.storage.get(entry["grid"]))
         # The rest of the failed lead's batch is kept; the gap is retried by the next run.
-        self.assertEqual(series.filled(), [0, 3, 6, 9, 15, 18, 21])
+        self.assertEqual(series.filled(), list(range(12)) + [13, 14, 15])
         self.assertEqual(job.summary["errors"][0]["lead"], 12)
         index, _, _ = self.run_once(30)
         self.assertEqual(index["models"]["gfs"]["cycles"]["2026121300"]["last_lead"], 30)
@@ -229,6 +265,83 @@ class CollectorTest(unittest.TestCase):
         job = collector.Collector(self.storage, source_factory=None, now=datetime(2026, 12, 13, 7, tzinfo=timezone.utc))
         order = job.order(["gfs", "cmc"])
         self.assertEqual(order[:3], [("gfs", "2026121300"), ("cmc", "2026121300"), ("gfs", "2026121218")])
+
+    def run_ecmwf(self, base_until, fine_until=None):
+        """ECMWF with the 0.25 deg grid ready to ``base_until`` and the 0.1 deg grid to ``fine_until``
+        (None: not published)."""
+        sources = []
+
+        def factory(model, variant=None):
+            fine = variant == "0p1"
+            sources.append(FakeSource(model, fine_until if fine else base_until, variant=variant,
+                                      absent=fine and fine_until is None))
+            return sources[-1]
+        job = collector.Collector(self.storage, source_factory=factory, now=datetime(2026, 12, 13, 13, tzinfo=timezone.utc),
+                                  emit=self.events.append)
+        # The swap is no longer used by any model (user 12-18); exercise the mechanism with the old rule.
+        from unittest import mock
+
+        def old_base(model, cycle=None):
+            return "kma0p1" if int(cycle[8:]) in (0, 12) else "0p25"
+        with mock.patch.object(mg, "base_variant", old_base), \
+                mock.patch.object(mg, "upgrade_variant", lambda model, cycle=None: "0p1" if old_base(model, cycle) == "0p25" else None):
+            index = job.run(["ecmwf"])
+        self.ecmwf_index = index["models"]["ecmwf"]["cycles"]
+        return self.ecmwf_index["2026121306"], sources
+
+    def test_ecmwf_publishes_0p25_then_swaps_in_0p1(self):
+        entry, _ = self.run_ecmwf(360)
+        self.assertEqual((entry["variant"], entry["complete"]), ("0p25", True))
+        # 00/12 UTC start from APIHUB 0.1 deg and are never upgraded.
+        main = self.ecmwf_index["2026121300"]
+        self.assertEqual((main["variant"], main["complete"]), ("kma0p1", True))
+        self.assertIn("APIHUB", main["grid_note"])
+        self.assertIn("0.25", entry["grid_note"])
+        first = dict(entry)
+
+        # 0.1 deg is published but only partly collected: a pending grid, the 0.25 deg cycle stays.
+        entry, sources = self.run_ecmwf(360, fine_until=30)
+        self.assertEqual((entry["grid"], entry["variant"]), (first["grid"], "0p25"))
+        pending = entry["upgrade"]
+        self.assertEqual((pending["variant"], pending["filled"]), ("0p1", 11))
+        self.assertIsNotNone(self.storage.get(pending["grid"]))
+        self.assertTrue(all(source.cleaned for source in sources))
+
+        entry, _ = self.run_ecmwf(360, fine_until=360)
+        self.assertEqual((entry["variant"], entry["complete"]), ("0p1", True))
+        self.assertIn("0.1", entry["grid_note"])
+        self.assertNotIn("upgrade", entry)
+        for key in (first["grid"], first["stations"], pending["grid"]):
+            self.assertIsNone(self.storage.get(key), key)
+        series = grid.GridSeries.decode(self.storage.get(entry["grid"]))
+        self.assertEqual(series.meta["variant"], "0p1")
+        pack = collector.load_json(self.storage, entry["stations"])
+        self.assertEqual(pack["stations"]["47108"]["t2m"][1], 3.5)
+        self.assertTrue(any(event.get("event") == "meteogram_upgraded" for event in self.events))
+
+        # Once swapped, nothing more is fetched for the cycle.
+        writes = self.storage.writes
+        _, sources = self.run_ecmwf(360, fine_until=360)
+        self.assertEqual(self.storage.writes - writes, 1)
+
+    def test_retention_also_drops_a_pending_upgrade(self):
+        self.run_ecmwf(360)
+        entry, _ = self.run_ecmwf(360, fine_until=6)
+        pending = entry["upgrade"]["grid"]
+        job = collector.Collector(self.storage, source_factory=lambda model, variant=None: FakeSource(model, -1),
+                                  now=datetime(2026, 12, 28, 7, tzinfo=timezone.utc), emit=self.events.append)
+        index = job.run([])
+        self.assertNotIn("2026121306", index["models"]["ecmwf"]["cycles"])
+        self.assertIsNone(self.storage.get(pending))
+
+    def test_estimated_fields_are_marked(self):
+        def factory(model, variant=None):
+            return FakeSource(model, 12)
+        job = collector.Collector(self.storage, source_factory=factory, now=self.now, emit=self.events.append)
+        index = job.run(["aigfs"])
+        entry = index["models"]["aigfs"]["cycles"]["2026121300"]
+        self.assertEqual(entry["estimated"], ["td2m"])
+        self.assertEqual(grid.GridSeries.decode(self.storage.get(entry["grid"])).meta["estimated"], ["td2m"])
 
     def test_deadline_stops_before_fetching(self):
         index, job, _ = self.run_once(360, deadline=0, clock=lambda: 1)
@@ -315,6 +428,129 @@ class KmaProbeTest(unittest.TestCase):
         self.assertIn("file e010 ***", text)
 
 
+class KimProbeTest(unittest.TestCase):
+    def test_probe_never_prints_the_key_and_stops_when_nothing_is_published(self):
+        calls = []
+
+        class Response:
+            status_code, headers = 200, {"Content-Disposition": "file SECRET-KEY"}
+
+            def iter_content(self, size):
+                yield b"error SECRET-KEY not found"
+
+            def close(self):
+                pass
+
+        class Session:
+            def get(self, url, params, timeout, stream):
+                calls.append(params)
+                return Response()
+        lines = []
+        kim_probe.probe(Session(), "SECRET-KEY", now=datetime(2026, 12, 17, 19, tzinfo=timezone.utc),
+                        emit=lines.append, sleep=lambda seconds: None, mode="files")
+        self.assertNotIn("SECRET-KEY", "\n".join(lines))
+        self.assertEqual([call["tmfc"] for call in calls][:2], ["2026121718", "2026121712"])
+        self.assertTrue(all(call["nwp"] == "kimgr" for call in calls))
+
+
+def kim_file(lead, acc_total, window=(None, None)):
+    """A small KIM-like etc file: 1/12 deg axes around the box, int16 with scale/offset."""
+    import io as _io
+    import h5py
+    lat = np.arange(32.5, 39.2, 1 / 12)
+    lon = np.arange(124.0, 132.5, 1 / 12)
+    buffer = _io.BytesIO()
+    with h5py.File(buffer, "w") as data:
+        data["lats"], data["lons"] = lat.astype(np.float32), lon.astype(np.float32)
+        data["time"] = np.array([float(lead)], dtype=np.float32)
+        start = window[0] if window[0] is not None else max(lead - 3, 0)
+        data["time_bnds"] = np.array([start, lead], dtype=np.float32)
+        shape = (len(lat), len(lon))
+
+        def put(name, value, scale, offset, extra=()):
+            raw = np.full(extra + (1,) + shape, round((value - offset) / scale), dtype=np.int16)
+            data[name] = raw
+            data[name].attrs["scale_factor"] = np.array([scale], dtype=np.float32)
+            data[name].attrs["add_offset"] = np.array([offset], dtype=np.float32)
+        put("topo", 120.0, 0.1, 2995.1)
+        put("slmsk", 1.0, 1.0, 0.0)
+        put("t2m", 270.15 + lead, 0.01, 265.51, (1,))
+        put("td2m", 263.15, 0.01, 250.55, (1,))
+        put("u10m", 2.0, 0.01, 0.38, (1,))
+        put("v10m", -1.0, 0.01, 0.64, (1,))
+        put("psl", 102000.0, 1.0, 100658.0)
+        put("precl", 0.75, 0.01, 21.16)
+        put("precc", 0.25, 0.01, 5.58)
+        put("prec_acc", acc_total, 0.1, 50.9)
+    return buffer.getvalue()
+
+
+class KimTest(unittest.TestCase):
+    class Response:
+        def __init__(self, status, body):
+            self.status_code, self.content = status, body
+
+        def close(self):
+            pass
+
+    def session(self, files):
+        test = self
+
+        class Session:
+            calls = []
+
+            def get(self, url, params, timeout):
+                self.calls.append(params)
+                key = (params["tmfc"], int(params["ef"]))
+                if key not in files:
+                    return test.Response(200, b"# file not exist (g576_v091_easia_etc.2byte.ft999.x.nc) KEY-1")
+                return test.Response(200, files[key])
+        return Session()
+
+    def test_leads(self):
+        self.assertEqual((len(kim.leads("2026121712")), kim.leads("2026121712")[-1]), (97, 288))
+        self.assertEqual(kim.leads("2026121706")[-1], 87)
+        self.assertEqual(mg.leads("kim", "2026121700")[134:138], [134, 135, 138, 141])
+        self.assertEqual((mg.leads("kim", "2026121700")[-1], mg.leads("kim", "2026121706")[-1]), (288, 87))
+
+    def test_static_and_lead_fields(self):
+        files = {("2026121712", 0): kim_file(0, 0.0), ("2026121712", 3): kim_file(3, 1.0),
+                 ("2026121712", 6): kim_file(6, 3.0, window=(0, 6))}
+        source = kim.KimSource(kim.KimFiles(self.session(files), "KEY-1"))
+        lat, lon, terrain, land, note = source.static("2026121712")
+        self.assertEqual(note, "kim slmsk")
+        self.assertAlmostEqual(float(terrain.mean()), 120.0, places=1)
+        self.assertTrue(np.all(land == 1))
+        self.assertLessEqual(lat[0], 33.0)
+        self.assertGreaterEqual(lon[-1], 132.0)
+        first = source.lead("2026121712", 3)
+        self.assertEqual(list(first), list(grid.FIELD_NAMES))
+        self.assertAlmostEqual(float(first["t2m"].mean()), 0.0, places=1)
+        self.assertAlmostEqual(float(first["td2m"].mean()), -10.0, places=1)
+        self.assertAlmostEqual(float(first["mslp"].mean()), 1020.0, places=1)
+        # precl + precc over the 3 h window
+        self.assertAlmostEqual(float(first["precip"].mean()), 1.0, places=2)
+        # A 0-6 h window is not the lead interval: run totals are differenced instead.
+        second = source.lead("2026121712", 6)
+        self.assertAlmostEqual(float(second["precip"].mean()), 2.0, places=2)
+
+    def test_missing_file_is_not_ready_and_the_key_stays_out_of_errors(self):
+        source = kim.KimSource(kim.KimFiles(self.session({}), "KEY-1"))
+        with self.assertRaises(base.NotReady) as caught:
+            source.lead("2026121712", 3)
+        self.assertNotIn("KEY-1", str(caught.exception))
+
+        class Broken:
+            def get(self, url, params, timeout):
+                raise kim.requests.ConnectionError(f"failed {url}?authKey={params['authKey']}")
+        with self.assertRaises(base.SourceDeferred) as caught:
+            kim.KimFiles(Broken(), "KEY-1", sleep=lambda seconds: None).get("2026121712", 0)
+        self.assertNotIn("KEY-1", str(caught.exception))
+        self.assertIsNone(caught.exception.__cause__)
+        with self.assertRaises(kim.KimError):
+            kim.KimFiles(Broken(), "").get("2026121712", 0)
+
+
 class R2KeyTest(unittest.TestCase):
     def test_meteogram_keys_are_allowed_and_others_are_not(self):
         for key in ("meteogram/index.json", "meteogram/stations.json", "meteogram/dem.0123456789ab.bin",
@@ -327,3 +563,182 @@ class R2KeyTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def kma_ecmwf_file(path, lead):
+    """A small GRIB1 file shaped like the APIHUB e010 Asia file (north first, tp run total in m)."""
+    import eccodes as ec
+    with open(path, "wb") as stream:
+        for param, value in ((167, 280.0), (168, 270.0), (165, 2.0), (166, -1.0), (151, 101000.0), (228, 0.001 * lead)):
+            handle = ec.codes_grib_new_from_samples("regular_ll_sfc_grib1")
+            for key, setting in (("Ni", 31), ("Nj", 21), ("latitudeOfFirstGridPointInDegrees", 40.0),
+                                 ("latitudeOfLastGridPointInDegrees", 30.0), ("longitudeOfFirstGridPointInDegrees", 120.0),
+                                 ("longitudeOfLastGridPointInDegrees", 135.0), ("iDirectionIncrementInDegrees", 0.5),
+                                 ("jDirectionIncrementInDegrees", 0.5), ("jScansPositively", 0), ("paramId", param),
+                                 ("stepRange", str(lead))):
+                ec.codes_set(handle, key, setting)
+            values = np.full((21, 31), value)
+            if param != 228:  # (tp keeps full packing precision)
+                values[0] += 50.0  # northernmost row (40N): must end up outside the box after the flip
+            ec.codes_set_values(handle, values.ravel())
+            ec.codes_write(handle, stream)
+            ec.codes_release(handle)
+
+
+class KmaEcmwfTest(unittest.TestCase):
+    class Files:
+        def __init__(self, work, ready_until):
+            self.work, self.ready_until, self.calls = work, ready_until, []
+
+        def get(self, cycle, lead):
+            self.calls.append(lead)
+            if lead > self.ready_until:
+                raise base.NotReady("not yet")
+            path = f"{self.work}/{lead}.gb1"
+            kma_ecmwf_file(path, lead)
+            return path
+
+    class Static:
+        def __init__(self, ready):
+            self.ready, self.asked = ready, []
+
+        def static(self, cycle):
+            self.asked.append(cycle)
+            if cycle not in self.ready:
+                raise base.NotReady("no open data yet")
+            lat, lon = np.arange(30.0, 40.01, 0.5), np.arange(120.0, 135.01, 0.5)
+            rows, columns = grid.box_slices(lat, lon)
+            lat, lon = lat[rows], lon[columns]
+            terrain = np.zeros((len(lat), len(lon)))
+            return lat, lon, terrain, np.ones_like(terrain), "ecmwf lsm"
+
+    def test_leads_decode_flip_box_and_difference_the_run_total(self):
+        with tempfile.TemporaryDirectory() as work:
+            files = self.Files(work, 96)
+            source = ecmwf_kma.KmaEcmwfSource(files, self.Static({"2026121306"}))
+            lat, _, _, _, note = source.static("2026121312")
+            self.assertEqual(note, "ecmwf lsm (open data 0.1 deg)")
+            self.assertEqual(source.static_source.asked, ["2026121312", "2026121306"])
+            fields = source.lead("2026121312", 93)
+            self.assertEqual(fields["t2m"].shape, (len(lat), len(source._axes[1])))
+            np.testing.assert_allclose(fields["t2m"], 280.0 - 273.15)
+            np.testing.assert_allclose(fields["mslp"], 1010.0)
+            # tp is 1 mm per hour since 0 h: 90 -> 93 h is 3 mm.
+            np.testing.assert_allclose(fields["precip"], 3.0, atol=1e-3)
+            self.assertEqual(files.calls, [93, 90])
+            source.lead("2026121312", 96)
+            self.assertEqual(files.calls, [93, 90, 96])  # 93 h was memoised
+            np.testing.assert_allclose(source.lead("2026121312", 0)["precip"], 0.0)
+            with self.assertRaises(base.NotReady):
+                source.lead("2026121312", 99)
+            # A source that never built the grid (grid loaded from R2) still boxes on the static axes.
+            fresh = ecmwf_kma.KmaEcmwfSource(self.Files(work, 96), self.Static({"2026121312"}))
+            self.assertEqual(fresh.lead("2026121312", 3)["t2m"].shape, fields["t2m"].shape)
+
+    def test_files_scrub_the_key_and_map_missing_files(self):
+        class Response:
+            def __init__(self, body, status=200):
+                self.body, self.status_code = body, status
+
+            def iter_content(self, _):
+                yield self.body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_):
+                return False
+
+        class Session:
+            def __init__(self, body, status=200):
+                self.body, self.status = body, status
+
+            def get(self, url, params=None, **_):
+                return Response(self.body, self.status)
+
+        with tempfile.TemporaryDirectory() as work:
+            missing = ecmwf_kma.KmaEcmwfFiles(Session("file is not exist".encode("euc-kr")), "SECRET", work)
+            with self.assertRaises(base.NotReady):
+                missing.get("2026121712", 3)
+            odd = ecmwf_kma.KmaEcmwfFiles(Session(b"bad key SECRET"), "SECRET", work)
+            with self.assertRaises(ecmwf_kma.KmaEcmwfError) as caught:
+                odd.get("2026121712", 3)
+            self.assertNotIn("SECRET", str(caught.exception))
+            with self.assertRaises(base.SourceDeferred):
+                ecmwf_kma.KmaEcmwfFiles(Session(b"", 503), "SECRET", work).get("2026121712", 3)
+            with self.assertRaises(ecmwf_kma.KmaEcmwfError):
+                ecmwf_kma.KmaEcmwfFiles(Session(b""), "", work).get("2026121712", 3)
+            import os
+            self.assertEqual(os.listdir(work), [])
+        self.assertEqual(ecmwf_kma.file_path("2026121712", 93),
+                         "/ARCV/GRIB/MODL/ECMW/T127/202612/1712/e010_v025_hfp_asia_h093.202612171200.gb1")
+
+
+def kim_api_file(name, value):
+    import io
+    import h5py
+    lat = np.arange(32.9583, 38.80, 1 / 12)
+    lon = np.arange(124.4167, 132.10, 1 / 12)
+    stream = io.BytesIO()
+    with h5py.File(stream, "w") as data:
+        data["lat"], data["lon"] = lat.astype(np.float32), lon.astype(np.float32)
+        data[name] = np.full((len(lat), len(lon)), value, dtype=np.float32)
+    return stream.getvalue()
+
+
+class KimApiTest(unittest.TestCase):
+    class Response:
+        def __init__(self, status, body):
+            self.status_code, self.content = status, body
+
+        def close(self):
+            pass
+
+    def session(self, values, ready_until, flaky=()):
+        test = self
+
+        class Session:
+            calls = []
+
+            def get(self, url, params, timeout):
+                key = (params["vars"], int(params["hf"]))
+                self.calls.append(key)
+                if key in flaky and self.calls.count(key) == 1:
+                    return test.Response(504, b"<html>504 Gateway Time-out</html>")
+                if int(params["hf"]) > ready_until:
+                    return test.Response(200, "# ERROR: 파일 없음 (x.nc) KEY-1".encode("euc-kr"))
+                if params["vars"] not in values:
+                    return test.Response(200, "# ERROR: 변수 없음 KEY-1".encode("euc-kr"))
+                return test.Response(200, kim_api_file(params["vars"], values[params["vars"]](int(params["hf"]))))
+        return Session()
+
+    def test_static_lead_rain_and_errors(self):
+        values = {"t2m": lambda h: 280.0, "td2m": lambda h: 270.0, "u10m": lambda h: 1.0, "v10m": lambda h: 2.0,
+                  "psl": lambda h: 101300.0, "prec_acc": lambda h: 0.5 * h, "topo": lambda h: 120.0,
+                  "slmsk": lambda h: 1.0}
+        session = self.session(values, 136, flaky={("t2m", 138)})
+        api = kim_api.KimApi(session, "KEY-1", sleep=lambda _: None)
+        source = kim_api.KimApiSource(api)
+        lat, lon, terrain, land, note = source.static("2026121712")
+        self.assertEqual(note, "kim slmsk")
+        self.assertTrue(lat[0] <= 33.0 < lat[1] and lat[-2] < 38.7 <= lat[-1])
+        self.assertTrue(np.all(land == 1) and np.all(terrain == 120.0))
+        fields = source.lead("2026121712", 135)
+        np.testing.assert_allclose(fields["precip"], 0.5)
+        np.testing.assert_allclose(fields["t2m"], 280.0 - 273.15, atol=1e-4)
+        session.ready = 138
+        with self.assertRaises(base.NotReady):
+            source.lead("2026121712", 138)
+        bad = kim_api.KimApi(self.session({}, 10), "KEY-1", sleep=lambda _: None)
+        with self.assertRaises(kim_api.KimApiError) as caught:
+            bad.get("2026121712", 1, "t2m")
+        self.assertNotIn("KEY-1", str(caught.exception))
+        with self.assertRaises(kim_api.KimApiError):
+            kim_api.KimApi(session, "").get("2026121712", 1, "t2m")
+
+    def test_retries_a_gateway_timeout(self):
+        values = {"t2m": lambda h: 280.0}
+        session = self.session(values, 10, flaky={("t2m", 3)})
+        api = kim_api.KimApi(session, "KEY-1", sleep=lambda _: None)
+        api.get("2026121712", 3, "t2m")
+        self.assertEqual((api.requests, api.retries), (2, 1))
