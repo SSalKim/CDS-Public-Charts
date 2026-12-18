@@ -61,13 +61,13 @@ class KimApi:
         self.sleep = sleep or time.sleep
         self.requests = self.retries = 0
 
-    def get(self, cycle, lead, name, *, data="U", area=AREA, reader=None):
+    def get(self, cycle, lead, name, *, data="U", area=AREA, reader=None, extra=None):
         """(lat, lon, values) of one variable on the box, ascending axes. ``data="P"`` is the pressure-level
         group (user 12-18); ``reader(body, name)`` then decodes its levels."""
         if not self.auth_key:
             raise KimApiError("KMA_APIHUB_AUTH_KEY is not set")
         params = {"group": "KIMG", "data": data, "vars": name, "tmfc": cycle, "hf": str(lead), "dataType": "NC",
-                  **area, "authKey": self.auth_key}
+                  **area, **(extra or {}), "authKey": self.auth_key}
         reader = reader or read
         for attempt in range(ATTEMPTS):
             last = attempt == ATTEMPTS - 1

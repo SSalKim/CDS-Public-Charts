@@ -268,13 +268,19 @@ class UpperSource:
         api = self.kim_api()
         names = [self._kim_names[kind]] if kind in self._kim_names else list(KIM_NAMES[kind])
         for name in names:
+            # The pressure group needs lvl_lst (probe 12-18: without it "요청한 등압면을 찾을 수 없음");
+            # one call per level.
+            result = {}
             try:
-                lat, lon, values = api.get(cycle, lead, name, data="P", area=KIM_AREA,
-                                           reader=lambda body, var: read_levels(body, var, levels))
+                for level in levels:
+                    lat, lon, values = api.get(cycle, lead, name, data="P", area=KIM_AREA,
+                                               extra={"lvl_lst": str(level)},
+                                               reader=lambda body, var, level=level: read_levels(body, var, (level,)))
+                    result[level] = base.Decoded(values[level], lat, lon, {})
             except KimUnknownVariable:
                 continue
             self._kim_names[kind] = name
-            return {level: base.Decoded(values[level], lat, lon, {}) for level in levels}
+            return result
         raise ValueError(f"KIM pressure group has none of {KIM_NAMES[kind]}")
 
     def kim(self, cycle, lead):
@@ -306,13 +312,16 @@ def read_levels(body, name, levels):
         lon = np.asarray(data["lon"][()], dtype=np.float64)
         variable = data[name]
         axis = next((data[key] for key in LEVEL_NAMES if key in data and data[key].ndim == 1), None)
-        if axis is None:
-            raise ValueError(f"KIM {name} has no pressure axis")
-        pressure = np.asarray(axis[()], dtype=np.float64)
-        if np.nanmax(pressure) > 2000:  # Pa
-            pressure = pressure / 100.0
         raw = np.asarray(variable[()])
         raw = raw.reshape((-1,) + raw.shape[-2:])
+        if axis is None and raw.shape[0] == 1 and len(levels) == 1:
+            pressure = np.array([float(levels[0])])  # one level asked with lvl_lst, no axis returned
+        elif axis is None:
+            raise ValueError(f"KIM {name} has no pressure axis")
+        else:
+            pressure = np.asarray(axis[()], dtype=np.float64)
+        if np.nanmax(pressure) > 2000:  # Pa
+            pressure = pressure / 100.0
         if raw.shape[0] != len(pressure):
             raise ValueError(f"KIM {name} levels do not match its pressure axis")
         result = {}

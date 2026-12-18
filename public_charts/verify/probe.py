@@ -81,8 +81,9 @@ def probe_kim_upper(session, auth_key, *, emit=print, now=None):
         return body
 
     call({**base, "help": "1"}, "help")
+    call({**base, "vars": "T", "hf": "12", "lvl_lst": "850,700"}, "T@850,700")
     for kind, names in KIM_NAMES.items():
         for name in names:
-            body = call({**base, "vars": name, "hf": "12"}, f"{kind}:{name}")
+            body = call({**base, "vars": name, "hf": "12", "lvl_lst": "850"}, f"{kind}:{name}@850")
             if body and body.startswith(b"\x89HDF"):
                 break

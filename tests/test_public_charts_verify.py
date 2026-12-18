@@ -349,15 +349,13 @@ class KimUpperTest(unittest.TestCase):
         import io
         import h5py
 
-        def netcdf(name, scale):
+        def netcdf(name, scale, level):
+            # lvl_lst answers one level; this one carries no pressure axis.
             buffer = io.BytesIO()
             with h5py.File(buffer, "w") as data:
                 data["lat"] = np.arange(40.75, 31.24, -0.25)
                 data["lon"] = np.arange(122.25, 134.26, 0.25)
-                data["lev"] = np.array([1000.0, 850.0, 700.0, 500.0, 250.0])
-                values = np.stack([np.full((len(data["lat"]), len(data["lon"])), level * scale)
-                                   for level in (1000, 850, 700, 500, 250)])
-                data[name] = values
+                data[name] = np.full((1, len(data["lat"]), len(data["lon"])), level * scale)
             return buffer.getvalue()
 
         from public_charts.meteogram.kim_api import KimUnknownVariable
@@ -365,12 +363,12 @@ class KimUpperTest(unittest.TestCase):
         class Api:
             calls = []
 
-            def get(self, cycle, lead, name, *, data, area, reader):
+            def get(self, cycle, lead, name, *, data, area, reader, extra):
                 self.calls.append(name)
                 known = {"T": 0.4, "rh": 0.08, "gh": 11.0, "u": 0.02, "V": 0.0}
                 if name not in known:
                     raise KimUnknownVariable(name)
-                return reader(netcdf(name, known[name]), name)
+                return reader(netcdf(name, known[name], int(extra["lvl_lst"])), name)
 
         source = upper.UpperSource("kim", None)
         source._kim, source._kim_names = Api(), {}
@@ -378,10 +376,11 @@ class KimUpperTest(unittest.TestCase):
         self.assertEqual((lat[0], lon[-1]), (31.5, 134.0))
         self.assertAlmostEqual(float(fields["t850"].mean()), 340.0 - 273.15)
         self.assertAlmostEqual(float(fields["z500"].mean()), 5500.0)
-        self.assertEqual(Api.calls, ["T", "rh", "hgt", "gh", "u", "v", "V"])  # documented names first, then fallbacks
+        # Documented names first, then fallbacks; one call per level.
+        self.assertEqual(Api.calls, ["T", "T", "rh", "hgt", "gh", "u", "u", "v", "V", "V"])
         Api.calls.clear()
         source.kim("2026121800", 24)
-        self.assertEqual(Api.calls, ["T", "rh", "gh", "u", "V"])  # one call per variable, names remembered
+        self.assertEqual(Api.calls, ["T", "T", "rh", "gh", "u", "u", "V", "V"])  # names remembered
 
 
 class LayoutTest(unittest.TestCase):
