@@ -7,7 +7,8 @@ Rules (plan 12-17, user decisions 12-17/12-18; items marked * were proposed and 
   x 0.0065 K/m; ``t2m_raw`` keeps the uncorrected error. Dewpoint, MSLP, wind, precipitation: none.
 - * Stations whose model terrain differs from the station by more than ``MAX_DZ_M`` (300 m) are left
   out of that model's surface scores.
-- * 00/12 UTC cycles only, 6-hourly leads to 240 h (surface) and 12-hourly (upper air).
+- * 00/12 UTC cycles only, 6-hourly (surface) and 12-hourly (upper air) leads to each model's
+  last lead (at most 240 h); ranking pools Day 1-7 (6-168 h).
 - Upper air: the model is bilinearly interpolated at the sonde's reported position at each level.
 - Gross check: an observation more than 15 K (temperature) away from the median of all models is dropped
   for every model.
@@ -228,10 +229,10 @@ def daily_record(day, sums, models, *, generated_at):
 
 
 # --- summary ---------------------------------------------------------------------------------
-DAY15 = (6, 120)
+RANK_LEADS = (6, 168)  # Day 1-7: every model reaches +168 h
 
 
-def pool(record, var, leads=DAY15, cycles=None, table=False):
+def pool(record, var, leads=RANK_LEADS, cycles=None, table=False):
     """{model: pooled [n, se, se2, sae] (or contingency)} over leads in [low, high] and ``cycles``."""
     low, high = leads
     source = record.get("contingency" if table else "sums") or {}
@@ -251,17 +252,17 @@ def pool(record, var, leads=DAY15, cycles=None, table=False):
 
 
 def complete_cycles(record, model, var):
-    """Cycles in which ``model`` has every Day 1-5 lead of ``var`` (upper air: 12-hourly)."""
+    """Cycles in which ``model`` has every Day 1-7 lead of ``var`` (upper air: 12-hourly)."""
     leads = UPPER_LEADS if VARIABLES[var]["group"] == "upper" else SURFACE_LEADS
     if var == "precip24":
         leads = tuple(lead for lead in SURFACE_LEADS if lead % 24 == 0)
-    wanted = {str(lead) for lead in leads if lead <= DAY15[1]}
+    wanted = {str(lead) for lead in leads if lead <= RANK_LEADS[1]}
     sums = record.get("sums") or {}
     return [hour for hour in CYCLES if wanted <= set(((sums.get(hour) or {}).get(model) or {}).get(var, {}))]
 
 
 def summarize_day(record, models_by_group):
-    """Day 1-5 pooled sums per variable over the cycles every ranked model completed; ``ranked``
+    """Day 1-7 pooled sums per variable over the cycles every ranked model completed; ``ranked``
     lists the variables whose every model has those cycles (otherwise the day is not ranked)."""
     out = {"date": record["date"], "sums": {}, "contingency": {}, "ranked": []}
     for var, info in VARIABLES.items():
