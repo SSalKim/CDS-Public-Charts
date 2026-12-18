@@ -9,6 +9,7 @@
 - **도메인**: 뷰어는 `cds3.uzo1o1.party`, R2 이미지는 `cds.uzo1o1.party`(버킷 cds-public-charts). cds4와 github.io는 12월 중순까지 레거시로 유지한다.
 - **스케줄러**: Cloudflare Worker(`cloudflare/worker.js`)가 1분마다 생산 런을 dispatch한다. **GitHub push로는 배포되지 않는다.** 사용자가 대시보드에 코드를 붙여 넣어 배포한다.
 - **Meteogram**: `meteogram.yml`(GitHub 호스팅, 수동 dispatch, `dry_run` 기본 true, 명령 collect/stations/dem/probe-kma-ecmwf/probe-kma-kim)이 R2 `meteogram/`에 쓴다. 생산 런과 분리되어 있다. 결정 사항은 8장.
+- **검증**: `verify.yml`(GitHub 호스팅, 수동 dispatch, `dry_run` 기본 true, 명령 run/probe-kma-obs)이 R2 `verify/`에 쓴다. 지상 예보는 Meteogram 지점 묶음을 그대로 쓴다. 뷰어는 CDS `verify.html`. 결정 사항은 9장.
 - **현재 운영 변수**: R2_IMAGES/STATE=only, R2_MODE=required, WORKERS=4, HOSTED_HELPER=true, 보조 모델 `aifs,ukmo,gfs,cmc,aigfs`, 노트북 헬퍼(DUAL_COMPUTE)=false.
 
 ## 2. 소통 규칙
@@ -63,6 +64,7 @@
 | 12-14 | 자원 절감: R2 manifest 조각은 index의 `uploaded` 기준 하루 1회만 재업로드(Class A 약 -13%). Actions 캐시는 런마다 이전 checkpoint·input 캐시를 지우고, checkpoint는 모델별 최신 3사이클만 보관(약 2 GB → 축소) |
 | 12-14 | 신규 산출물 `anltpw`(가강수량·MSLP·500 hPa 바람), `anlsfc`(지상 T-Td·Td·10 m 바람), KIM 스타일. 2026121418 사이클부터 전 모델, 리드의 마지막에 게시. PW는 GFS·IFS·ICON 원본, AIFS·CMC·UKMO·AIGFS는 q 8층 적분(IFS tcwv 대비 MAE 약 0.7 mm). AIGFS 이슬점은 RH 추정(NOMADS에 2 m DPT 없음, 하한 5%) |
 | 12-13 | Meteogram 3단계: 뷰어 `meteogram.html`(CDS #40), SVG 그래프, 지점 묶음·위경도 Range 읽기, `?sample=1` 샘플 모드 |
+| 12-18 | 수치모델 검증 1단계: `public_charts/verify/`(ASOS·존데 관측 파서, 상층 상자 추출, 점수 합계, 요약), `verify.yml`, Meteogram 지점표를 ASOS 전체로 확장(`panel:false`). 뷰어 `verify.html`(범프 차트·누적 점수표·리드 곡선, `?sample=1`) |
 
 ## 7. 앞으로 할 일
 기준: 실제 런, 비밀값, 브라우저 확인이 필요하면 **로컬**, 코드와 테스트로 끝나면 **클라우드**. 항목이 끝나면 그 PR에서 이 목록을 고친다.
@@ -87,6 +89,14 @@
 
 7. **anltpw·anlsfc 첫 실행 확인 (2026121418 사이클)**: 모델별 4장(asia·hkor)이 리드 마지막에 올라오는지, 뷰어에 메뉴가 보이는지 확인한다. UKMO는 이 두 산출물에 리드당 입력 약 +190 MB, 약 +80 초가 더 들므로 UKMO 리드 지연을 함께 본다.
 
+8. **검증 첫 실행** (변수·예약 변경은 승인 필요):
+   - `probe-kma-obs`로 두 관측 응답을 본다. ASOS(`kma_sfctm2`): 열 순서가 문서 순서(TM STN WD WS … PA PS … TA TD HM PV RN)와 같은지, WD 단위 행이 `16`인지, RN이 1시간 강수인지, 무강수 표지가 -9인지. 존데(`upp_raw_down`): 텍스트인지, 열 이름(STN, TM, PA, GH, TA, TD/HM, WD, WS, LAT, LON)과 시각이 UTC인지, 고정 지점 목록. 다르면 `verify/obs.py`를 고친다(클라우드로 넘겨도 된다).
+   - `probe-kma-kim-upper`로 KIM `data=P` 응답의 차원과 기압축 이름(hPa/Pa)을 본다. 한 번에 한 층만 주거나 기압축 이름이 `LEVEL_NAMES`에 없으면 `verify/upper.py`를 고친다.
+   - Meteogram `stations`를 한 번 다시 돌려 ASOS 전체가 `stations.json`에 들어가게 한다(이후 묶음부터 전 지점 포함).
+   - `run`을 dry_run으로 돌린다(R2는 읽기만 한다). 상층 추출 시간, 묶음 크기(ECMWF 0.1°가 가장 큼), 점수 파일을 확인한 뒤 실제로 돌린다.
+   - 예약 방식(GitHub cron 또는 Worker dispatch, 하루 약 4회)을 정한다. 상층은 ICON·CMC 원본이 하루 안에 지워지므로 사이클 뒤 36시간 안에 최소 2번은 돌아야 한다.
+   - 결과가 쌓이면 뷰어 `verify.html`에서 확인하고, 고도차 제외 기준(`VERIFY_MAX_DZ_M`, 기본 300 m)을 조정할지 본다.
+
 ### 클라우드 프로젝트
 1. **듀얼 러너 구현**: 변수로 켜고 끄며, 기본값은 꺼짐.
    - 메인은 조정만 맡는다(소스 감시, 리드 배정, 게시). 렌더링은 호스팅 보조 러너 2개가 하고, ICON도 포함한다.
@@ -102,6 +112,7 @@
 4. **Meteogram 후속**: 2단계 모델과 KIM은 끝났다(8장).
    - 뷰어(CDS #40 후속): index 사이클 항목의 `grid_note`·`variant`로 출처(ECMWF 00/12Z APIHUB 0.1°, 06/18Z open data 0.1°)를 표시하고, `estimated`(AIGFS `td2m`)는 점선과 "추정"으로 그린다.
 5. **Meteogram 뷰어 후속 (CDS, 낮은 우선순위)**: 지도 클릭으로 위경도 선택, 관측값 겹치기(보류 중), 다중모델 평균·범위.
+6. **검증 후속**: 전운량, 지점별 BIAS 지도(월별 지점 합계), Meteogram에 관측값 겹치기(`verify/obs/asos` 재사용)와 지점별 최근 BIAS 표시.
 
 ## 8. Meteogram 결정 사항 (12-13)
 - 영역 33.0~38.7N, 124.5~132.0E. 모델마다 공개 자료 중 가장 촘촘한 원래 격자를 그대로 자른다. GFS는 sflux 가우시안(약 0.117°)이고, 해면기압만 pgrb2 0.25°를 이중선형 보간한다.
@@ -118,3 +129,11 @@
 - 보관 기본 14일(`METEOGRAM_KEEP_DAYS`). index.json이 유일한 상태이고, 격자·묶음은 rev가 붙은 immutable 객체다.
 - 뷰어(12-13, CDS #40): `meteogram.html` + `meteogram-core.js`(형식 해석·격자 선택, `grid.py`와 같은 결과를 픽스처 테스트로 확인) + `meteogram.js`. 모델마다 선택한 사이클 이하의 최신 사이클을 쓴다(CMC 06/18 없음). 강수 기본은 6시간 합(구간이 다 차야 표시). 바람깃은 kt. 시각은 KST. 격자 형식이나 선택 규칙을 바꾸면 `meteogram-core.js`와 CDS `tests/fixtures`도 함께 바꾼다.
 - 기온 고도 보정(12-17, 사용자): Meteogram은 체크박스로 켜고 끈다(기본 꺼짐, `corr=1`). 2 m 기온에 (격자 고도 − 지점 고도) × 0.0065 K/m를 더하고, 이슬점은 보정 기온 이하로만 제한, 바람·강수·기압은 그대로. 검증 페이지는 WMO 표준대로 항상 보정한다.
+
+## 9. 검증 결정 사항 (12-17~18)
+- 관측: ASOS 매시(`kma_sfctm2`, stn=0, KST 요청) + 국내 레윈존데 원시자료(`upp_raw_down`, 고정 지점 상승 관측만, 층별 위경도로 표류 반영). 관측 파일은 `verify/obs/{asos|sonde}/{UTC날짜}.json.gz`에 영구 보관하고 Meteogram 관측 겹치기에도 쓴다.
+- 지상 예보 = Meteogram 지점 묶음(같은 격자 선택 규칙, 묶음의 `grid.terrain_m`). 2 m 기온은 WMO 감률 0.0065 K/m로 보정(보정 전 `t2m_raw`도 저장), 고도차 300 m 초과 지점 제외. 이슬점·기압·바람·강수는 보정 없음.
+- 상층: 00/12 UTC 사이클마다 31.5~40.5N, 122.5~134E 원래 격자 상자(850 T, 700 T·Td, 500 Z, 850·250 바람)를 `verify/upper/`에 잘라 두고(14일), 존데 위치에서 이중선형 내삽. ECMWF 00/12 UTC 상층은 Meteogram 수집기가 어차피 통째로 받는 API허브 e010 gb1(등압면 gh·t·r·u·v 25층 포함, 12-18 확인)에서 12시간 리드마다 같이 잘라 `verify/upper/ecmwf/`에 쓴다(Meteogram index 사이클 항목의 `upper`, 사이클과 함께 만료). 사이클 후 24시간이 지나도 없으면 검증 배치가 오픈데이터 0.1° `-pl`로 채운다. KIM 상층은 API허브 영역 자르기 API `data=P`(사용자 12-18)이고, 변수는 기상청 KIM 표준화 변수목록대로 `hgt`(m)·`T`(K)·`u`·`v`·`rh`(%), 24층 1000~50 hPa(`probe-kma-kim-upper`로 응답 형식 확인).
+- 00/12 UTC만, 지상 6시간·상층 12시간 간격, 240 h까지. 강수는 6 h·24 h 누적, ETS·POD·FAR·FBI(0.1/1/5/10 mm).
+- 저장은 합계(n, Σe, Σe², Σ|e|, 분할표)만: `verify/daily/{초기일}.json.gz`(영구), `verify/summary.json`(120일 일별 Day 1~5 합계 + 최근 30일 리드별 합계). 페이지는 summary 하나만 읽는다.
+- 순위: 변수마다 모든 모델이 Day 1~5를 다 검증한 사이클만 합쳐 매긴다(한 모델이라도 빠지면 그날은 순위 없음, 최신 순위일은 5~6일 늦음).

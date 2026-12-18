@@ -1,0 +1,68 @@
+"""Model verification jobs (plan 12-17): upper-air packs, KMA observations, score sums, summary.
+
+  python public_charts_verify.py run [--steps upper,obs,score,summary] [--models ...] [--dry-run --out DIR]
+  python public_charts_verify.py probe-kma-obs        (needs KMA_APIHUB_AUTH_KEY; prints only)
+  python public_charts_verify.py probe-kma-kim-upper  (KIM box API pressure group names and levels; prints only)
+
+Without --dry-run objects go to the chart R2 bucket (PUBLIC_CHARTS_R2_*). With it they are written under
+--out, and objects not written yet are read from R2 when its credentials are set (read-only), so a dry
+run scores the real meteogram packs without changing the bucket.
+"""
+import argparse
+import json
+import os
+import sys
+import time
+
+import requests
+
+from public_charts import r2
+from public_charts.meteogram import collector
+from public_charts.verify import job, probe, scores, upper
+
+
+def emit(event):
+    print(json.dumps(event, ensure_ascii=False), flush=True)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("command", choices=("run", "probe-kma-obs", "probe-kma-kim-upper"))
+    parser.add_argument("--steps", default="upper,obs,score,summary")
+    parser.add_argument("--models", default=",".join(upper.MODELS), help="upper-air models to cut")
+    parser.add_argument("--minutes", type=float, default=25.0)
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--out", default="verify-out")
+    parser.add_argument("--work", default=os.environ.get("RUNNER_TEMP", "/tmp") + "/verify-work")
+    args = parser.parse_args(argv)
+    key = (os.environ.get("KMA_APIHUB_AUTH_KEY") or "").strip()
+    if args.command.startswith("probe-"):
+        if not key:
+            raise SystemExit("KMA_APIHUB_AUTH_KEY is not set")
+        with requests.Session() as session:
+            run = probe.probe if args.command == "probe-kma-obs" else probe.probe_kim_upper
+            run(session, key, emit=lambda line: print(line, flush=True))
+        return 0
+    models = [model.strip() for model in args.models.split(",") if model.strip()]
+    unknown = set(models) - set(upper.MODELS)
+    if unknown:
+        raise SystemExit(f"No upper-air source for: {sorted(unknown)}")
+    steps = tuple(step.strip() for step in args.steps.split(",") if step.strip())
+    if args.dry_run:
+        remote = None
+        if os.environ.get("PUBLIC_CHARTS_R2_ACCESS_KEY_ID"):
+            remote = collector.R2Storage(r2.client_from_env())
+        storage = job.ReadThroughStorage(collector.LocalStorage(args.out), remote)
+    else:
+        storage = collector.R2Storage(r2.client_from_env())
+    max_dz = float((os.environ.get("VERIFY_MAX_DZ_M") or "").strip() or scores.MAX_DZ_M)
+    with requests.Session() as session:
+        verifier = job.Verifier(storage, session=session, auth_key=key, work=args.work, emit=emit, max_dz=max_dz,
+                                deadline=time.monotonic() + args.minutes * 60)
+        verifier.run(steps, upper_models=models)
+    errors = verifier.summary["errors"]
+    return 1 if errors and not (verifier.summary["upper_leads"] or verifier.summary["obs_days"] or verifier.summary["scored"]) else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
