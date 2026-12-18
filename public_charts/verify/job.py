@@ -19,10 +19,10 @@ from . import obs, scores, upper
 PREFIX = "verify/"
 INDEX_KEY = PREFIX + "index.json"
 SUMMARY_KEY = PREFIX + "summary.json"
-KEEP_UPPER_DAYS = 17  # > SCORE_DAYS: a cycle's last lead (360 h) is scored at day 16
+KEEP_UPPER_DAYS = 14
 UPPER_LOOKBACK_HOURS = 36
 OBS_RECENT_DAYS = 2
-SCORE_DAYS = 16  # 360 h leads end on day 15; obs settle early on day 16
+SCORE_DAYS = 12  # 240 h leads end on day 11
 SUMMARY_DAYS = 120
 LEAD_WINDOW_DAYS = 30
 METEOGRAM_UPPER = ("ecmwf",)
@@ -320,7 +320,7 @@ class Verifier:
             models = sorted({model for model, _ in packs} | {model for model, _ in uppers})
             record = scores.daily_record(day, sums, models, generated_at=self.now.isoformat(timespec="seconds"))
             digest = hashlib.sha256(obs.dumps({**record, "generated_at": None}).encode()).hexdigest()[:12]
-            # Final once the last 360 h lead and its obs are in and the packs are about to expire.
+            # Final once the last 240 h lead and its obs are in and the packs are about to expire.
             final = back >= SCORE_DAYS
             if done and done.get("digest") == digest:
                 done["final"] = final

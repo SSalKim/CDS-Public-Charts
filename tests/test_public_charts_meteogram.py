@@ -255,7 +255,7 @@ class CollectorTest(unittest.TestCase):
     def test_retention_drops_old_cycles_and_their_objects(self):
         index, _, _ = self.run_once(6)
         old = index["models"]["gfs"]["cycles"]["2026121300"]
-        later = datetime(2026, 12, 31, 5, 0, tzinfo=timezone.utc)
+        later = datetime(2026, 12, 28, 5, 0, tzinfo=timezone.utc)
         index, _, _ = self.run_once(-1, now=later)
         self.assertNotIn("2026121300", index["models"]["gfs"]["cycles"])
         self.assertIsNone(self.storage.get(old["grid"]))
@@ -329,7 +329,7 @@ class CollectorTest(unittest.TestCase):
         entry, _ = self.run_ecmwf(360, fine_until=6)
         pending = entry["upgrade"]["grid"]
         job = collector.Collector(self.storage, source_factory=lambda model, variant=None: FakeSource(model, -1),
-                                  now=datetime(2026, 12, 31, 7, tzinfo=timezone.utc), emit=self.events.append)
+                                  now=datetime(2026, 12, 28, 7, tzinfo=timezone.utc), emit=self.events.append)
         index = job.run([])
         self.assertNotIn("2026121306", index["models"]["ecmwf"]["cycles"])
         self.assertIsNone(self.storage.get(pending))

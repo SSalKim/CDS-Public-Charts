@@ -8,7 +8,7 @@ Rules (plan 12-17, user decisions 12-17/12-18; items marked * were proposed and 
 - * Stations whose model terrain differs from the station by more than ``MAX_DZ_M`` (300 m) are left
   out of that model's surface scores.
 - * 00/12 UTC cycles only, 6-hourly (surface) and 12-hourly (upper air) leads to each model's
-  last lead (at most 360 h); ranking pools Day 1-7 (6-168 h).
+  last lead (at most 240 h); ranking pools Day 1-7 (6-168 h).
 - Upper air: the model is bilinearly interpolated at the sonde's reported position at each level.
 - Gross check: an observation more than 15 K (temperature) away from the median of all models is dropped
   for every model.
@@ -23,7 +23,7 @@ import statistics
 LAPSE_RATE = 0.0065
 MAX_DZ_M = 300.0
 GROSS_T_K = 15.0
-MAX_LEAD = 360
+MAX_LEAD = 240
 SURFACE_LEADS = tuple(range(6, MAX_LEAD + 1, 6))
 UPPER_LEADS = tuple(range(12, MAX_LEAD + 1, 12))
 THRESHOLDS = (0.1, 1.0, 5.0, 10.0)

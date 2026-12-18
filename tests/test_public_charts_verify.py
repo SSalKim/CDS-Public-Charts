@@ -163,15 +163,15 @@ class ScoreTest(unittest.TestCase):
         sums = scores.Sums()
         for model in ("gfs", "cmc"):
             for lead in scores.SURFACE_LEADS:
-                # CMC ends at 240 h: leads past Day 7 never block the ranking.
-                if model == "cmc" and (lead == 168 or lead > 240):
+                # Leads past Day 7 never block the ranking.
+                if model == "cmc" and (lead == 168 or lead > 216):
                     continue
                 sums.add("00", model, "mslp", lead, 1.0)
         record = scores.daily_record("20261218", sums, ["gfs", "cmc"], generated_at="x")
         day = scores.summarize_day(record, {"surface": ["gfs", "cmc"], "upper": []})
         self.assertNotIn("mslp", day["ranked"])
         self.assertEqual(day["sums"]["mslp"]["gfs"][0], 28)  # Day 1-7: 6..168 h
-        self.assertEqual(scores.lead_sums([record])["mslp"]["gfs"]["360"][0], 1)
+        self.assertEqual(scores.lead_sums([record])["mslp"]["gfs"]["240"][0], 1)
         sums.add("00", "cmc", "mslp", 168, 1.0)
         record = scores.daily_record("20261218", sums, ["gfs", "cmc"], generated_at="x")
         self.assertIn("mslp", scores.summarize_day(record, {"surface": ["gfs", "cmc"], "upper": []})["ranked"])
