@@ -90,6 +90,28 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(headers["cache-control"], r2.INDEX_CACHE)
         self.assertIn("cache-control;content-type;host", headers["authorization"])
 
+    def test_large_objects_go_up_in_multipart_parts(self):
+        class Session:
+            def __init__(self):
+                self.calls = []
+
+            def request(self, method, url, **kwargs):
+                self.calls.append((method, url, kwargs.get("data")))
+                response = FakeResponse(200)
+                response.text = "<InitiateMultipartUploadResult><UploadId>u-1</UploadId></InitiateMultipartUploadResult>"
+                response.headers = {"ETag": f'"e{len(self.calls)}"'}
+                return response
+        session = Session()
+        client = r2.R2Client("a" * 32, "key", "secret", "cds-charts", session=session, sleep=lambda _: None)
+        body = bytes(range(256)) * 40
+        client.put_multipart(r2.INDEX_KEY, body, cache_control=r2.INDEX_CACHE, content_type="x", part_bytes=4096)
+        methods = [(method, url.split("?", 1)[1]) for method, url, _ in session.calls]
+        self.assertEqual(methods, [("POST", "uploads="), ("PUT", "partNumber=1&uploadId=u-1"),
+                                   ("PUT", "partNumber=2&uploadId=u-1"), ("PUT", "partNumber=3&uploadId=u-1"),
+                                   ("POST", "uploadId=u-1")])
+        self.assertEqual(b"".join(data for method, _, data in session.calls if method == "PUT"), body)
+        self.assertIn(b'<PartNumber>3</PartNumber><ETag>"e4"</ETag>', session.calls[-1][2])
+
     def test_permission_errors_fail_immediately(self):
         client, session = self.client([403])
         with self.assertRaises(r2.R2Error) as caught:

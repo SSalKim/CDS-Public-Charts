@@ -81,7 +81,7 @@
 5. **12월 중순 도메인 정리** (사용자가 진행): cds4 커스텀 도메인 제거, R2 CORS와 Worker `ALLOWED_ORIGINS`에서 github.io 제거, `LEGACY_PUBLIC_BASES`에서 cds4 제거.
 6. **Meteogram 첫 실행** (변수·Worker 변경은 승인 필요):
    - `stations`를 dry_run으로 돌려 78개 지점 좌표·고도와 `missing` 목록을 확인한 뒤 실제로 올린다.
-   - `dem`을 한 번 올린다(GLO-30, 약 1.1 GB).
+   - `dem`을 한 번 올린다(GLO-30, 약 1.1 GB). 한 번에 PUT하면 연결이 끊겨(12-18 첫 실행 실패) 96 MB 초과 객체는 64 MB 조각의 멀티파트 업로드로 올린다(`R2Client.put_multipart`).
    - `collect`를 dry_run으로 돌려 CMC 육지 마스크 파일 이름(`land_source`가 `gfs LAND nearest`면 대체됨)을 확인한 뒤 실제로 돌린다.
    - 2단계 모델(`icon,ukmo,aigfs`)도 dry_run으로 한 번 돌린다. ICON은 클라우드에서 DWD에 접속할 수 없어 실제 자료로 확인하지 못했다. `land_source`가 `icon FR_LAND`인지, 런 시간이 20분 예산 안인지 본다.
    - ECMWF 00/12Z는 APIHUB에서 리드당 약 60초가 걸려(1시간 간격 144리드) 한 사이클을 채우는 데 여러 런이 든다. 첫 실제 런에서 사이클당 런 수와 다른 모델 지연을 확인한다. collect에 ecmwf나 kim이 있으면 `KMA_APIHUB_AUTH_KEY`가 필요하다.
