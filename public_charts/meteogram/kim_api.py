@@ -44,6 +44,10 @@ class KimApiError(RuntimeError):
     """A KIM API request failed; the message never holds the request URL."""
 
 
+class KimUnknownVariable(KimApiError):
+    """The API answered "변수 없음" (no such variable)."""
+
+
 def leads(cycle):
     if int(cycle[8:]) in (0, 12):
         return list(range(0, 136)) + list(range(138, 289, 3))
@@ -57,12 +61,14 @@ class KimApi:
         self.sleep = sleep or time.sleep
         self.requests = self.retries = 0
 
-    def get(self, cycle, lead, name):
-        """(lat, lon, values) of one variable on the box, ascending axes."""
+    def get(self, cycle, lead, name, *, data="U", area=AREA, reader=None):
+        """(lat, lon, values) of one variable on the box, ascending axes. ``data="P"`` is the pressure-level
+        group (user 12-18); ``reader(body, name)`` then decodes its levels."""
         if not self.auth_key:
             raise KimApiError("KMA_APIHUB_AUTH_KEY is not set")
-        params = {"group": "KIMG", "data": "U", "vars": name, "tmfc": cycle, "hf": str(lead), "dataType": "NC",
-                  **AREA, "authKey": self.auth_key}
+        params = {"group": "KIMG", "data": data, "vars": name, "tmfc": cycle, "hf": str(lead), "dataType": "NC",
+                  **area, "authKey": self.auth_key}
+        reader = reader or read
         for attempt in range(ATTEMPTS):
             last = attempt == ATTEMPTS - 1
             try:
@@ -87,11 +93,12 @@ class KimApi:
             if len(body) > MAX_BYTES:
                 raise KimApiError("KIM API answer larger than expected")
             if body.startswith(b"\x89HDF"):
-                return read(body, name)
+                return reader(body, name)
             text = body[:300].decode("euc-kr", errors="replace").replace(self.auth_key, "***")
             if "파일 없음" in text or "not exist" in text:
                 raise base.NotReady(f"KIM {cycle} +{lead}h not published")
-
+            if "변수 없음" in text:
+                raise KimUnknownVariable(name)
             raise KimApiError(f"KIM API answered text: {' '.join(text.split())[:120]}")
         raise AssertionError("unreachable")
 
@@ -144,10 +151,8 @@ class KimApiSource:
     def extremes(self, cycle, lead):
         try:
             return self._boxed(cycle, lead, EXTREMES)[2]
-        except KimApiError as error:
-            if "변수 없음" in str(error):
-                raise base.NotReady("KIM API has no tmax/tmin") from None
-            raise
+        except KimUnknownVariable:
+            raise base.NotReady("KIM API has no tmax/tmin") from None
 
     def lead(self, cycle, lead):
         from .sources import optional, physical, previous_lead

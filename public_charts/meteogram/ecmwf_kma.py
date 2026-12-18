@@ -32,6 +32,11 @@ from .. import sources as base
 BASE = "https://apihub-pub.kma.go.kr/api/typ06/url/nwp_file_down.php"
 SHORT_NAMES = {"2t": "temperature_2m", "2d": "dewpoint_2m", "10u": "wind_u_10m", "10v": "wind_v_10m",
                "msl": "pressure_msl", "tp": "total_precipitation"}
+# Pressure-level fields kept for radiosonde verification (verify.upper) at its 12-hourly leads:
+# the gb1 file is downloaded whole for the surface anyway, so the upper air costs no extra transfer.
+UPPER_NAMES = {("t", 850): "temperature_850", ("t", 700): "temperature_700", ("r", 700): "relative_humidity_700",
+               ("gh", 500): "geopotential_height_500", ("u", 850): "wind_u_850", ("v", 850): "wind_v_850",
+               ("u", 250): "wind_u_250", ("v", 250): "wind_v_250"}
 MAX_BYTES = 160 * 1024 * 1024
 ATTEMPTS = 3
 STATIC_LOOKBACK_CYCLES = 5
@@ -102,9 +107,11 @@ class KmaEcmwfFiles:
                 self.sleep(5 * (attempt + 1))
 
 
-def decode(path, lead, previous=None):
-    """{source key: Decoded} for ``SHORT_NAMES`` with ascending axes, plus ``temperature_max_2m`` and
-    ``temperature_min_2m`` (metadata ``startStep``) when the file has a max/min pair ending at ``lead``."""
+def decode(path, lead, previous=None, *, upper=False):
+    """{source key: Decoded} for ``SHORT_NAMES`` with ascending axes; with ``upper`` also the
+    ``UPPER_NAMES`` pressure-level fields when the file has them (checked 12-18: gh, t, r, u, v, w on
+    25 levels, 1-1000 hPa); plus ``temperature_max_2m`` and ``temperature_min_2m`` (metadata
+    ``startStep``) when the file has a max/min pair ending at ``lead``."""
     import eccodes as ec
     from .sources import ECMWF_EXTREME, extreme_pair
     fields, extremes = {}, {}
@@ -125,8 +132,11 @@ def decode(path, lead, previous=None):
                         extremes[key] = (kind, start)
                     else:
                         continue
-                elif key is None or key in fields:
-                    continue
+                else:
+                    if key is None and upper and ec.codes_get(handle, "typeOfLevel") == "isobaricInhPa":
+                        key = UPPER_NAMES.get((short, int(ec.codes_get(handle, "level"))))
+                    if key is None or key in fields:
+                        continue
                 if ec.codes_get(handle, "endStep") != lead:
                     raise KmaEcmwfError(f"KMA ECMWF message is for +{ec.codes_get(handle, 'endStep')}h, not +{lead}h")
                 ni, nj = ec.codes_get(handle, "Ni"), ec.codes_get(handle, "Nj")
@@ -142,6 +152,9 @@ def decode(path, lead, previous=None):
                 lat, values = lat[::-1], values[::-1]
             fields[key] = base.Decoded(values, np.round(lat, 4), np.round(lon, 4), {})
     missing = set(SHORT_NAMES.values()) - set(fields)
+    if upper and not set(UPPER_NAMES.values()) <= set(fields):
+        for key in UPPER_NAMES.values():
+            fields.pop(key, None)
     if missing:
         raise KmaEcmwfError(f"KMA ECMWF file lacks {sorted(missing)}")
     found = {}
@@ -177,6 +190,9 @@ class KmaEcmwfSource:
         self._boxed, self._locks, self._guard = {}, {}, threading.Lock()
         self._starts = {}
         self._axes = None
+        # Leads whose upper-air box is kept in ``upper`` {(cycle, lead): (lat, lon, pack fields)}.
+        self.upper_leads = set()
+        self.upper = {}
 
     def static(self, cycle):
         start = datetime.strptime(cycle, "%Y%m%d%H")
@@ -207,9 +223,16 @@ class KmaEcmwfSource:
                 from .sources import previous_lead
                 path = self.files.get(cycle, lead)
                 try:
-                    fields = decode(path, lead, previous_lead("ecmwf", cycle, lead))
+                    fields = decode(path, lead, previous_lead("ecmwf", cycle, lead), upper=lead in self.upper_leads)
                 finally:
                     os.unlink(path)
+                upper_fields = {key: fields.pop(key) for key in UPPER_NAMES.values() if key in fields}
+                if len(upper_fields) == len(UPPER_NAMES):
+                    from ..verify.upper import from_kma_ecmwf
+                    try:
+                        self.upper[cycle, lead] = from_kma_ecmwf(upper_fields)
+                    except ValueError:  # a file that does not cover the sonde box: surface only
+                        pass
                 # Pick the static grid's rows/columns by value (0.01 deg): the two files' axes differ
                 # by float noise, so slicing each by the box edges can keep a different edge row.
                 reference = next(iter(fields.values()))
