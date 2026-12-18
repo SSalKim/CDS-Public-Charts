@@ -66,7 +66,8 @@ jobs:
             # ICON remapping and UKMO NetCDF use the chart stack.
             python -m pip install -r requirements-icon-charts.txt
           else
-            python -m pip install $(grep -E '^(numpy|requests|h5py)==' requirements-public-charts.txt)
+            # The CLI imports the meteogram collector (eccodes) even for the probes.
+            python -m pip install -r requirements-public-charts.txt
           fi
       - name: Run
         shell: bash
