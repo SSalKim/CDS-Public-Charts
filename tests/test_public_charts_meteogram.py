@@ -264,14 +264,16 @@ class PlanTest(unittest.TestCase):
                 if isinstance(outcome, Exception):
                     raise outcome
                 return outcome
-            source.upper = upper
+            source.upper_fields = upper
             with contextlib.redirect_stdout(io.StringIO()):
                 result = source.with_upper("2026121300", 6, lat, lon, {"t2m": np.zeros((2, 2))})
             self.assertEqual("t850" in result, expected)
-        source.upper = lambda cycle, lead: (_ for _ in ()).throw(base.SourceDeferred("busy"))
+        source.upper_fields = lambda cycle, lead: (_ for _ in ()).throw(base.SourceDeferred("busy"))
         with self.assertRaises(base.SourceDeferred):
             source.with_upper("2026121300", 6, lat, lon, {})
-        source.model = "ukmo"  # not collected: upper() is never asked
+        # The collector reads ``source.upper`` as the verification dict: the method must not shadow it.
+        self.assertFalse(hasattr(mg.MeteogramSource, "upper"))
+        source.model = "ukmo"  # not collected: upper_fields() is never asked
         self.assertEqual(source.with_upper("2026121300", 6, lat, lon, {}), {})
 
     def test_extreme_window_choice(self):
