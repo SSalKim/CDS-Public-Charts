@@ -265,6 +265,22 @@ class CollectorTest(unittest.TestCase):
         self.run_once(360)
         self.assertEqual(self.storage.writes - writes, 1)
 
+    def test_a_slow_model_gets_time_slices_so_the_others_still_run(self):
+        ticks = [0.0]
+
+        class Slow(FakeSource):
+            def lead(self, cycle, lead):
+                ticks[0] += 10.0  # every lead costs 10 "seconds"
+                return super().lead(cycle, lead)
+        job = collector.Collector(self.storage, source_factory=lambda model: Slow(model, 360),
+                                  now=self.now, emit=self.events.append, workers=1, clock=lambda: ticks[0],
+                                  deadline=1000.0, slice_seconds=50)
+        index = job.run(["gfs", "aifs"])
+        gfs = index["models"]["gfs"]["cycles"]["2026121300"]["filled"]
+        aifs = index["models"]["aifs"]["cycles"]["2026121300"]["filled"]
+        self.assertGreater(aifs, 0)
+        self.assertGreater(gfs, 5)  # the slow model came back for more after the others had a turn
+
     def test_a_failed_lead_keeps_the_leads_before_it(self):
         index, job, _ = self.run_once(30, fail={12})
         entry = index["models"]["gfs"]["cycles"]["2026121300"]
@@ -439,36 +455,25 @@ class StationsTest(unittest.TestCase):
 SAMPLE_BYTES = StationsTest.SAMPLE.encode("euc-kr")
 
 
-class StationSheetTest(unittest.TestCase):
-    CSV = """sheet,type,stn,name,end,start,lat,lon,elevation_m
-AWS,ASOS,100,대관령,2006-11-06,~,37.68691,128.75876,842.52
-AWS,ASOS,100,대관령,~,2006-11-07,37.67713,128.71834,772.43
-AWS,ASOS,108,서울,~,~,37.57142,126.96580,85.67
-AWS,AWS,175,진도(레) *,~,2019-08-01,34.47211,126.32380,478.51
-AWS,ASOS,175,진도(첨찰산),2019-08-01,~,34.47211,126.32380,478.51
-AWS,ASOS,211,인제,~,2027-01-01,38.06,128.17,200.0
-AIR,AMOS,113,인천공항,~,~,37.46282,126.43881,7.10
-AWS,AWS,113,영종도,~,~,37.49,126.49,10.0
-"""
+class StnTotalTest(unittest.TestCase):
+    def test_parses_columns_from_the_header_and_never_logs_the_key(self):
+        text = ("#START7777\n# STN_ID LON LAT STN_SP HT HT_PA STN_KO STN_EN\n"
+                " 90 128.56473 38.25085 1 17.53 18.06 속초 Sokcho\n"
+                " 100 128.71834 37.67713 1 772.43 773.4 대관령 Daegwallyeong\n#7777END\n").encode()
 
-    def test_rows_current_today_with_asos_before_amos_before_aws(self):
-        with tempfile.TemporaryDirectory() as temp:
-            path = os.path.join(temp, "sheet.csv")
-            with open(path, "w", encoding="utf-8") as handle:
-                handle.write(self.CSV)
-            info = stations.load_sheet("2026-12-19", path)
-        self.assertEqual(info[100]["elevation_m"], 772.43)
-        self.assertEqual((info[175]["source"], info[175]["kma_name"]), ("AWS", "진도(레)"))
-        self.assertNotIn(211, info)  # starts in the future
-        self.assertEqual((info[113]["source"], info[113]["kma_name"]), ("AMOS", "인천공항"))
-        built = stations.build_stations(info, "t", source="sheet")
-        others = [s["stn"] for s in built["stations"] if not s["panel"]]
-        self.assertEqual(others, [])  # 108/100/113/175 are side-panel stations; no other ASOS here
+        class Response:
+            status_code, content = 200, text
 
-    def test_snapshot_covers_the_side_panel(self):
-        built = stations.build_stations(stations.load_sheet("2026-12-19"), "t", source="sheet")
-        self.assertEqual(built["missing"], ["47118"])  # 원주공항 is not in the sheet
-        self.assertGreater(sum(not s["panel"] for s in built["stations"]), 30)
+        class Session:
+            def get(self, url, params=None, timeout=None):
+                return Response()
+        events = []
+        info = stations.fetch_stn_total(Session(), "SECRET-KEY", emit=events.append)
+        self.assertEqual(info[100], {"lat": 37.67713, "lon": 128.71834, "elevation_m": 772.43,
+                                     "kma_name": "대관령", "source": "SFC"})
+        self.assertNotIn("SECRET-KEY", "".join(events))
+        built = stations.build_stations(info, "t")
+        self.assertIn("47113", built["missing"])  # 인천공항 is not an SFC station: left out
 
 
 class KmaProbeTest(unittest.TestCase):

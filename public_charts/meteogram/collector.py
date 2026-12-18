@@ -32,6 +32,9 @@ FRESH = "no-cache"
 KEEP_DAYS = 14
 LOOKBACK_HOURS = 30
 WORKERS = 4
+# Longest stretch one model/cycle may fill before the others get their turn (12-18: APIHUB ECMWF at
+# ~60 s per lead used the whole 20-minute budget and starved ICON/UKMO/AIGFS/KIM).
+SLICE_SECONDS = 240
 MAX_GRID_BYTES = 32 * 1024 * 1024
 ATTRIBUTION = {"ecmwf": "Data Sourced from ECMWF (CC BY 4.0)", "aifs": "Data Sourced from ECMWF (CC BY 4.0)",
                "gfs": "Data Sourced from NOAA NCEP", "cmc": "Data Sourced from ECCC MSC",
@@ -139,11 +142,12 @@ def pack_key(model, cycle, rev):
 
 class Collector:
     def __init__(self, storage, *, source_factory, now=None, deadline=None, workers=WORKERS, keep_days=KEEP_DAYS,
-                 tie_m=TIE_TOLERANCE_M, emit=None, clock=time.monotonic):
+                 tie_m=TIE_TOLERANCE_M, emit=None, clock=time.monotonic, slice_seconds=SLICE_SECONDS):
         self.storage, self.source_factory = storage, source_factory
         self.now = now or datetime.now(timezone.utc)
         self.deadline, self.clock = deadline, clock
         self.workers, self.keep_days, self.tie_m = workers, keep_days, tie_m
+        self.slice_seconds, self.sliced = slice_seconds, False
         self.emit = emit or (lambda event: print(json.dumps(event, ensure_ascii=False), flush=True))
         self.summary = {"published": [], "added_leads": 0, "errors": []}
 
@@ -160,10 +164,17 @@ class Collector:
         self.stations = [station for station in (stations or {}).get("stations", []) if inside(station, BOX)]
         if stations is None:
             self.emit({"event": "meteogram_stations_missing"})
-        for model, cycle in self.order(models):
-            if self.expired():
-                break
-            self.cycle(index, model, cycle)
+        pending = self.order(models)
+        while pending and not self.expired():
+            again = []  # cycles cut short by their time slice get another turn after everyone else
+            for model, cycle in pending:
+                if self.expired():
+                    break
+                self.sliced = False
+                self.cycle(index, model, cycle)
+                if self.sliced:
+                    again.append((model, cycle))
+            pending = again
         self.retention(index)
         index.update(format=1, updated_at=self.now.isoformat(timespec="seconds"), box=BOX, stations=STATIONS_KEY)
         put_json(self.storage, INDEX_KEY, index, FRESH)
@@ -302,9 +313,13 @@ class Collector:
         done = set(grid.filled())
         todo = [lead for lead in grid.leads if lead not in done]
         added = []
+        stop = None if self.slice_seconds is None else self.clock() + self.slice_seconds
         with ThreadPoolExecutor(max_workers=self.workers) as pool:
             for start in range(0, len(todo), self.workers):
                 if self.expired():
+                    break
+                if stop is not None and self.clock() >= stop:
+                    self.sliced = True
                     break
                 batch = todo[start:start + self.workers]
                 futures = [(lead, pool.submit(source.lead, grid.cycle, lead)) for lead in batch]

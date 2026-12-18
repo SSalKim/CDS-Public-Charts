@@ -1,16 +1,13 @@
 """Meteogram stations: the viewer side-panel list (CDS aux-data.js kmaStations) plus every other ASOS
 station (``panel: false``, used by verification and hidden from the meteogram list).
 
-Coordinates and elevations come from the user's KMA station sheet (12-18), snapshotted into
-``kma_stations.csv`` (sheets 자동(AWS) and 공항(AIR)); the row whose observation period covers today is
-used. Refresh the CSV from the sheet when it changes. The APIHUB ``stn_inf.php`` reader is kept as a
-fallback; its key is never printed: no raise_for_status(), no request URL in logs or errors.
+Coordinates and elevations come from KMA APIHUB ``stn_total.php?inf=SFC`` (user 12-18); stations it does
+not list are left out. The key is never printed: no raise_for_status(), no request URL in logs or errors,
+only the HTTP status, byte count and the response's own '#' header lines.
 """
-import csv
 import json
 import re
 import time
-from pathlib import Path
 
 # (WMO id, side-panel label). A label starting with "- " is a station under the regional centre above it.
 SIDE_PANEL = (
@@ -96,8 +93,7 @@ SIDE_PANEL = (
 # 12-18: our key is answered only by apihub-pub (apihub.kma.go.kr timed out / 403 in Actions).
 STN_INF_URLS = ("https://apihub-pub.kma.go.kr/api/typ01/url/stn_inf.php",
                 "https://apihub.kma.go.kr/api/typ01/url/stn_inf.php")
-SHEET_CSV = Path(__file__).with_name("kma_stations.csv")
-TYPE_RANK = {"ASOS": 0, "AMOS": 1, "AWS": 2}
+STN_TOTAL_URL = "https://apihub-pub.kma.go.kr/api/typ01/url/stn_total.php"
 KOREA = {"south": 32.0, "north": 39.5, "west": 124.0, "east": 132.5}
 
 
@@ -138,7 +134,7 @@ def parse_stn_inf(text):
             continue
         if not (KOREA["south"] <= lat <= KOREA["north"] and KOREA["west"] <= lon <= KOREA["east"]):
             continue
-        entry = {"lat": round(lat, 5), "lon": round(lon, 5), "elevation_m": round(elevation, 1)}
+        entry = {"lat": round(lat, 5), "lon": round(lon, 5), "elevation_m": round(elevation, 2)}
         if "STN_KO" in index and index["STN_KO"] < len(parts):
             entry["kma_name"] = parts[index["STN_KO"]]
         # stn_inf lists a station's history; the last row is the current location.
@@ -176,34 +172,28 @@ def fetch_stn_inf(session, auth_key, *, kinds=("SFC", "AWS"), emit=print):
     return merged
 
 
-def current(row, today):
-    """True when the row's observation period (관측 시작일 ~ 관측 종료일, "~" = open) covers ``today``."""
-    start, end = row["start"].strip(), row["end"].strip()
-    return (start in ("~", "") or start <= today) and (end in ("~", "") or end >= today)
-
-
-def load_sheet(today, path=SHEET_CSV):
-    """{stn: {lat, lon, elevation_m, kma_name, source}} from the station sheet snapshot, current rows only.
-    ``today`` is an ISO date (KST). Two current rows for one number: ASOS, then AMOS, then AWS."""
-    result = {}
-    with open(path, encoding="utf-8", newline="") as handle:
-        for row in csv.DictReader(handle):
-            if not row["stn"].strip().isdigit() or not current(row, today):
-                continue
-            try:
-                lat, lon, elevation = float(row["lat"]), float(row["lon"]), float(row["elevation_m"])
-            except ValueError:
-                continue
-            if not (KOREA["south"] <= lat <= KOREA["north"] and KOREA["west"] <= lon <= KOREA["east"]):
-                continue
-            kind = row["type"].strip()
-            stn = int(row["stn"])
-            old = result.get(stn)
-            if old and TYPE_RANK.get(old["source"], 9) <= TYPE_RANK.get(kind, 9):
-                continue
-            result[stn] = {"lat": round(lat, 5), "lon": round(lon, 5), "elevation_m": round(elevation, 2),
-                           "kma_name": row["name"].strip().rstrip(" *"), "source": kind}
-    return result
+def fetch_stn_total(session, auth_key, *, kind="SFC", emit=print):
+    """{stn: {lat, lon, elevation_m, kma_name, source}} from stn_total.php, or {} when it failed."""
+    for attempt in range(3):
+        try:
+            response = session.get(STN_TOTAL_URL, params={"inf": kind, "stn": "", "tm": "", "help": "1",
+                                                          "authKey": auth_key}, timeout=(10, 60))
+        except Exception as error:  # never let the URL (with authKey) reach a log
+            emit(json.dumps({"event": "meteogram_stn_total", "error": type(error).__name__}))
+            time.sleep(2 ** attempt)
+            continue
+        body = response.content
+        emit(json.dumps({"event": "meteogram_stn_total", "status": response.status_code, "bytes": len(body)}))
+        if response.status_code != 200:
+            time.sleep(2 ** attempt)
+            continue
+        text = decode_text(body)
+        header = [line.strip()[:200] for line in text.splitlines() if line.strip().startswith("#")][:40]
+        emit(json.dumps({"event": "meteogram_stn_total_header", "lines": header}, ensure_ascii=False))
+        info = {stn: {**entry, "source": kind} for stn, entry in parse_stn_inf(text).items()}
+        emit(json.dumps({"event": "meteogram_stn_total_parsed", "stations": len(info)}))
+        return info
+    return {}
 
 
 def decode_text(body):
