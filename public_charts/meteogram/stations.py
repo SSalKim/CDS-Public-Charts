@@ -172,6 +172,41 @@ def fetch_stn_inf(session, auth_key, *, kinds=("SFC", "AWS"), emit=print):
     return merged
 
 
+def parse_stn_total(text, now_kst=None):
+    """{stn: {lat, lon, elevation_m, kma_name}} from stn_total.php. The body is comma-separated with a
+    ``#STN_ID,TM_ED,TM_ST,...`` column line (12-18); rows whose TM_ST..TM_ED (KST, YYYYMMDDHHMI, empty
+    or zero end = still open) cover ``now_kst`` are current. Falls back to the whitespace stn_inf layout."""
+    now = now_kst or time.strftime("%Y%m%d%H%M", time.gmtime(time.time() + 9 * 3600))
+    columns, result = None, {}
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("#"):
+            body = stripped.lstrip("#").strip()
+            if body.startswith("STN_ID,"):
+                columns = [name.strip() for name in body.split(",")]
+            continue
+        if not stripped or columns is None:
+            continue
+        parts = [part.strip() for part in stripped.split(",")]
+        row = dict(zip(columns, parts))
+        if not row.get("STN_ID", "").isdigit():
+            continue
+        start, end = row.get("TM_ST", ""), row.get("TM_ED", "")
+        if start.isdigit() and int(start) > 0 and start[:12] > now:
+            continue
+        if end.isdigit() and int(end) > 0 and end[:12] < now:
+            continue
+        try:
+            lat, lon, elevation = float(row["LAT"]), float(row["LON"]), float(row["HT"])
+        except (KeyError, ValueError):
+            continue
+        if not (KOREA["south"] <= lat <= KOREA["north"] and KOREA["west"] <= lon <= KOREA["east"]):
+            continue
+        result[int(row["STN_ID"])] = {"lat": round(lat, 5), "lon": round(lon, 5), "elevation_m": round(elevation, 2),
+                                      "kma_name": row.get("STN_KO") or row["STN_ID"]}
+    return result if columns is not None else parse_stn_inf(text)
+
+
 def fetch_stn_total(session, auth_key, *, kind="SFC", emit=print):
     """{stn: {lat, lon, elevation_m, kma_name, source}} from stn_total.php, or {} when it failed."""
     for attempt in range(3):
@@ -190,7 +225,9 @@ def fetch_stn_total(session, auth_key, *, kind="SFC", emit=print):
         text = decode_text(body)
         header = [line.strip()[:200] for line in text.splitlines() if line.strip().startswith("#")][:40]
         emit(json.dumps({"event": "meteogram_stn_total_header", "lines": header}, ensure_ascii=False))
-        info = {stn: {**entry, "source": kind} for stn, entry in parse_stn_inf(text).items()}
+        samples = [line.strip()[:200] for line in text.splitlines() if line.strip() and not line.strip().startswith("#")][:3]
+        emit(json.dumps({"event": "meteogram_stn_total_sample", "lines": samples}, ensure_ascii=False))
+        info = {stn: {**entry, "source": kind} for stn, entry in parse_stn_total(text).items()}
         emit(json.dumps({"event": "meteogram_stn_total_parsed", "stations": len(info)}))
         return info
     return {}

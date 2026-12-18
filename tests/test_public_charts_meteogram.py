@@ -545,6 +545,14 @@ SAMPLE_BYTES = StationsTest.SAMPLE.encode("euc-kr")
 
 
 class StnTotalTest(unittest.TestCase):
+    def test_comma_layout_keeps_rows_current_now(self):
+        text = ("#START7777\n# STN_ID : 지점번호\n#STN_ID,TM_ED,TM_ST,STN_KO,STN_EN,STN_SP,LAT,LON,HT,HT_PA,HT_TA,=\n"
+                "100,200611061200,199001010000,대관령,Daegwallyeong,1,37.68691,128.75876,842.52,843,1.5,=\n"
+                "100,,200611071200,대관령,Daegwallyeong,1,37.67713,128.71834,772.43,773.4,1.5,=\n"
+                "211,0,202701010000,인제,Inje,1,38.06,128.17,200.0,201,1.5,=\n#7777END\n")
+        info = stations.parse_stn_total(text, now_kst="202612181900")
+        self.assertEqual(info, {100: {"lat": 37.67713, "lon": 128.71834, "elevation_m": 772.43, "kma_name": "대관령"}})
+
     def test_parses_columns_from_the_header_and_never_logs_the_key(self):
         text = ("#START7777\n# STN_ID LON LAT STN_SP HT HT_PA STN_KO STN_EN\n"
                 " 90 128.56473 38.25085 1 17.53 18.06 속초 Sokcho\n"
@@ -756,7 +764,8 @@ class R2KeyTest(unittest.TestCase):
     def test_meteogram_keys_are_allowed_and_others_are_not(self):
         for key in ("meteogram/index.json", "meteogram/stations.json", "meteogram/dem.0123456789ab.bin",
                     "meteogram/grid/gfs/2026121300.0123456789ab.bin",
-                    "meteogram/station/ecmwf/2026121312.0123456789ab.json"):
+                    "meteogram/station/ecmwf/2026121312.0123456789ab.json",
+                    collector.pack_key("ecmwf", "2026121312", f"0123456789ab-{collector.stations_rev([])}")):
             self.assertTrue(r2.KEY_PATTERN.fullmatch(key), key)
         for key in ("meteogram/other.json", "meteogram/grid/gfs/2026121300.bin", "meteogram/../state/x"):
             self.assertFalse(r2.KEY_PATTERN.fullmatch(key), key)
