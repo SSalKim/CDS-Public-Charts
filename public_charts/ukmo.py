@@ -369,9 +369,22 @@ def collect_ukmo(cycle,hour,root,*,deadline=None,upper_level=None,include_produc
     return arrays,meta,{"requests":source.requests,"bytes":source.bytes}
 
 
+# The Met Office packs accumulations with a small quantum, so a dry cell can come back as
+# -2**-17 m (-0.0076 mm). One such cell in the 2026121712 h162 file failed the h168 lead in
+# every run for a day. Amounts down to this tolerance count as 0; anything lower is still bad.
+PACKING_NOISE_MM=.05
+
+
+def nonnegative_amount(values,name):
+    """Amount in mm with packing noise below 0 set to 0; NaN or a real negative raises."""
+    if not np.isfinite(values).all() or (values<-PACKING_NOISE_MM).any():
+        raise ValueError(f"Invalid UKMO {name}")
+    return np.maximum(values,0)
+
+
 def bounded_swe(snow,precipitation):
-    if not np.isfinite(snow).all() or not np.isfinite(precipitation).all() or (snow<0).any() or (precipitation<0).any():
-        raise ValueError("Invalid UKMO snow/precipitation amount")
+    snow=nonnegative_amount(snow,"snow/precipitation amount")
+    precipitation=nonnegative_amount(precipitation,"snow/precipitation amount")
     return np.minimum(snow,precipitation)
 
 
@@ -393,8 +406,8 @@ class RainDiagnostics(ExtraFields):
         rain=np.zeros(self.shape)
         for hour in (range(end-2,end+1) if end<=54 else (end,)):
             duration=native_interval(hour)
-            rain+=self.native.value(hour,f"precipitation_accumulation-PT{duration:02}H","m",duration=duration)*1000
-        if not np.isfinite(rain).all() or (rain<0).any(): raise ValueError("Invalid UKMO precipitation")
+            rain+=nonnegative_amount(self.native.value(hour,f"precipitation_accumulation-PT{duration:02}H","m",
+                                                       duration=duration)*1000,"precipitation")
         with self.checkpoint_lock(commit=True): self.save_checkpoint(name,{"rain":rain})
         return rain
 
@@ -441,7 +454,8 @@ class WinterDiagnostics(ExtraFields):
             now=source.value(hour,"snowfall_rate","m s-1")
             before=source.value(hour-duration,"snowfall_rate","m s-1")
             conv=source.value(hour,f"snowfall_rate_from_convection_mean-PT{duration:02}H","m s-1",duration=duration)
-            q=source.value(hour,f"precipitation_accumulation-PT{duration:02}H","m",duration=duration)*1000
+            q=nonnegative_amount(source.value(hour,f"precipitation_accumulation-PT{duration:02}H","m",
+                                              duration=duration)*1000,"precipitation")
             s=((before+now)/2+conv)*duration*3600000
             rain+=q
             if self.rain_split:
