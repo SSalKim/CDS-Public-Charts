@@ -9,7 +9,7 @@
 - **도메인**: 뷰어는 `cds3.uzo1o1.party`, R2 이미지는 `cds.uzo1o1.party`(버킷 cds-public-charts). cds4와 github.io는 12월 중순까지 레거시로 유지한다.
 - **스케줄러**: Cloudflare Worker(`cloudflare/worker.js`)가 1분마다 생산 런을 dispatch한다. **GitHub push로는 배포되지 않는다.** 사용자가 대시보드에 코드를 붙여 넣어 배포한다.
 - **Meteogram**: `meteogram.yml`(GitHub 호스팅, 수동 dispatch, `dry_run` 기본 true, 명령 collect/stations/dem/probe-kma-ecmwf/probe-kma-kim)이 R2 `meteogram/`에 쓴다. 생산 런과 분리되어 있다. 결정 사항은 8장.
-- **검증**: `verify.yml`(GitHub 호스팅, 하루 4번 cron `35 2,8,14,20 * * *` 실제 실행 + 수동 dispatch는 `dry_run` 기본 true, 명령 run/probe-kma-obs/probe-kma-kim-upper)이 R2 `verify/`에 쓴다. 지상 예보는 Meteogram 지점 묶음을 그대로 쓴다. 뷰어는 CDS `verify.html`. 결정 사항은 9장.
+- **검증**: `verify.yml`(GitHub 호스팅, 하루 4번 cron `35 2,8,14,20 * * *` 실제 실행 + 매시 10분 관측만(`obs`, Meteogram OBS용; GitHub 예약이 빠지거나 늦는다) + 수동 dispatch는 `dry_run` 기본 true, 명령 run/probe-kma-obs/probe-kma-kim-upper)이 R2 `verify/`에 쓴다. 지상 예보는 Meteogram 지점 묶음을 그대로 쓴다. 뷰어는 CDS `verify.html`. 결정 사항은 9장.
 - **현재 운영 변수**: R2_IMAGES/STATE=only, R2_MODE=required, WORKERS=4, HOSTED_HELPER=true, 보조 모델 `aifs,ukmo,gfs,cmc,aigfs`, 노트북 헬퍼(DUAL_COMPUTE)=false.
 
 ## 2. 소통 규칙
