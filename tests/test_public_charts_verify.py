@@ -35,6 +35,16 @@ SONDE_TEXT = """# STN TM PA GH TA TD WD WS LAT LON
 
 
 class AsosTest(unittest.TestCase):
+    def test_compressed_answers_are_unpacked(self):
+        import gzip
+        self.assertEqual(obs.decode_text(gzip.compress(SONDE_TEXT.encode("euc-kr"))), SONDE_TEXT)
+
+    def test_asos_wind_unit_follows_the_help_line(self):
+        # Live answer 12-18: help says 36방위, the unit row still says 16, codes run 0-36.
+        text = ASOS_TEXT.replace("#START7777\n", "#START7777\n  #  3. WD     : 풍향 (36방위)\n")
+        self.assertEqual(obs.wind_unit(text), 10.0)
+        self.assertEqual(obs.parse_asos(text)[datetime(2026, 12, 18, 3, tzinfo=UTC), 159]["wd"], 80.0)
+
     def test_parse_converts_kst_units_missing_and_limits(self):
         rows = obs.parse_asos(ASOS_TEXT)
         when = datetime(2026, 12, 18, 3, tzinfo=UTC)

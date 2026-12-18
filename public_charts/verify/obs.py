@@ -8,10 +8,15 @@ The key never reaches a log: no raise_for_status, no request URL in errors, only
 ASOS times are KST in the request (``tm``) and in the answer; everything stored is UTC.
 """
 from datetime import datetime, timedelta, timezone
+import bz2
+import gzip
+import io
 import json
 import math
 import re
+import tarfile
 import time
+import zipfile
 
 import requests
 
@@ -54,7 +59,28 @@ def kst_tm(valid_utc):
     return (valid_utc + KST).strftime("%Y%m%d%H%M")
 
 
+def unpack(body):
+    """Raw bytes of a possibly compressed answer (upp_raw_down came back compressed, probe 12-18):
+    gzip / bzip2 / zip / tar members are joined in name order."""
+    for _ in range(3):
+        if body[:2] == b"\x1f\x8b":
+            body = gzip.decompress(body)
+        elif body[:3] == b"BZh":
+            body = bz2.decompress(body)
+        elif body[:4] == b"PK\x03\x04":
+            with zipfile.ZipFile(io.BytesIO(body)) as archive:
+                body = b"\n".join(archive.read(name) for name in sorted(archive.namelist()) if not name.endswith("/"))
+        elif len(body) > 262 and body[257:262] == b"ustar":
+            with tarfile.open(fileobj=io.BytesIO(body)) as archive:
+                members = sorted((member for member in archive.getmembers() if member.isfile()), key=lambda m: m.name)
+                body = b"\n".join(archive.extractfile(member).read() for member in members)
+        else:
+            break
+    return body
+
+
 def decode_text(body):
+    body = unpack(body)
     for encoding in ("utf-8", "euc-kr"):
         try:
             return body.decode(encoding)
@@ -102,7 +128,14 @@ def _limited(name, value):
 
 
 def wind_unit(text):
-    """Degrees per wind-direction code from the second header row token under WD ("16" = 16-point)."""
+    """Degrees per wind-direction code.
+
+    The help block names the unit ("WD : 풍향 (36방위)"); the live answer (probe 12-18) says 36방위
+    and carries codes 0-36 although the unit row under WD still reads "16", so the help line wins.
+    """
+    match = re.search(r"WD\s*:\s*풍향\s*\((\d+)\s*방위\)", text)
+    if match:
+        return {"16": 22.5, "36": 10.0}.get(match.group(1), 1.0)
     for line in text.splitlines():
         stripped = line.strip()
         if stripped.startswith("#") and re.match(r"#\s*KST\b", stripped):
@@ -116,7 +149,9 @@ def wind_unit(text):
 def parse_asos(text):
     """{(utc datetime, stn): {ta, td, ps, ws, wd, rn}} from a kma_sfctm2 answer.
 
-    RN is the hourly amount; -9 (no rain recorded) counts as 0 when the station reported a
+    RN is the hourly amount from April to October; from November to March it is the 3-hour amount at
+    03, 06, ... 24 KST and -9 in between, so summing the hours of a 6 h (UTC 00/06/12/18) window gives
+    the 6 h total either way. -9 (no rain recorded) counts as 0 when the station reported a
     temperature in the same row, otherwise as missing.
     """
     degrees = wind_unit(text)

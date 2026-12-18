@@ -21,7 +21,12 @@ def probe(session, auth_key, *, emit=print, now=None):
                     ensure_ascii=False))
     day = (now - timedelta(days=1)).strftime("%Y%m%d")
     params = {"YY": day[:4], "MM": day[4:6], "DD1": day[6:8], "DD2": day[6:8], "help": "1"}
-    text = obs.fetch_text(session, obs.SONDE_URL, params, auth_key, label="sonde") or ""
+    response = session.get(obs.SONDE_URL, params={**params, "authKey": auth_key}, timeout=(10, 90))
+    raw = response.content
+    emit(json.dumps({"event": "probe_sonde_raw", "status": response.status_code, "bytes": len(raw),
+                     "magic": raw[:16].hex(), "content_type": response.headers.get("Content-Type"),
+                     "disposition": response.headers.get("Content-Disposition")}))
+    text = obs.decode_text(raw).replace(auth_key, "***") if response.status_code == 200 else ""
     show("sonde", text, emit)
     ascents = obs.parse_sonde_raw(text)
     emit(json.dumps({"event": "probe_sonde_parsed", "ascents": len(ascents),
