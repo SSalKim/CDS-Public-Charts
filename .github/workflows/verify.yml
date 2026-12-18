@@ -6,6 +6,9 @@ run-name: Verify ${{ inputs.command || 'run (scheduled)' }}${{ inputs.dry_run &&
 on:
   schedule:
     - cron: '35 2,8,14,20 * * *'
+    # Hourly obs-only run (12-19): the weekly guidance OBS line reads verify/obs/asos, and GitHub
+    # drops or delays scheduled runs (the 20:35 UTC run on 12-18 never started), so OBS stalled.
+    - cron: '10 * * * *'
   workflow_dispatch:
     inputs:
       command:
@@ -65,7 +68,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if [[ '${{ inputs.command || 'run' }}' == run ]]; then
+          if [[ '${{ inputs.command || 'run' }}' == run && '${{ github.event.schedule }}' != '10 * * * *' ]]; then
             # ICON remapping and UKMO NetCDF use the chart stack.
             python -m pip install -r requirements-icon-charts.txt
           else
@@ -81,9 +84,9 @@ jobs:
           PUBLIC_CHARTS_R2_BUCKET: ${{ secrets.PUBLIC_CHARTS_R2_BUCKET }}
           KMA_APIHUB_AUTH_KEY: ${{ secrets.KMA_APIHUB_AUTH_KEY }}
           COMMAND: ${{ inputs.command || 'run' }}
-          STEPS: ${{ inputs.steps || 'obs,upper,score,summary' }}
+          STEPS: ${{ github.event.schedule == '10 * * * *' && 'obs' || inputs.steps || 'obs,upper,score,summary' }}
           MODELS: ${{ inputs.models || 'ecmwf,aifs,gfs,aigfs,cmc,icon,ukmo,kim' }}
-          MINUTES: ${{ inputs.minutes || '25' }}
+          MINUTES: ${{ github.event.schedule == '10 * * * *' && '8' || inputs.minutes || '25' }}
           DRY_RUN: ${{ github.event_name == 'schedule' && 'false' || inputs.dry_run }}
         run: |
           set -euo pipefail
