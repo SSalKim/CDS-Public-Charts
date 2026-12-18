@@ -145,6 +145,17 @@ class SondeTest(unittest.TestCase):
         self.assertAlmostEqual(level["z"], 3000.0)
         self.assertAlmostEqual(level["u"], 40 * obs.KNOT, places=1)  # knots -> m/s, westerly
 
+    def test_upp_temp_fallback_reads_standard_levels(self):
+        text = """# YYMMDDHHMI   STN      PA      GH      TA      TD      WD      WS FLAG
+202612180000 47102  1027.0  -999.0     1.0    -6.0   350.0     7.2 101000001100
+202612180000 47102   925.0   872.0    -7.3    -9.4   270.0    10.0 010000001000
+202612180000 47102   887.0  -999.0  -999.0  -999.0   340.0    10.3 000100000100
+202612180000 47102   850.0  1470.0    -8.4   -10.1  -999.0  -999.0 010000001000
+"""
+        levels = obs.parse_upp_temp(text)[102, datetime(2026, 12, 18, tzinfo=UTC)]
+        self.assertEqual(sorted(levels), ["850"])
+        self.assertEqual(levels["850"], {"t": -8.4, "td": -10.1, "z": 1470.0})
+
 
 def pack(model, cycle, leads, t2m, terrain, precip=0.5, stn="47108"):
     n = len(leads)

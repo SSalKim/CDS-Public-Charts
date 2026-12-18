@@ -391,8 +391,15 @@ def sonde_day(session, auth_key, day, *, emit=None, sleep=time.sleep, synoptic_w
     (or of the next day's 00 UTC), at standard levels."""
     start = datetime.strptime(day, "%Y%m%d").replace(tzinfo=timezone.utc)
     params = {"YY": day[:4], "MM": day[4:6], "DD1": day[6:8], "DD2": day[6:8], "help": "0"}
-    text = fetch_text(session, SONDE_URL, params, auth_key, sleep=sleep, emit=emit, label="sonde") or ""
+    try:
+        text = fetch_text(session, SONDE_URL, params, auth_key, sleep=sleep, emit=emit, label="sonde") or ""
+    except ObsError as error:
+        if emit:
+            emit({"event": "verify_sonde_raw_failed", "date": day, "error": str(error)})
+        text = ""
     ascents = parse_sonde_raw(text)
+    if not ascents:
+        return sonde_temp_day(session, auth_key, day, emit=emit, sleep=sleep)
     result = {}
     for (stn, launch), levels in ascents.items():
         # The synoptic hour this launch is for: the next 00 or 12 UTC at most synoptic_window_h ahead
@@ -417,6 +424,54 @@ def sonde_day(session, auth_key, day, *, emit=None, sleep=time.sleep, synoptic_w
         emit({"event": "verify_sonde_day", "date": day, "ascents": len(ascents),
               "kept": sum(len(rows) for rows in result.values())})
     return {"format": 1, "date": day, "levels": list(STANDARD_LEVELS), "hours": result}
+
+
+TEMP_URL = "https://apihub-pub.kma.go.kr/api/typ01/url/upp_temp.php"
+
+
+def parse_upp_temp(text):
+    """{(stn, utc): {level: {...}}} from upp_temp (probe 12-18): YYMMDDHHMI(UTC) STN PA GH TA TD WD WS FLAG,
+    -999 missing, FLAG position 2 = standard level. No positions: the launch site stands in."""
+    result = {}
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) < 9 or not re.fullmatch(r"\d{12}", parts[0]) or len(parts[8]) < 2 or parts[8][1] != "1":
+            continue
+        pressure = _number(parts[2])
+        if pressure is None or int(round(pressure)) not in STANDARD_LEVELS:
+            continue
+        when = datetime.strptime(parts[0], "%Y%m%d%H%M").replace(tzinfo=timezone.utc)
+        value = lambda n, low, high: (lambda x: x if _valid(x, low, high) else None)(_number(parts[n]))
+        t, td, z = value(4, -100, 50), value(5, -120, 50), value(3, -500, 20000)
+        ws, wd = value(7, 0, 150), value(6, 0, 360)
+        level = {"t": t, "td": td, "z": z}
+        if ws is not None and wd is not None:
+            rad = math.radians(wd)
+            level["u"], level["v"] = round(-ws * math.sin(rad), 2), round(-ws * math.cos(rad), 2)
+        level = {name: value for name, value in level.items() if value is not None}
+        if level:
+            result.setdefault((int(parts[1]) % 1000, when), {})[str(int(round(pressure)))] = level
+    return result
+
+
+def sonde_temp_day(session, auth_key, day, *, emit=None, sleep=time.sleep):
+    """Fallback when the raw archive is missing: upp_temp standard levels at 00 and 12 UTC (no drift)."""
+    start = datetime.strptime(day, "%Y%m%d").replace(tzinfo=timezone.utc)
+    result = {}
+    for hour in (0, 12):
+        when = start + timedelta(hours=hour)
+        try:
+            text = fetch_text(session, TEMP_URL, {"tm": when.strftime("%Y%m%d%H%M"), "stn": "0", "pa": "0", "help": "0"},
+                              auth_key, sleep=sleep, emit=emit, label="upp_temp") or ""
+        except ObsError:
+            continue
+        for (stn, valid), levels in parse_upp_temp(text).items():
+            if valid == when:
+                result.setdefault(f"{hour:02d}", {})[str(stn)] = levels
+    if emit:
+        emit({"event": "verify_sonde_day", "date": day, "source": "upp_temp",
+              "kept": sum(len(rows) for rows in result.values())})
+    return {"format": 1, "date": day, "levels": list(STANDARD_LEVELS), "source": "upp_temp", "hours": result}
 
 
 def sonde_lookup(day_files):
