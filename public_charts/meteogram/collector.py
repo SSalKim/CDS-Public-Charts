@@ -46,7 +46,7 @@ class LocalStorage:
         self.root = Path(root)
         self.writes = 0
 
-    def put(self, key, body, *, cache_control, content_type):
+    def put(self, key, body, *, cache_control, content_type, max_bytes=None):
         path = self.root / key
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(body)
@@ -68,8 +68,8 @@ class R2Storage:
     def writes(self):
         return self.client.writes
 
-    def put(self, key, body, *, cache_control, content_type):
-        self.client.put(key, body, cache_control=cache_control, content_type=content_type, max_bytes=MAX_GRID_BYTES)
+    def put(self, key, body, *, cache_control, content_type, max_bytes=MAX_GRID_BYTES):
+        self.client.put(key, body, cache_control=cache_control, content_type=content_type, max_bytes=max_bytes)
 
     def get(self, key):
         return self.client.get(key, max_bytes=MAX_GRID_BYTES)

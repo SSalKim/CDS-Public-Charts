@@ -327,8 +327,8 @@ test("health endpoint and retired manual URLs never call GitHub", async () => {
   const health = await dispatcher.fetch(new Request("https://worker.example/"), env);
   assert.equal(health.status, 200);
   const status=await health.json();
-  assert.equal(status.version, "20261216-silent-run-watchdog-v4");
-  assert.deepEqual(status.crons,{charts:"*/1 * * * *",vtg:"9,19,29,39,49,59 * * * *"});
+  assert.equal(status.version, "20261218-meteogram-v5");
+  assert.deepEqual(status.crons,{charts:"*/1 * * * *",vtg:"9,19,29,39,49,59 * * * *",meteogram:"4,14,24,34,44,54 * * * *"});
   for (const target of ["gdm", "gdm-check", "dmdw"]) {
     assert.equal((await dispatcher.fetch(new Request(`https://worker.example/?target=${target}`), env)).status, 410);
   }
@@ -449,4 +449,37 @@ test("a failed cancel request is reported", async () => {
   assert.equal(result.ok, false);
   assert.equal(result.status, 403);
   assert.equal(result.reason, "Silent chart run: cancel failed");
+});
+
+test("meteogram collect dispatches on its own ten-minute trigger", async () => {
+  const { dispatcher, calls } = fixture();
+  const pending = [];
+  dispatcher.scheduled({ cron: "4,14,24,34,44,54 * * * *" }, env, { waitUntil: task => pending.push(task) });
+  await Promise.all(pending);
+  const posts = calls.filter(call => call.method === "POST");
+  assert.equal(posts.length, 1);
+  assert.match(posts[0].url, /CDS-Public-Charts\/actions\/workflows\/meteogram.yml\/dispatches$/);
+  assert.deepEqual(JSON.parse(posts[0].body), { ref: "main", inputs: { command: "collect", dry_run: false } });
+});
+
+test("any unfinished meteogram run, on any branch, prevents another dispatch", async () => {
+  for (const status of ["in_progress", "queued", "pending", "waiting"]) {
+    const { dispatcher, calls } = fixture((url, options) => options.method === "POST" ? null
+      : Response.json({ workflow_runs: [{ id: 7, status, head_branch: "claude/x", created_at: new Date().toISOString() }] }));
+    const result = await dispatcher.runTarget("meteogram", env);
+    assert.equal(result.skipped, true, status);
+    assert(!calls.some(call => call.method === "POST"));
+  }
+});
+
+test("a meteogram run stuck unstarted for hours or an unreadable list behave like charts", async () => {
+  const old = new Date(Date.now() - 3 * 60 * 60 * 1000).toISOString();
+  let { dispatcher, calls } = fixture((url, options) => options.method === "POST" ? null
+    : Response.json({ workflow_runs: [{ id: 8, status: "queued", created_at: old }] }));
+  assert.equal((await dispatcher.runTarget("meteogram", env)).skipped, false);
+  ({ dispatcher, calls } = fixture((url, options) => options.method === "POST" ? null
+    : new Response("x", { status: 500 })));
+  const result = await dispatcher.runTarget("meteogram", env);
+  assert.equal(result.ok, false);
+  assert(!calls.some(call => call.method === "POST"));
 });
