@@ -15,6 +15,11 @@ can be hourly without downloading 340 MB per lead. Probe 12-18 (Actions, ``probe
 Per lead: t2m, td2m, u10m, v10m, psl and prec_acc (6 calls); precipitation is the prec_acc
 difference with the previous lead. Static: topo and slmsk (1 = land) from lead 0.
 
+2 m max/min temperature (user 12-18): ``tmax``/``tmin`` (2 more calls per lead). The global 1 h file
+holds them as the max/min since the previous output (``time_bnds`` 133-134 h checked 12-18 on the
+file); the box answer carries no bounds, so the window is taken as the interval since the previous
+lead. Untested through the API: an unknown variable leaves the lead without them.
+
 The key never reaches a log: no raise_for_status, errors are re-raised without the URL.
 """
 import io
@@ -28,6 +33,7 @@ from .. import sources as base
 BASE = "https://apihub-pub.kma.go.kr/api/typ06/url/nwp_nc_vars_down.php"
 # One grid row/column beyond the meteogram box on every side (box_slices keeps those).
 AREA = {"lon1": "124.4", "lat1": "32.9", "lon2": "132.1", "lat2": "38.8"}
+EXTREMES = {"temperature_max_2m": "tmax", "temperature_min_2m": "tmin"}
 SURFACE = {"temperature_2m": "t2m", "dewpoint_2m": "td2m", "wind_u_10m": "u10m", "wind_v_10m": "v10m",
            "pressure_msl": "psl"}
 ATTEMPTS = 4
@@ -142,8 +148,14 @@ class KimApiSource:
                 self._totals[cycle, lead] = self._boxed(cycle, lead, {"precipitation": "prec_acc"})[2]["precipitation"]
             return self._totals[cycle, lead]
 
+    def extremes(self, cycle, lead):
+        try:
+            return self._boxed(cycle, lead, EXTREMES)[2]
+        except KimUnknownVariable:
+            raise base.NotReady("KIM API has no tmax/tmin") from None
+
     def lead(self, cycle, lead):
-        from .sources import physical, previous_lead
+        from .sources import optional, physical, previous_lead
         _, _, fields = self._boxed(cycle, lead, SURFACE)
         previous = previous_lead("kim", cycle, lead)
         total = self.total(cycle, lead)
@@ -152,4 +164,10 @@ class KimApiSource:
         else:
             rain = total - self.total(cycle, previous)
         fields["precipitation"] = np.maximum(np.nan_to_num(rain), 0.0)
-        return physical(fields)
+        start = None
+        if previous is not None:
+            extremes = optional(lambda: self.extremes(cycle, lead), "kim", cycle, lead)
+            if extremes is not None:
+                fields.update(extremes)
+                start = previous
+        return physical(fields, start)

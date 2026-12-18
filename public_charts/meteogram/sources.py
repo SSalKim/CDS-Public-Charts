@@ -22,7 +22,17 @@ they fall back to the GFS land mask at the nearest GFS point, like CMC; ``land_s
 
 Precipitation at a lead is the amount since the previous lead in the model's lead list
 (``sources.collect_rainfall``), so the browser can draw 3 h or 6 h bars without differencing.
+
+2 m maximum/minimum temperature (user 12-18, not AIFS/AIGFS, which publish none) is the source's own
+max/min field over the window it states, ending at the lead: the window starting at the previous lead
+when the source has one, else its shortest. ECMWF 3 h (6 h past 144 h), GFS the 6 h bucket so far
+(18-19 ... 18-24 h), CMC and ICON as their GRIB says, UKMO its 1/3/6 h files tiling the interval,
+KIM the box API's tmax/tmin (window assumed to be the interval since the previous lead). A lead
+without them is still complete; only a transient failure (``SourceDeferred``) retries the lead.
 """
+import json
+import re
+
 import numpy as np
 import requests
 
@@ -50,6 +60,13 @@ GRID_NOTE = {"ecmwf": "open data 0.25 deg", ("ecmwf", "0p1"): "open data 0.1 deg
              "kim": "KIM ne576 global 1/12 deg, box cut by the KMA APIHUB nwp_nc_vars_down API"}
 # Fields that are a model estimate, not a model output (the viewer marks them).
 ESTIMATED = {"aigfs": ("td2m",)}
+# 2 m max/min temperature (user 12-18). AIFS and AIGFS publish none.
+EXTREME_MODELS = ("ecmwf", "gfs", "cmc", "icon", "ukmo", "kim")
+EXTREME_KEYS = {"max": "temperature_max_2m", "min": "temperature_min_2m"}
+ECMWF_EXTREME = re.compile(r"(mx2t|mn2t)(\d*)")
+CMC_EXTREME = {"max": "AirTemp-Max_AGL-2m", "min": "AirTemp-Min_AGL-2m"}
+ICON_EXTREME = {"max": "TMAX_2M", "min": "TMIN_2M"}
+UKMO_EXTREME = {"max": "temperature_at_screen_level_max", "min": "temperature_at_screen_level_min"}
 # ICON is remapped only around the box: one 0.125 deg cell beyond each edge, on the chart lattice.
 ICON_BOUNDS = (32.75, 39.0, 124.25, 132.25)
 UKMO_SURFACE = {"temperature_2m": ("temperature_at_screen_level", "K"),
@@ -144,12 +161,57 @@ def bilinear(field, latitude, longitude):
     return np.stack([np.interp(latitude, field.latitude, column) for column in along_lon.T], axis=1)
 
 
-def physical(fields):
-    """Boxed source keys (K, Pa, mm) -> meteogram fields (degC, hPa, mm)."""
+def physical(fields, extreme_start=None):
+    """Boxed source keys (K, Pa, mm) -> meteogram fields (degC, hPa, mm). With both 2 m max/min
+    keys present, tmax/tmin and their window start (hour) are added."""
     result = {"t2m": fields["temperature_2m"] - 273.15, "td2m": fields["dewpoint_2m"] - 273.15,
               "u10": fields["wind_u_10m"], "v10": fields["wind_v_10m"], "mslp": fields["pressure_msl"] / 100.0,
               "precip": np.maximum(fields["precipitation"], 0.0)}
-    return {name: result[name] for name in FIELD_NAMES}
+    if all(key in fields for key in EXTREME_KEYS.values()):
+        if extreme_start is None:
+            raise ValueError("2 m max/min temperature without a window start")
+        result["tmax"] = fields[EXTREME_KEYS["max"]] - 273.15
+        result["tmin"] = fields[EXTREME_KEYS["min"]] - 273.15
+        result["extreme_start"] = int(extreme_start)
+    return {name: result[name] for name in (*FIELD_NAMES, "extreme_start") if name in result}
+
+
+def pick_window(options, previous):
+    """``options``: [(start hour, item)] of one kind. The window starting at ``previous`` if any,
+    else the shortest (latest start); None without options."""
+    if not options:
+        return None
+    exact = [option for option in options if option[0] == previous]
+    return exact[0] if exact else max(options, key=lambda option: option[0])
+
+
+def extreme_pair(found, previous):
+    """{kind: [(start, item)]} -> (start, max item, min item) for one window both kinds share, or None."""
+    for _ in range(2):
+        chosen = pick_window(found.get("max", []), previous)
+        if chosen is None:
+            return None
+        start = chosen[0]
+        partner = [option for option in found.get("min", []) if option[0] == start]
+        if partner:
+            return start, chosen[1], partner[0][1]
+        found = {**found, "max": [option for option in found["max"] if option[0] != start]}
+    return None
+
+
+def optional(fetch, model=None, cycle=None, lead=None):
+    """Max/min fields are optional: absent (NotReady) or unusable (ValueError, e.g. an unexpected
+    window) -> None with an event, so the other fields still publish. A transient failure
+    (SourceDeferred) is raised so the collector retries the whole lead."""
+    try:
+        return fetch()
+    except base.SourceDeferred:
+        raise
+    except (base.NotReady, ValueError) as error:
+        if not isinstance(error, base.NotReady):
+            print(json.dumps({"event": "meteogram_extremes_skipped", "model": model, "cycle": cycle, "lead": lead,
+                              "error": type(error).__name__, "detail": str(error)[:160]}), flush=True)
+        return None
 
 
 class FineEcmwf(base.Provider):
@@ -299,6 +361,12 @@ class MeteogramSource:
             fields["pressure_msl"] = base.Decoded(bilinear(msl, reference.latitude, reference.longitude),
                                                   reference.latitude, reference.longitude, {})
         precipitation = base.Decoded(np.asarray(rain), rain_reference.latitude, rain_reference.longitude, {})
+        start = None
+        extremes = (optional(lambda: self.extremes(cycle, lead, previous), self.model, cycle, lead)
+                    if previous is not None else None)
+        if extremes is not None:
+            start, high, low = extremes
+            fields[EXTREME_KEYS["max"]], fields[EXTREME_KEYS["min"]] = high, low
         if self.model == "aigfs":
             # The estimated humidity is regional (29-45N), the rest global: box each and compare axes.
             lat, lon, boxed = _box(fields)
@@ -308,7 +376,87 @@ class MeteogramSource:
             return physical({**boxed, **rain_box})
         fields["precipitation"] = precipitation
         _, _, boxed = _box(fields)
-        return physical(boxed)
+        return physical(boxed, start)
+
+    # --- 2 m max/min temperature -------------------------------------------------------------------
+    def extremes(self, cycle, lead, previous):
+        """(window start, max Decoded, min Decoded) in K, or None when the source has none here."""
+        if self.model not in EXTREME_MODELS:
+            return None
+        if self.model == "ecmwf":
+            return self.ecmwf_extremes(cycle, lead, previous) if self.variant == "0p1" else None
+        if self.model == "gfs":
+            return self.gfs_extremes(cycle, lead, previous)
+        if self.model == "cmc":
+            return self.cmc_extremes(cycle, lead, previous)
+        if self.model == "icon":
+            return self.icon_extremes(cycle, lead, previous)
+        return None
+
+    def ecmwf_extremes(self, cycle, lead, previous):
+        relative = f"{cycle[:8]}/{cycle[8:]}z/ifs/0p1/oper/{cycle}0000-{lead}h-oper-fc-sfc.grib2"
+        provider = self.provider
+
+        def read(url):
+            entries = [json.loads(line) for line in
+                       provider._inventory(url.replace(".grib2", ".index")).decode().splitlines() if line.strip()]
+            found = {}
+            for item in entries:
+                match = ECMWF_EXTREME.fullmatch(str(item.get("param")))
+                if not match or item.get("levtype") != "sfc" or "_offset" not in item:
+                    continue
+                window = int(match[2] or 1)
+                found.setdefault("max" if match[1] == "mx2t" else "min", []).append((lead - window, item))
+            pair = extreme_pair(found, previous)
+            if pair is None:
+                raise base.NotReady(f"ECMWF has no 2 m max/min at +{lead}h")
+            start, high, low = pair
+            decoded = [base.decode(self.client.get(url, (int(item["_offset"]), int(item["_offset"]) + int(item["_length"]) - 1)),
+                                   cycle, lead, "temperature_2m") for item in (high, low)]
+            check_window(decoded, start, lead)
+            return start, decoded[0], decoded[1]
+        return provider._mirrors([f"{root}/{relative}" for root in base.ECMWF_BASES], read)
+
+    def gfs_extremes(self, cycle, lead, previous):
+        relative = f"gfs.{cycle[:8]}/{cycle[8:]}/atmos/gfs.t{cycle[8:]}z.sfluxgrbf{lead:03}.grib2"
+        provider = self.provider
+        provider.client.context = {"model": "gfs", "cycle": cycle, "hour": lead, "source_kind": "sflux"}
+
+        def read(url):
+            entries = base.ncep_index(provider._inventory(url + ".idx").decode())
+            found = {}
+            for item in entries:
+                if item["level"] == "2 m above ground" and item["parameter"] in ("TMAX", "TMIN"):
+                    found.setdefault("max" if item["parameter"] == "TMAX" else "min", []).append(
+                        (base.accumulation_start(item["description"]), item))
+            pair = extreme_pair(found, previous)
+            if pair is None:
+                raise base.NotReady(f"GFS sflux has no TMAX/TMIN at +{lead}h")
+            start, high, low = pair
+            decoded = []
+            for item in (high, low):
+                length = item.get("length") or provider.client.file_size(url) - item["offset"]
+                decoded.append(base.decode(provider.client.get(url, (item["offset"], item["offset"] + length - 1)),
+                                           cycle, lead, "temperature_2m"))
+            check_window(decoded, start, lead)
+            return start, decoded[0], decoded[1]
+        return provider._mirrors([f"{root}/{relative}" for root in base.GFS_BASES], read)
+
+    def cmc_extremes(self, cycle, lead, previous):
+        relative = f"{cycle[:8]}/WXO-DD/model_gdps/15km/{cycle[8:]}/{lead:03}/"
+        decoded = []
+        for kind in ("max", "min"):
+            name = f"{cycle[:8]}T{cycle[8:]}Z_MSC_GDPS_{CMC_EXTREME[kind]}_LatLon0.15_PT{lead:03}H.grib2"
+            decoded.append(self.provider._mirrors(
+                [f"{root}/{relative}{name}" for root in base.CANADA_BASES],
+                lambda url: base.decode(self.client.get(url), cycle, lead, "temperature_2m")))
+        return window_of(decoded, lead), decoded[0], decoded[1]
+
+    def icon_extremes(self, cycle, lead, previous):
+        decoded = [self.provider.icon.field(cycle, lead, ICON_EXTREME[kind]) for kind in ("max", "min")]
+        if any(field.metadata.get("units") != "K" for field in decoded):
+            raise ValueError("Expected ICON 2 m max/min temperature in K")
+        return window_of(decoded, lead), decoded[0], decoded[1]
 
     # --- AIGFS ---------------------------------------------------------------------------------
     def aigfs_reference(self, cycle):
@@ -355,8 +503,27 @@ class MeteogramSource:
                 rain = rain + self.ukmo_field(cycle, hour, f"precipitation_accumulation-PT{duration:02}H", "m",
                                               duration=duration).values * 1000
         fields["precipitation"] = base.Decoded(rain, lat, lon, {})
+        start = None
+        if previous is not None:
+            extremes = optional(lambda: self.ukmo_extremes(cycle, lead, previous), "ukmo", cycle, lead)
+            if extremes is not None:
+                fields[EXTREME_KEYS["max"]], fields[EXTREME_KEYS["min"]] = extremes
+                start = previous
         _, _, boxed = _box(fields)
-        return physical(boxed)
+        return physical(boxed, start)
+
+    def ukmo_extremes(self, cycle, lead, previous):
+        """Max of the 1/3/6 h max files (min of the min files) whose windows tile (previous, lead]."""
+        from ..ukmo import native_interval
+        result = []
+        for kind, reduce in (("max", np.maximum), ("min", np.minimum)):
+            value = None
+            for hour in ukmo_rain_hours(lead, previous):
+                duration = native_interval(hour)
+                field = self.ukmo_field(cycle, hour, f"{UKMO_EXTREME[kind]}-PT{duration:02}H", "K", duration=duration)
+                value = field.values if value is None else reduce(value, field.values)
+            result.append(base.Decoded(value, field.latitude, field.longitude, {}))
+        return tuple(result)
 
     # --- shared --------------------------------------------------------------------------------
     def pgrb2(self, cycle, hour, wanted):
@@ -386,6 +553,20 @@ class MeteogramSource:
             except (base.NotReady, ValueError, requests.RequestException):
                 continue
         return self.gfs_land(cycle, terrain, "cmc")
+
+
+def window_of(decoded, lead):
+    """The window start both GRIB max/min fields state (startStep), checked to end at ``lead``."""
+    start = int(decoded[0].metadata.get("startStep") or 0)
+    check_window(decoded, start, lead)
+    return start
+
+
+def check_window(decoded, start, lead):
+    for field in decoded:
+        meta = field.metadata
+        if int(meta.get("startStep") or 0) != start or int(meta.get("endStep")) != lead or not 0 <= start < lead:
+            raise ValueError(f"2 m max/min window {meta.get('startStep')}-{meta.get('endStep')} h is not {start}-{lead} h")
 
 
 def nearest(field, latitude, longitude):
