@@ -165,17 +165,20 @@ class Collector:
         self.stations = [station for station in (stations or {}).get("stations", []) if inside(station, BOX)]
         if stations is None:
             self.emit({"event": "meteogram_stations_missing"})
-        pending = self.order(models)
-        while pending and not self.expired():
-            again = []  # cycles cut short by their time slice get another turn after everyone else
-            for model, cycle in pending:
-                if self.expired():
-                    break
-                self.sliced = False
-                self.cycle(index, model, cycle)
-                if self.sliced:
-                    again.append((model, cycle))
-            pending = again
+        for tier in self.order(models):
+            pending = tier
+            while pending and not self.expired():
+                again = []  # cycles cut short by their time slice get another turn after the others of the tier
+                for model, cycle in pending:
+                    if self.expired():
+                        break
+                    self.sliced = False
+                    self.cycle(index, model, cycle)
+                    if self.sliced:
+                        again.append((model, cycle))
+                pending = again
+            if self.expired():
+                break
         self.retention(index)
         index.update(format=1, updated_at=self.now.isoformat(timespec="seconds"), box=BOX, stations=STATIONS_KEY)
         put_json(self.storage, INDEX_KEY, index, FRESH)
@@ -184,10 +187,11 @@ class Collector:
         return index
 
     def order(self, models):
-        """Each model's newest cycle first, then each model's next newest, so a backlog in one model
-        cannot use up the time budget of the others."""
+        """Tiers: every model's newest cycle first, then each model's next newest. A tier is worked
+        (slice after slice) until done before the next one, so the newest cycles fill fastest while a
+        backlog in one model cannot use up the time budget of the others."""
         lists = [[(model, cycle) for cycle in candidate_cycles(model, self.now)] for model in models]
-        return [pair for rank in zip_longest(*lists) for pair in rank if pair is not None]
+        return [[pair for pair in rank if pair is not None] for rank in zip_longest(*lists)]
 
     def cycle(self, index, model, cycle):
         cycles = index["models"].setdefault(model, {"cycles": {}})["cycles"]

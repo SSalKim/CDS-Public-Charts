@@ -463,8 +463,9 @@ class CollectorTest(unittest.TestCase):
 
     def test_round_robin_puts_each_models_newest_cycle_first(self):
         job = collector.Collector(self.storage, source_factory=None, now=datetime(2026, 12, 13, 7, tzinfo=timezone.utc))
-        order = job.order(["gfs", "cmc"])
-        self.assertEqual(order[:3], [("gfs", "2026121300"), ("cmc", "2026121300"), ("gfs", "2026121218")])
+        tiers = job.order(["gfs", "cmc"])
+        self.assertEqual(tiers[0], [("gfs", "2026121300"), ("cmc", "2026121300")])
+        self.assertEqual(tiers[1][0], ("gfs", "2026121218"))
 
     def run_ecmwf(self, base_until, fine_until=None):
         """ECMWF with the 0.25 deg grid ready to ``base_until`` and the 0.1 deg grid to ``fine_until``
