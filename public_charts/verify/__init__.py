@@ -11,5 +11,5 @@ R2 layout (all under ``verify/``):
   obs/sonde/{YYYYMMDD}.json.gz              fixed-station radiosonde ascents at standard levels (permanent)
   upper/{model}/{cycle}.{rev}.bin.gz        upper-air box fields, 12-hourly leads (deleted after ~14 days)
   daily/{YYYYMMDD}.json.gz                  score sums of the 00/12 UTC cycles of one init date (permanent)
-  summary.json                              what the page opens: per-day Day 1-5 sums, 30-day lead sums
+  summary.json                              what the page opens: per-day Day 1-7 sums, 30-day lead sums
 """

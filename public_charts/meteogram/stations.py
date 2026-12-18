@@ -1,9 +1,9 @@
 """Meteogram stations: the viewer side-panel list (CDS aux-data.js kmaStations) plus every other ASOS
 station (``panel: false``, used by verification and hidden from the meteogram list).
 
-Coordinates and elevations come from KMA APIHUB station information (``stn_inf.php``), fetched in
-the workflow with the KMA_APIHUB_AUTH_KEY secret. The key is never printed: no raise_for_status(),
-no request URL in logs or errors, only the HTTP status and byte count.
+Coordinates and elevations come from KMA APIHUB ``stn_total.php?inf=SFC`` (user 12-18); stations it does
+not list are left out. The key is never printed: no raise_for_status(), no request URL in logs or errors,
+only the HTTP status, byte count and the response's own '#' header lines.
 """
 import json
 import re
@@ -90,7 +90,10 @@ SIDE_PANEL = (
     ("47188", "- 188 성산"),
     ("47189", "- 189 서귀포"),
 )
-STN_INF_URLS = ("https://apihub.kma.go.kr/api/typ01/url/stn_inf.php",)
+# 12-18: our key is answered only by apihub-pub (apihub.kma.go.kr timed out / 403 in Actions).
+STN_INF_URLS = ("https://apihub-pub.kma.go.kr/api/typ01/url/stn_inf.php",
+                "https://apihub.kma.go.kr/api/typ01/url/stn_inf.php")
+STN_TOTAL_URL = "https://apihub-pub.kma.go.kr/api/typ01/url/stn_total.php"
 KOREA = {"south": 32.0, "north": 39.5, "west": 124.0, "east": 132.5}
 
 
@@ -131,7 +134,7 @@ def parse_stn_inf(text):
             continue
         if not (KOREA["south"] <= lat <= KOREA["north"] and KOREA["west"] <= lon <= KOREA["east"]):
             continue
-        entry = {"lat": round(lat, 5), "lon": round(lon, 5), "elevation_m": round(elevation, 1)}
+        entry = {"lat": round(lat, 5), "lon": round(lon, 5), "elevation_m": round(elevation, 2)}
         if "STN_KO" in index and index["STN_KO"] < len(parts):
             entry["kma_name"] = parts[index["STN_KO"]]
         # stn_inf lists a station's history; the last row is the current location.
@@ -169,6 +172,30 @@ def fetch_stn_inf(session, auth_key, *, kinds=("SFC", "AWS"), emit=print):
     return merged
 
 
+def fetch_stn_total(session, auth_key, *, kind="SFC", emit=print):
+    """{stn: {lat, lon, elevation_m, kma_name, source}} from stn_total.php, or {} when it failed."""
+    for attempt in range(3):
+        try:
+            response = session.get(STN_TOTAL_URL, params={"inf": kind, "stn": "", "tm": "", "help": "1",
+                                                          "authKey": auth_key}, timeout=(10, 60))
+        except Exception as error:  # never let the URL (with authKey) reach a log
+            emit(json.dumps({"event": "meteogram_stn_total", "error": type(error).__name__}))
+            time.sleep(2 ** attempt)
+            continue
+        body = response.content
+        emit(json.dumps({"event": "meteogram_stn_total", "status": response.status_code, "bytes": len(body)}))
+        if response.status_code != 200:
+            time.sleep(2 ** attempt)
+            continue
+        text = decode_text(body)
+        header = [line.strip()[:200] for line in text.splitlines() if line.strip().startswith("#")][:40]
+        emit(json.dumps({"event": "meteogram_stn_total_header", "lines": header}, ensure_ascii=False))
+        info = {stn: {**entry, "source": kind} for stn, entry in parse_stn_inf(text).items()}
+        emit(json.dumps({"event": "meteogram_stn_total_parsed", "stations": len(info)}))
+        return info
+    return {}
+
+
 def decode_text(body):
     for encoding in ("utf-8", "euc-kr"):
         try:
@@ -178,7 +205,7 @@ def decode_text(body):
     return body.decode("utf-8", errors="replace")
 
 
-def build_stations(info, generated_at):
+def build_stations(info, generated_at, source="KMA APIHUB stn_inf"):
     """Side-panel stations first (``panel: true``, the meteogram list), then every other ASOS (SFC)
     station (``panel: false``) so the station packs double as the verification forecasts (plan 12-18)."""
     stations, missing = [], []
@@ -191,12 +218,12 @@ def build_stations(info, generated_at):
                          "elevation_m": entry["elevation_m"], "source": entry.get("source")})
     listed = {station["stn"] for station in side_panel_stations()}
     for stn, entry in sorted(info.items()):
-        if stn in listed or entry.get("source") != "SFC":
+        if stn in listed or entry.get("source") not in ("SFC", "ASOS"):
             continue
         stations.append({"id": f"47{stn:03}", "stn": stn, "name": entry.get("kma_name") or str(stn), "group": None,
                          "panel": False, "lat": entry["lat"], "lon": entry["lon"],
-                         "elevation_m": entry["elevation_m"], "source": "SFC"})
-    return {"format": 1, "generated_at": generated_at, "source": "KMA APIHUB stn_inf", "stations": stations,
+                         "elevation_m": entry["elevation_m"], "source": entry["source"]})
+    return {"format": 1, "generated_at": generated_at, "source": source, "stations": stations,
             "missing": missing}
 
 

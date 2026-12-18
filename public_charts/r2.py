@@ -68,6 +68,10 @@ PUBLIC_BASE = "https://cds.uzo1o1.party/"
 LEGACY_PUBLIC_BASES = ("https://cds4.uzo1o1.party/",)
 
 
+MULTIPART_THRESHOLD = 96 * 1024 ** 2
+MULTIPART_PART_BYTES = 64 * 1024 ** 2
+
+
 class R2Error(RuntimeError):
     def __init__(self, message, *, operation=None, http_status=None):
         super().__init__(message)
@@ -80,7 +84,7 @@ def _hmac(key, text):
 
 
 def sigv4_headers(method, host, path, headers, payload_hash, access_key, secret_key, *,
-                  region="auto", service="s3", now=None):
+                  region="auto", service="s3", now=None, query=""):
     """Return request headers with an AWS Signature Version 4 Authorization header.
 
     ``path`` must already be URI-encoded.  Every header in ``headers`` is signed.
@@ -90,7 +94,7 @@ def sigv4_headers(method, host, path, headers, payload_hash, access_key, secret_
     signed = {name.lower(): " ".join(str(value).strip().split()) for name, value in headers.items()}
     signed.update({"host": host, "x-amz-content-sha256": payload_hash, "x-amz-date": amz_date})
     names = sorted(signed)
-    canonical = "\n".join([method, path, "", *(f"{name}:{signed[name]}" for name in names), "",
+    canonical = "\n".join([method, path, query, *(f"{name}:{signed[name]}" for name in names), "",
                            ";".join(names), payload_hash])
     scope = f"{day}/{region}/{service}/aws4_request"
     string_to_sign = "\n".join(["AWS4-HMAC-SHA256", amz_date, scope,
@@ -121,23 +125,26 @@ class R2Client:
         self.reads = 0
         self.counter_lock = threading.Lock()
 
-    def _request(self, method, key, body=b"", headers=None):
+    def _request(self, method, key, body=b"", headers=None, query=None, timeout=(10, 30)):
         if not KEY_PATTERN.fullmatch(key):
             raise R2Error("Unexpected R2 object key", operation=method.lower())
         path = "/" + quote(self.bucket) + "/" + quote(key, safe="/-_.~")
+        canonical_query = "&".join(f"{quote(str(name), safe='-_.~')}={quote(str(value), safe='-_.~')}"
+                                   for name, value in sorted((query or {}).items()))
+        url = f"https://{self.host}{path}" + (f"?{canonical_query}" if canonical_query else "")
         payload_hash = hashlib.sha256(body).hexdigest()
         last = None
         for attempt in range(self.attempts):
             signed = sigv4_headers(method, self.host, path, headers or {}, payload_hash,
-                                   self.access_key, self.secret_key)
+                                   self.access_key, self.secret_key, query=canonical_query)
             try:
-                response = self.http.request(method, f"https://{self.host}{path}", data=body or None,
-                                             headers=signed, timeout=(10, 30), allow_redirects=False)
+                response = self.http.request(method, url, data=body or None,
+                                             headers=signed, timeout=timeout, allow_redirects=False)
             except requests.RequestException as error:
                 last = R2Error(f"R2 transport failed: {type(error).__name__}", operation=method.lower())
             else:
                 with self.counter_lock:
-                    if method == "PUT":
+                    if method in ("PUT", "POST"):
                         self.writes += 1
                     else:
                         self.reads += 1
@@ -154,7 +161,40 @@ class R2Client:
     def put(self, key, body, *, cache_control, content_type="application/json", max_bytes=MAX_OBJECT_BYTES):
         if len(body) > max_bytes:
             raise R2Error("R2 object exceeds its byte limit", operation="put")
+        if len(body) > MULTIPART_THRESHOLD:
+            self.put_multipart(key, body, cache_control=cache_control, content_type=content_type)
+            return
         self._request("PUT", key, body, {"cache-control": cache_control, "content-type": content_type})
+
+    def put_multipart(self, key, body, *, cache_control, content_type, part_bytes=MULTIPART_PART_BYTES):
+        """S3 multipart upload for large objects (e.g. the ~1.1 GB meteogram DEM): one long single PUT
+        drops its connection, so the body goes in parts that are each retried on their own."""
+        response = self._request("POST", key, b"", {"cache-control": cache_control, "content-type": content_type},
+                                 query={"uploads": ""})
+        match = re.search(r"<UploadId>([^<]+)</UploadId>", response.text)
+        if not match:
+            raise R2Error("R2 multipart upload returned no UploadId", operation="post")
+        upload = match.group(1)
+        try:
+            parts = []
+            for number, start in enumerate(range(0, len(body), part_bytes), 1):
+                part = self._request("PUT", key, bytes(body[start:start + part_bytes]),
+                                     query={"partNumber": number, "uploadId": upload}, timeout=(10, 300))
+                etag = part.headers.get("ETag") or part.headers.get("etag")
+                if not etag:
+                    raise R2Error("R2 multipart part returned no ETag", operation="put")
+                parts.append((number, etag))
+            xml = "<CompleteMultipartUpload>" + "".join(
+                f"<Part><PartNumber>{number}</PartNumber><ETag>{etag}</ETag></Part>" for number, etag in parts
+            ) + "</CompleteMultipartUpload>"
+            self._request("POST", key, xml.encode(), {"content-type": "application/xml"},
+                          query={"uploadId": upload}, timeout=(10, 120))
+        except Exception:
+            try:
+                self._request("DELETE", key, query={"uploadId": upload})
+            except R2Error:
+                pass
+            raise
 
     def delete(self, key):
         self._request("DELETE", key)

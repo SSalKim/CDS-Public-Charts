@@ -1,6 +1,7 @@
 import contextlib
 import io
 import json
+import os
 import struct
 import tempfile
 import unittest
@@ -331,6 +332,44 @@ class CollectorTest(unittest.TestCase):
         # Complete cycles are skipped; only the index (and the still-open older cycle, none here) is written.
         self.assertEqual(self.storage.writes - writes, 1)
 
+    def test_station_list_uploaded_later_repacks_complete_cycles(self):
+        self.storage.delete(collector.STATIONS_KEY)
+        index, _, _ = self.run_once(360)
+        entry = index["models"]["gfs"]["cycles"]["2026121300"]
+        self.assertTrue(entry["complete"])
+        self.assertEqual(collector.load_json(self.storage, entry["stations"])["stations"], {})
+        old_pack, old_grid = entry["stations"], entry["grid"]
+
+        collector.put_json(self.storage, collector.STATIONS_KEY, {"stations": [
+            {"id": "47108", "lat": 37.57, "lon": 126.97, "elevation_m": 86.0}]}, collector.FRESH)
+        index, _, _ = self.run_once(360)
+        entry = index["models"]["gfs"]["cycles"]["2026121300"]
+        self.assertEqual(entry["grid"], old_grid)
+        self.assertNotEqual(entry["stations"], old_pack)
+        self.assertIsNone(self.storage.get(old_pack))
+        self.assertEqual(list(collector.load_json(self.storage, entry["stations"])["stations"]), ["47108"])
+        self.assertTrue(any(e.get("event") == "meteogram_repacked" for e in self.events))
+
+        writes = self.storage.writes
+        self.run_once(360)
+        self.assertEqual(self.storage.writes - writes, 1)
+
+    def test_a_slow_model_gets_time_slices_so_the_others_still_run(self):
+        ticks = [0.0]
+
+        class Slow(FakeSource):
+            def lead(self, cycle, lead):
+                ticks[0] += 10.0  # every lead costs 10 "seconds"
+                return super().lead(cycle, lead)
+        job = collector.Collector(self.storage, source_factory=lambda model: Slow(model, 360),
+                                  now=self.now, emit=self.events.append, workers=1, clock=lambda: ticks[0],
+                                  deadline=1000.0, slice_seconds=50)
+        index = job.run(["gfs", "aifs"])
+        gfs = index["models"]["gfs"]["cycles"]["2026121300"]["filled"]
+        aifs = index["models"]["aifs"]["cycles"]["2026121300"]["filled"]
+        self.assertGreater(aifs, 0)
+        self.assertGreater(gfs, 5)  # the slow model came back for more after the others had a turn
+
     def test_a_failed_lead_keeps_the_leads_before_it(self):
         index, job, _ = self.run_once(30, fail={12})
         entry = index["models"]["gfs"]["cycles"]["2026121300"]
@@ -505,20 +544,89 @@ class StationsTest(unittest.TestCase):
 SAMPLE_BYTES = StationsTest.SAMPLE.encode("euc-kr")
 
 
-class KmaProbeTest(unittest.TestCase):
-    def test_probe_prints_status_and_lines_but_never_the_key(self):
+class StnTotalTest(unittest.TestCase):
+    def test_parses_columns_from_the_header_and_never_logs_the_key(self):
+        text = ("#START7777\n# STN_ID LON LAT STN_SP HT HT_PA STN_KO STN_EN\n"
+                " 90 128.56473 38.25085 1 17.53 18.06 속초 Sokcho\n"
+                " 100 128.71834 37.67713 1 772.43 773.4 대관령 Daegwallyeong\n#7777END\n").encode()
+
         class Response:
-            status_code, content = 200, b"file e010 SECRET-KEY\nline2"
+            status_code, content = 200, text
 
         class Session:
-            def get(self, url, params, timeout):
+            def get(self, url, params=None, timeout=None):
                 return Response()
-        lines = []
-        kma_probe.probe(Session(), "SECRET-KEY", now=datetime(2026, 12, 13, tzinfo=timezone.utc), emit=lines.append,
+        events = []
+        info = stations.fetch_stn_total(Session(), "SECRET-KEY", emit=events.append)
+        self.assertEqual(info[100], {"lat": 37.67713, "lon": 128.71834, "elevation_m": 772.43,
+                                     "kma_name": "대관령", "source": "SFC"})
+        self.assertNotIn("SECRET-KEY", "".join(events))
+        built = stations.build_stations(info, "t")
+        self.assertIn("47113", built["missing"])  # 인천공항 is not an SFC station: left out
+
+
+class KmaProbeTest(unittest.TestCase):
+    def test_probe_reports_files_but_never_the_key(self):
+        class Response:
+            def __init__(self, content):
+                self.status_code, self.content = 200, content
+                self.headers = {"Content-Length": str(len(content)), "Last-Modified": "Thu, 17 Dec 2026 18:00:00 GMT"}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def iter_content(self, size):
+                yield self.content
+
+        class Session:
+            def __init__(self):
+                self.files = []
+
+            def get(self, url, params, headers, timeout, stream=False):
+                self.files.append(params["file"])
+                return Response(b"GRIB...." if "h252" in params["file"] else b"error SECRET-KEY")
+        lines, session = [], Session()
+        kma_probe.probe(session, "SECRET-KEY", now=datetime(2026, 12, 17, 21, tzinfo=timezone.utc), emit=lines.append,
                         sleep=lambda seconds: None)
         text = "\n".join(lines)
         self.assertNotIn("SECRET-KEY", text)
-        self.assertIn("file e010 ***", text)
+        self.assertIn("error ***", text)
+        self.assertIn("/ARCV/GRIB/MODL/ECMW/T127/202612/1712/e010_v025_hfp_asia_h252.202612171200.gb1", session.files)
+        self.assertIn('"event": "kma_ecmwf_full"', text)
+        self.assertEqual(kma_probe.recent_cycles(datetime(2026, 12, 18, 5, tzinfo=timezone.utc)), ["2026121800", "2026121712"])
+
+
+class KmaWatchTest(unittest.TestCase):
+    def test_watch_times_arrivals_and_downloads_chart_leads_without_the_key(self):
+        clock = [0.]
+        published = lambda path: int(path.rsplit("_h", 1)[1][:3]) <= clock[0] * 60
+
+        class Response:
+            def __init__(self, ok):
+                self.status_code = 200 if ok else 404
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def iter_content(self, size):
+                yield b"GRIB0000"
+
+        class Session:
+            def get(self, url, params, headers, timeout, stream=False):
+                return Response(published(params["file"]))
+        lines = []
+        kma_probe.watch(Session, "SECRET-KEY", "2026121800", until=100., interval=1., workers=1, emit=lines.append,
+                        clock=lambda: clock[0], sleep=lambda seconds: clock.__setitem__(0, clock[0] + seconds))
+        text = "\n".join(lines)
+        self.assertNotIn("SECRET-KEY", text)
+        self.assertEqual(text.count('"event": "kma_ecmwf_lead_ready"'), 19)
+        self.assertIn('"missing": {}', text)
 
 
 class KimProbeTest(unittest.TestCase):

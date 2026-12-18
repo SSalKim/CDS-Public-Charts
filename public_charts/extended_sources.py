@@ -26,12 +26,16 @@ class DiagnosticDeferred(NotReady):
 
 class ExtraFields:
     def __init__(self,root,model,cycle,*,deadline=None,progress=None):
-        self.root=Path(root)/"extended-fields"/cycle/model
-        self.model,self.cycle=model,cycle
+        from .apihub_ecmwf import tag
         self.client=HttpCache(Path(root)/"grib-cache",deadline=deadline)
-        self.provider=Provider(model,self.client)
+        # ECMWF 00/12 UTC from APIHUB: these Korea-only diagnostics read the 0.1 deg Asia files, under
+        # their own cache and checkpoint names (self.tag) so open-data and APIHUB grids never mix.
+        self.tag=tag(model,cycle,self.client.root)
+        self.root=Path(root)/"extended-fields"/cycle/self.tag
+        self.model,self.cycle=model,cycle
+        self.provider=Provider(model,self.client,apihub="asia")
         self.notes=[]
-        self.checkpoints=Path(root)/"checkpoints"/cycle/model
+        self.checkpoints=Path(root)/"checkpoints"/cycle/self.tag
         self.deadline=deadline
         self.progress=progress
 
@@ -169,6 +173,11 @@ class ExtraFields:
                 with np.load(legacy,allow_pickle=False) as data:
                     field=regional(Decoded(data["values"],data["latitude"],data["longitude"],{}))
                 self.save_checkpoint(f"rain/{hour:03}.npz",{"values":field.values,"latitude":field.latitude,"longitude":field.longitude})
+        if self.tag!=self.model:
+            # APIHUB tp is the run total itself: no chain of earlier files is needed.
+            field=regional(self.provider.fetch(self.cycle,hour,{"precipitation"})["precipitation"])
+            return Decoded(field.values.astype(np.float32),field.latitude,field.longitude,
+                           {"startStep":0,"endStep":hour,"units":"mm","source":"kma-apihub run total"})
         start=0
         total=None
         steps=native_steps(self.model,hour)

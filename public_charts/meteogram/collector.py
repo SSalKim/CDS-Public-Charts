@@ -32,6 +32,9 @@ FRESH = "no-cache"
 KEEP_DAYS = 14
 LOOKBACK_HOURS = 30
 WORKERS = 4
+# Longest stretch one model/cycle may fill before the others get their turn (12-18: APIHUB ECMWF at
+# ~60 s per lead used the whole 20-minute budget and starved ICON/UKMO/AIGFS/KIM).
+SLICE_SECONDS = 240
 MAX_GRID_BYTES = 32 * 1024 * 1024
 ATTRIBUTION = {"ecmwf": "Data Sourced from ECMWF (CC BY 4.0)", "aifs": "Data Sourced from ECMWF (CC BY 4.0)",
                "gfs": "Data Sourced from NOAA NCEP", "cmc": "Data Sourced from ECCC MSC",
@@ -127,19 +130,30 @@ def grid_key(model, cycle, rev):
     return f"{PREFIX}grid/{model}/{cycle}.{rev}.bin"
 
 
+def stations_rev(stations):
+    """Short content hash of the station list a pack was built from."""
+    text = json.dumps(stations, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(text.encode()).hexdigest()[:8]
+
+
 def pack_key(model, cycle, rev):
     return f"{PREFIX}station/{model}/{cycle}.{rev}.json"
 
 
 class Collector:
     def __init__(self, storage, *, source_factory, now=None, deadline=None, workers=WORKERS, keep_days=KEEP_DAYS,
-                 tie_m=TIE_TOLERANCE_M, emit=None, clock=time.monotonic):
+                 tie_m=TIE_TOLERANCE_M, emit=None, clock=time.monotonic, slice_seconds=SLICE_SECONDS):
         self.storage, self.source_factory = storage, source_factory
         self.now = now or datetime.now(timezone.utc)
         self.deadline, self.clock = deadline, clock
         self.workers, self.keep_days, self.tie_m = workers, keep_days, tie_m
+        self.slice_seconds, self.sliced = slice_seconds, False
         self.emit = emit or (lambda event: print(json.dumps(event, ensure_ascii=False), flush=True))
         self.summary = {"published": [], "added_leads": 0, "errors": []}
+
+    @property
+    def stations_rev(self):
+        return stations_rev(getattr(self, "stations", []))
 
     def expired(self):
         return self.deadline is not None and self.clock() >= self.deadline
@@ -150,10 +164,17 @@ class Collector:
         self.stations = [station for station in (stations or {}).get("stations", []) if inside(station, BOX)]
         if stations is None:
             self.emit({"event": "meteogram_stations_missing"})
-        for model, cycle in self.order(models):
-            if self.expired():
-                break
-            self.cycle(index, model, cycle)
+        pending = self.order(models)
+        while pending and not self.expired():
+            again = []  # cycles cut short by their time slice get another turn after everyone else
+            for model, cycle in pending:
+                if self.expired():
+                    break
+                self.sliced = False
+                self.cycle(index, model, cycle)
+                if self.sliced:
+                    again.append((model, cycle))
+            pending = again
         self.retention(index)
         index.update(format=1, updated_at=self.now.isoformat(timespec="seconds"), box=BOX, stations=STATIONS_KEY)
         put_json(self.storage, INDEX_KEY, index, FRESH)
@@ -173,6 +194,8 @@ class Collector:
         upgrade = mg.upgrade_variant(model, cycle)
         if upgrade and entry and entry.get("variant") != upgrade and self.upgrade(cycles, entry, model, cycle, upgrade):
             return
+        if entry and entry.get("stations_rev") != self.stations_rev and self.stations:
+            self.repack(entry, model, cycle)
         if entry and entry.get("complete"):
             return
         variant = entry.get("variant") if entry else mg.base_variant(model, cycle)
@@ -290,9 +313,13 @@ class Collector:
         done = set(grid.filled())
         todo = [lead for lead in grid.leads if lead not in done]
         added = []
+        stop = None if self.slice_seconds is None else self.clock() + self.slice_seconds
         with ThreadPoolExecutor(max_workers=self.workers) as pool:
             for start in range(0, len(todo), self.workers):
                 if self.expired():
+                    break
+                if stop is not None and self.clock() >= stop:
+                    self.sliced = True
                     break
                 batch = todo[start:start + self.workers]
                 futures = [(lead, pool.submit(source.lead, grid.cycle, lead)) for lead in batch]
@@ -322,7 +349,8 @@ class Collector:
     def publish(self, cycles, entry, grid, upper=None):
         blob = grid.encode()
         rev = hashlib.sha256(blob).hexdigest()[:12]
-        keys = {"grid": grid_key(grid.model, grid.cycle, rev), "stations": pack_key(grid.model, grid.cycle, rev)}
+        keys = {"grid": grid_key(grid.model, grid.cycle, rev),
+                "stations": pack_key(grid.model, grid.cycle, f"{rev}-{self.stations_rev}")}
         upper = upper if upper is not None else (entry or {}).get("upper")
         if upper:
             keys["upper"] = upper
@@ -332,7 +360,8 @@ class Collector:
         record = {"rev": rev, **keys, "leads": len(grid.leads), "filled": len(filled),
                   "last_lead": max(filled) if filled else None,
                   "complete": len(filled) == len(grid.leads), "bytes": len(blob),
-                  "grid_note": grid.meta.get("grid_note"), "updated_at": self.now.isoformat(timespec="seconds")}
+                  "grid_note": grid.meta.get("grid_note"), "stations_rev": self.stations_rev,
+                  "updated_at": self.now.isoformat(timespec="seconds")}
         for name in ("variant", "estimated"):
             if grid.meta.get(name):
                 record[name] = grid.meta[name]
@@ -343,6 +372,24 @@ class Collector:
                    "filled": len(filled), "leads": len(grid.leads), "bytes": len(blob)})
         if entry:
             self.discard(entry, keep=keys)
+
+    def repack(self, entry, model, cycle):
+        """Rewrite a cycle's station pack after the station list changed (e.g. the list was uploaded
+        after the first collection, 12-18); the grid file stays."""
+        try:
+            grid = self.load(entry.get("grid"))
+            if grid is None:
+                return
+            key = pack_key(model, cycle, f"{entry['rev']}-{self.stations_rev}")
+            put_json(self.storage, key, station_pack(grid, self.stations, self.tie_m), IMMUTABLE)
+        except Exception as error:  # the next run tries again
+            self.failed(model, cycle, error)
+            return
+        old = entry.get("stations")
+        entry.update(stations=key, stations_rev=self.stations_rev)
+        if old and old != key:
+            self.drop(old)
+        self.emit({"event": "meteogram_repacked", "model": model, "cycle": cycle, "stations": len(self.stations)})
 
     def discard(self, entry, keep=None):
         for name in ("grid", "stations", "upper"):

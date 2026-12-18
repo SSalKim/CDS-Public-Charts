@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       command:
-        description: collect = new model leads; stations = side-panel station list; dem = elevation file; probe-kma-ecmwf / probe-kma-kim = log APIHUB answers only
+        description: collect = new model leads; stations = side-panel station list; dem = elevation file; probe-kma-ecmwf / probe-kma-kim = log APIHUB answers only; watch-kma-ecmwf = time arrivals of the current 00/12Z run (minutes = how long)
         type: choice
-        options: [collect, stations, dem, probe-kma-ecmwf, probe-kma-kim]
+        options: [collect, stations, dem, probe-kma-ecmwf, probe-kma-kim, watch-kma-ecmwf]
         default: collect
       dry_run:
         description: Write to a run artifact instead of R2
@@ -29,7 +29,7 @@ concurrency:
 jobs:
   meteogram:
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
+    timeout-minutes: ${{ inputs.command == 'watch-kma-ecmwf' && 300 || 35 }}
     env:
       PYTHONUTF8: '1'
       OPENBLAS_NUM_THREADS: '1'
@@ -73,7 +73,7 @@ jobs:
           PUBLIC_CHARTS_R2_ACCESS_KEY_ID: ${{ secrets.PUBLIC_CHARTS_R2_ACCESS_KEY_ID }}
           PUBLIC_CHARTS_R2_SECRET_ACCESS_KEY: ${{ secrets.PUBLIC_CHARTS_R2_SECRET_ACCESS_KEY }}
           PUBLIC_CHARTS_R2_BUCKET: ${{ secrets.PUBLIC_CHARTS_R2_BUCKET }}
-          KMA_APIHUB_AUTH_KEY: ${{ (inputs.command == 'stations' || startsWith(inputs.command, 'probe-kma-') || (inputs.command == 'collect' && (contains(inputs.models, 'kim') || contains(inputs.models, 'ecmwf')))) && secrets.KMA_APIHUB_AUTH_KEY || '' }}
+          KMA_APIHUB_AUTH_KEY: ${{ (inputs.command == 'stations' || startsWith(inputs.command, 'probe-kma-') || inputs.command == 'watch-kma-ecmwf' || (inputs.command == 'collect' && (contains(inputs.models, 'kim') || contains(inputs.models, 'ecmwf')))) && secrets.KMA_APIHUB_AUTH_KEY || '' }}
           COMMAND: ${{ inputs.command }}
           MODELS: ${{ inputs.models }}
           MINUTES: ${{ inputs.minutes }}

@@ -487,8 +487,11 @@ def demote_mirror(url, error):
 
 
 class Provider:
-    def __init__(self, model, client):
-        self.model, self.client = model, client
+    def __init__(self, model, client, *, apihub="nhem"):
+        """``apihub``: the KMA APIHUB grid ECMWF 00/12 UTC uses when switched on (apihub_ecmwf.use);
+        "nhem" (0.25 deg) for the chart base, "asia" (0.1 deg, Korea) for regional diagnostics,
+        False for open data only."""
+        self.model, self.client, self.apihub = model, client, apihub
 
     def fetch(self, cycle, hour, wanted):
         self.client.context={"model":self.model,"cycle":cycle,"hour":hour}
@@ -534,6 +537,10 @@ class Provider:
         return self.client.get(url, cache=False, attempts=1, timeout=(5, 15))
 
     def ecmwf(self, cycle, hour, wanted):
+        if self.apihub and self.model == "ecmwf":
+            from . import apihub_ecmwf
+            if apihub_ecmwf.use(self.model, cycle, self.client.root):
+                return apihub_ecmwf.fetch(self.client, cycle, hour, wanted, self.apihub)
         family = "ifs" if self.model == "ecmwf" else "aifs-single"
         relative = (f"{cycle[:8]}/{cycle[8:]}z/{family}/0p25/oper/"
                     f"{cycle}0000-{hour}h-oper-fc.grib2")
@@ -747,6 +754,8 @@ def collect(model, cycle, hour, root, *, include_precipitation=True, upper_level
     if model=="ukmo":
         from .ukmo import collect_ukmo
         return collect_ukmo(cycle,hour,root,deadline=deadline,upper_level=upper_level,include_products=include_products)
+    from .apihub_ecmwf import tag
+    source_tag = tag(model, cycle, Path(root)/"grib-cache")
     directory = Path(root) / "fields" / cycle / model / f"{hour:03}"
     directory.mkdir(parents=True, exist_ok=True)
     path, meta_path = directory/"fields.npz", directory/"metadata.json"
@@ -762,7 +771,8 @@ def collect(model, cycle, hour, root, *, include_precipitation=True, upper_level
         expected|={"precipitation_latitude","precipitation_longitude"}
     if path.exists() and meta_path.exists():
         meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        if (meta.get("model"),meta.get("cycle"),meta.get("hour")) == (model,cycle,hour):
+        if ((meta.get("model"),meta.get("cycle"),meta.get("hour")) == (model,cycle,hour)
+                and meta.get("source_tag", model) == source_tag):
             with np.load(path, allow_pickle=False) as archive:
                 arrays = {key: archive[key] for key in archive.files}
             if not all(np.isfinite(a).all() for a in arrays.values()):
@@ -808,6 +818,7 @@ def collect(model, cycle, hour, root, *, include_precipitation=True, upper_level
     previous_fields=meta.get("fields",{})
     previous_sources=meta.get("sources",[])
     meta = {"collector_version": collector_version, "model": model, "cycle": cycle, "hour": hour,
+            "source_tag": source_tag,
             "precipitation_hours": rain, "grid_degrees": MODELS[model]["grid"],
             "precipitation_grid":rain_grid,
             "terrain_qc":{"terrain_source_model":"gfs" if model=="aigfs" else model,

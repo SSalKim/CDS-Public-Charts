@@ -104,13 +104,15 @@ def prune_checkpoints(root, *, max_bytes=None, keep_cycles=None, emit=None):
     root = Path(root).resolve()
     if keep_cycles is not None and keep_cycles < 1:
         raise ValueError("keep_cycles must be positive")
-    models = {model: [] for model in RETENTION}
+    # ECMWF 00/12 UTC cycles read from KMA APIHUB keep their checkpoints under "ecmwf-kma".
+    retention = {**RETENTION, "ecmwf-kma": RETENTION["ecmwf"]}
+    models = {model: [] for model in retention}
     if not root.exists():
         return
     for directory in root.iterdir():
         if directory.is_symlink() or not directory.is_dir() or not re.fullmatch(r"\d{10}", directory.name):
             raise ValueError("Unexpected checkpoint directory")
-        for model in RETENTION:
+        for model in retention:
             if (directory / model).is_dir():
                 models[model].append(directory.name)
     def remove(target):
@@ -121,7 +123,7 @@ def prune_checkpoints(root, *, max_bytes=None, keep_cycles=None, emit=None):
     before = _tree_bytes(root)
     removed = 0
     for model, cycles in models.items():
-        keep = RETENTION[model] + 1 if keep_cycles is None else min(keep_cycles, RETENTION[model] + 1)
+        keep = retention[model] + 1 if keep_cycles is None else min(keep_cycles, retention[model] + 1)
         for cycle in sorted(cycles, reverse=True)[keep:]:
             remove(root/cycle/model)
             removed += 1

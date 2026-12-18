@@ -1,0 +1,435 @@
+"""ECMWF IFS 00/12 UTC chart inputs from KMA APIHUB files (user decision 12-18).
+
+The files are the ECMWF open data at the same resolution (checked 12-17 at +66 h and +360 h) but are
+published earlier and progressively: on 2026121800 h252 arrived 16:00 KST and h360 16:36 KST, while
+the open data mirror posts the whole run at once (~16:34 KST for 0.25 deg).
+
+    nwp_file_down.php?file=/ARCV/GRIB/MODL/ECMW/T127/{YYYYMM}/{DDHH}/{stem}_h{HHH}.{cycle}00.{gb1|gb2}
+
+* ``nhem``  e025_v025_hfp_nhem (0.25 deg, 0-90N, GRIB1, ~165 MB): the base grid of every drawn lead
+  (252-360 h, both maps), and the window rainfall's earlier step.
+* ``asia``  e010_v025_hfp_asia (0.1 deg, 20-55N 95-155E, GRIB1, ~67 MB): the Korea-only cumulative
+  diagnostics (total rain, winter snow steps), kept only over ``KOREA``.
+* ext ``..._hfp_ext_{nhem|asia}`` (GRIB2, 1.5-4 MB): precipitation type, used only without ``sf``.
+
+Leads are hourly to 90 h, 3-hourly to 144 h and 6-hourly to 360 h. There is no HTTP Range, so a file
+is downloaded whole. One download at a time per machine (``_serial``): on 12-18 three parallel streams
+dropped to 0.1-0.5 MB/s each and broke (ChunkedEncodingError, 504) while one alone ran at 5-16 MB/s.
+
+Differences from the open data handled here:
+* ``tp``/``sf`` are run totals (m) encoded as GRIB1 instant fields: returned as accumulations from 0 h.
+* No specific humidity: q from ``r`` with the IFS mixed-phase saturation (``specific_humidity``).
+* No orography or land-sea mask: both from open data step 0 of this or an earlier cycle (invariant).
+
+The auth key never reaches a log, a record, an exception or a cache name. ``use(model, cycle, root)``
+decides the source; any hard failure marks the cycle (``fallback``) so its retries use open data under
+their own cache names (``tag``), and grids from the two sources are never mixed in one chain.
+"""
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
+import hashlib
+import json
+import os
+from pathlib import Path
+import tempfile
+import threading
+import time
+
+import numpy as np
+import requests
+
+BASE = "https://apihub-pub.kma.go.kr/api/typ06/url/nwp_file_down.php"
+STEMS = {"nhem": ("e025_v025_hfp_nhem", "e025_v025_hfp_ext_nhem"),
+         "asia": ("e010_v025_hfp_asia", "e010_v025_hfp_ext_asia")}
+# (south, north, west, east, step) of the returned grids; nhem is cropped like every chart source
+# (sources.BOUNDS), asia only around Korea (extended_sources.regional is 29-45N, 115-138E).
+AXES = {"nhem": (0., 85., 20., 220., .25), "asia": (28., 46., 114., 139., .1)}
+KOREA = AXES["asia"][:4]
+ENV_SWITCH = "ECMWF_APIHUB"
+DIRECTORY = "apihub-ecmwf"
+TAG = "ecmwf-kma"
+ATTEMPTS = 4
+MAX_BYTES = 400 * 1024 * 1024
+# Without the file this long after the cycle (open data 0.25 is out ~7.5 h after it), use open data.
+FALLBACK_AFTER = timedelta(hours=9)
+STATIC_LOOKBACK = 5
+SURFACE = {"msl": "pressure_msl", "sp": "surface_pressure", "2t": "temperature_2m", "2d": "dewpoint_2m",
+           "10u": "wind_u_10m", "10v": "wind_v_10m", "tcwv": "precipitable_water"}
+TOTALS = {"tp": "precipitation", "sf": "snowfall_water_equivalent"}
+UPPER = {"gh": "geopotential", "t": "temperature", "u": "wind_u", "v": "wind_v", "r": "relative_humidity"}
+LEVELS = (200, 300, 500, 700, 850, 925)
+HUMIDITY_LEVELS = (700, 850, 925)
+STATIC = frozenset({"terrain_height", "land_mask"})
+
+_thread_lock = threading.Lock()
+
+
+class ApihubError(RuntimeError):
+    """A hard APIHUB failure; the message never holds the request URL or key."""
+
+
+def auth_key():
+    return (os.environ.get("KMA_APIHUB_AUTH_KEY") or "").strip()
+
+
+def enabled():
+    return (os.environ.get(ENV_SWITCH) or "").strip().lower() in {"1", "true", "on", "yes"}
+
+
+def _directory(root):
+    return Path(root) / DIRECTORY
+
+
+def use(model, cycle, root=None):
+    """True when this ECMWF cycle's inputs come from APIHUB (00/12 UTC, switch on, key set, no fallback)."""
+    if model != "ecmwf" or cycle[8:] not in ("00", "12") or not enabled() or not auth_key():
+        return False
+    return root is None or not (_directory(root) / f"fallback-{cycle}").exists()
+
+
+def tag(model, cycle, root=None):
+    """Cache name for a model's fields and checkpoints, so the two ECMWF sources never mix."""
+    return TAG if use(model, cycle, root) else model
+
+
+def fallback(root, cycle, reason):
+    directory = _directory(root)
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / f"fallback-{cycle}").write_text(reason, encoding="utf-8")
+    print(json.dumps({"event": "apihub_ecmwf_fallback", "cycle": cycle, "reason": reason}), flush=True)
+
+
+def file_path(grid, cycle, hour, *, ext=False):
+    stem = STEMS[grid][1 if ext else 0]
+    return (f"/ARCV/GRIB/MODL/ECMW/T127/{cycle[:6]}/{cycle[6:10]}/"
+            f"{stem}_h{hour:03}.{cycle}00.{'gb2' if ext else 'gb1'}")
+
+
+def axes(grid):
+    south, north, west, east, step = AXES[grid]
+    count = lambda low, high: int(round((high - low) / step)) + 1
+    return (np.round(south + step * np.arange(count(south, north)), 6),
+            np.round(west + step * np.arange(count(west, east)), 6))
+
+
+def _indices(values, wanted):
+    """Positions of ``wanted`` coordinates in ``values`` (to 0.001 deg)."""
+    keys = np.rint(np.asarray(values, dtype=np.float64) * 1000).astype(np.int64)
+    targets = np.rint(np.asarray(wanted, dtype=np.float64) * 1000).astype(np.int64)
+    order = np.argsort(keys)
+    found = order[np.searchsorted(keys, targets, sorter=order).clip(0, len(keys) - 1)]
+    if not np.array_equal(keys[found], targets):
+        raise ApihubError("Source grid does not hold the expected APIHUB grid points")
+    return found
+
+
+def on_grid(field, grid):
+    """``field`` on the canonical ``axes(grid)`` (exact arrays, so every source compares equal)."""
+    from .sources import Decoded
+    lat, lon = axes(grid)
+    rows, columns = _indices(field.latitude, lat), _indices(field.longitude, lon)
+    return Decoded(np.ascontiguousarray(field.values[np.ix_(rows, columns)]), lat, lon, dict(field.metadata))
+
+
+def saturation_pressure(temperature):
+    """IFS saturation vapour pressure (Pa): water above 0 C, ice below -23 C, quadratic mix between."""
+    t = np.asarray(temperature, dtype=np.float64)
+    water = 611.21 * np.exp(17.502 * (t - 273.16) / (t - 32.19))
+    ice = 611.21 * np.exp(22.587 * (t - 273.16) / (t + .7))
+    alpha = np.clip((t - 250.16) / (273.16 - 250.16), 0, 1) ** 2
+    return alpha * water + (1 - alpha) * ice
+
+
+def specific_humidity(relative_humidity, temperature, pressure_pa):
+    """q (kg/kg) from IFS relative humidity (%), the inverse of the IFS post-processing definition."""
+    epsilon = 287.0597 / 461.5250
+    vapour = np.clip(np.asarray(relative_humidity, dtype=np.float64), 0, None) / 100 * saturation_pressure(temperature)
+    vapour = np.minimum(vapour, .5 * pressure_pa)
+    return (epsilon * vapour / (pressure_pa - (1 - epsilon) * vapour)).astype(np.float32)
+
+
+@contextmanager
+def _serial(directory, deadline):
+    """One APIHUB download at a time across this machine's processes and threads."""
+    directory.mkdir(parents=True, exist_ok=True)
+    with _thread_lock, (directory / ".download.lock").open("a+b") as handle:
+        while True:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+                    handle.seek(0)
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                if deadline is not None and time.monotonic() >= deadline:
+                    from .sources import SourceDeferred
+                    raise SourceDeferred("apihub_download_queue") from None
+                time.sleep(.5)
+        try:
+            yield
+        finally:
+            if os.name == "nt":
+                import msvcrt
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(handle, fcntl.LOCK_UN)
+
+
+class Files:
+    """Downloads, decodes once and caches (as small npz) the fields of one APIHUB file."""
+
+    def __init__(self, client, *, sleep=None, now=lambda: datetime.now(timezone.utc)):
+        self.client, self.now = client, now
+        self.sleep = sleep or (lambda seconds: time.sleep(seconds))
+        self.directory = _directory(client.root)
+
+    def _cache(self, grid, cycle, hour, ext):
+        return self.directory / cycle / f"{grid}{'-ext' if ext else ''}-{hour:03}.npz"
+
+    def fields(self, grid, cycle, hour, *, ext=False):
+        path = self._cache(grid, cycle, hour, ext)
+        cached = self._load(path)
+        if cached is not None:
+            self.client.hits += 1
+            return cached
+        with _serial(self.directory, self.client.deadline):
+            cached = self._load(path)
+            if cached is not None:
+                return cached
+            raw = self._download(grid, cycle, hour, ext)
+            try:
+                fields = (decode_ext if ext else decode)(raw, grid, cycle, hour)
+            finally:
+                raw.unlink(missing_ok=True)
+            self._save(path, fields)
+            return fields
+
+    @staticmethod
+    def _load(path):
+        from .sources import Decoded
+        meta_path = path.with_suffix(".json")
+        if not path.exists() or not meta_path.exists():
+            return None
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            if hashlib.sha256(path.read_bytes()).hexdigest() != meta["sha256"]:
+                return None
+            with np.load(path, allow_pickle=False) as archive:
+                lat, lon = archive["latitude"], archive["longitude"]
+                return {key: Decoded(archive[key], lat, lon, meta["fields"][key]) for key in meta["fields"]}
+        except (OSError, ValueError, KeyError):
+            return None
+
+    @staticmethod
+    def _save(path, fields):
+        from . import npz
+        from .sources import atomic_json
+        path.parent.mkdir(parents=True, exist_ok=True)
+        reference = next(iter(fields.values()))
+        temporary = path.with_suffix(".tmp")
+        with temporary.open("wb") as stream:
+            npz.save(stream, latitude=reference.latitude, longitude=reference.longitude,
+                     **{key: field.values for key, field in fields.items()})
+        temporary.replace(path)
+        atomic_json(path.with_suffix(".json"), {"sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+                                                "fields": {key: field.metadata for key, field in fields.items()}})
+
+    def _download(self, grid, cycle, hour, ext):
+        from .sources import NotReady, SourceDeferred
+        key = auth_key()
+        if not key:
+            raise ApihubError("KMA_APIHUB_AUTH_KEY is not set")
+        path = file_path(grid, cycle, hour, ext=ext)
+        handle, name = tempfile.mkstemp(suffix=".grb", dir=self.directory)
+        os.close(handle)
+        target = Path(name)
+        context = {**self.client.context, "source_host": "apihub-pub.kma.go.kr", "grid": grid, "ext": ext}
+        started = time.monotonic()
+        try:
+            for attempt in range(ATTEMPTS):
+                try:
+                    with self.client.session.get(BASE, params={"file": path, "authKey": key}, stream=True,
+                                                 timeout=(10, 120)) as response:
+                        self.client.requests += 1
+                        status = response.status_code
+                        if status in (429, 500, 502, 503, 504):
+                            raise requests.ConnectionError(f"HTTP {status}")
+                        if status != 200:
+                            raise ApihubError(f"APIHUB HTTP {status}")
+                        size, head = 0, b""
+                        with target.open("wb") as stream:
+                            for chunk in response.iter_content(1 << 20):
+                                if len(head) < 200:
+                                    head += chunk[:200 - len(head)]
+                                size += len(chunk)
+                                if size > MAX_BYTES:
+                                    raise ApihubError("APIHUB file larger than expected")
+                                stream.write(chunk)
+                    break
+                except requests.RequestException as error:
+                    print(json.dumps({"event": "apihub_ecmwf_retry", **context, "attempt": attempt + 1,
+                                      "error": type(error).__name__}), flush=True)
+                    if attempt == ATTEMPTS - 1:
+                        raise SourceDeferred(f"apihub_{type(error).__name__}") from None
+                    self.sleep(5 * (attempt + 1))
+            if head[:4] != b"GRIB":
+                text = head.decode("euc-kr", errors="replace").replace(key, "***")
+                if "not exist" in text:
+                    if self.now() - datetime.strptime(cycle, "%Y%m%d%H").replace(tzinfo=timezone.utc) > FALLBACK_AFTER:
+                        fallback(self.client.root, cycle, f"{grid} +{hour}h not published after {FALLBACK_AFTER}")
+                    raise NotReady(f"APIHUB ECMWF {grid} {cycle} +{hour}h is not published yet")
+                raise ApihubError(f"APIHUB answered text: {' '.join(text.split())[:120]}")
+        except BaseException:
+            target.unlink(missing_ok=True)
+            raise
+        self.client.bytes += size
+        observed = datetime.now(timezone.utc).isoformat()
+        self.client.records.append({"source": "kma-apihub", "file": path, "bytes": size, "observed_at": observed})
+        print(json.dumps({"event": "source_received", **context, "kind": "apihub_file", "observed_at": observed,
+                          "bytes": size, "seconds": round(time.monotonic() - started, 3)}), flush=True)
+        return target
+
+
+def _messages(path):
+    import eccodes as ec
+    with open(path, "rb") as stream:
+        while True:
+            handle = ec.codes_grib_new_from_file(stream)
+            if handle is None:
+                return
+            try:
+                level_type = ec.codes_get(handle, "typeOfLevel")
+                level = int(ec.codes_get(handle, "level"))
+                yield ec.codes_get(handle, "shortName"), level_type, level, ec.codes_get_message(handle)
+            finally:
+                ec.codes_release(handle)
+
+
+def decode(path, grid, cycle, hour):
+    """{chart key: Decoded} of one gb1 file, in the open-data conventions ``sources.decode`` returns."""
+    from .sources import decode as decode_message
+    fields, humidity = {}, {}
+    for short, level_type, level, message in _messages(path):
+        if level_type == "isobaricInhPa":
+            if short not in UPPER or level not in LEVELS or (short == "r" and level not in HUMIDITY_LEVELS):
+                continue
+            key = f"{UPPER[short]}_{level}"
+        elif level_type == "surface" and short in SURFACE:
+            key = SURFACE[short]
+        elif level_type == "surface" and short in TOTALS:
+            key = TOTALS[short]
+        else:
+            continue
+        if key in fields or key in humidity:
+            continue
+        if short in TOTALS:
+            # A run total encoded as an instant field: decode raw, then label it like the open data.
+            raw = decode_message(message, cycle, hour, "apihub_total")
+            unit = str(raw.metadata.get("units"))
+            if unit not in ("m", "m of water equivalent"):
+                raise ApihubError(f"Unexpected {short} unit {unit}")
+            meta = {**raw.metadata, "startStep": 0, "endStep": hour, "stepType": "accum", "units": "mm",
+                    "packing_error": float(raw.metadata.get("packingError") or 0) * 1000,
+                    "source_note": "APIHUB run total (instant-coded)"}
+            field = type(raw)(np.maximum(raw.values * 1000, 0).astype(np.float32), raw.latitude, raw.longitude, meta)
+        else:
+            field = decode_message(message, cycle, hour, key)
+        field = on_grid(field, grid)
+        field.metadata["source"] = "kma-apihub"
+        (humidity if short == "r" else fields)[key] = field
+    for level in HUMIDITY_LEVELS:
+        rh, temperature = humidity.get(f"relative_humidity_{level}"), fields.get(f"temperature_{level}")
+        if rh is not None and temperature is not None:
+            fields[f"specific_humidity_{level}"] = type(rh)(
+                specific_humidity(rh.values, temperature.values, level * 100.), rh.latitude, rh.longitude,
+                {**rh.metadata, "derived_from": "IFS relative humidity (mixed phase)", "units": "kg kg**-1"})
+    if not fields:
+        raise ApihubError("APIHUB file held no chart fields")
+    return fields
+
+
+def decode_ext(path, grid, cycle, hour):
+    from .sources import decode as decode_message
+    for short, _, _, message in _messages(path):
+        if short == "ptype":
+            field = on_grid(decode_message(message, cycle, hour, "precipitation_type"), grid)
+            field.metadata["source"] = "kma-apihub ext"
+            return {"precipitation_type": field}
+    raise ApihubError("APIHUB ext file has no ptype")
+
+
+def static_fields(client, cycle, wanted, grid):
+    """Orography and land-sea mask from open data step 0 (0.25 deg for nhem, 0.1 deg sfc for asia),
+    of this cycle or up to ``STATIC_LOOKBACK`` earlier 6-hourly cycles, on ``axes(grid)``."""
+    from .sources import ECMWF_BASES, NotReady, Provider
+    cache = _directory(client.root) / f"static-{grid}.npz"
+    files = Files(client)
+    cached = files._load(cache)
+    if cached is not None and wanted <= cached.keys():
+        return {key: cached[key] for key in wanted}
+    provider = Provider("ecmwf", client, apihub=False)
+    start = datetime.strptime(cycle, "%Y%m%d%H")
+    error = None
+    for back in range(STATIC_LOOKBACK):
+        source = (start - timedelta(hours=6 * back)).strftime("%Y%m%d%H")
+        folder = "0p25" if grid == "nhem" else "0p1"
+        suffix = "" if grid == "nhem" else "-sfc"
+        relative = f"{source[:8]}/{source[8:]}z/ifs/{folder}/oper/{source}0000-0h-oper-fc{suffix}.grib2"
+        try:
+            fields = provider._mirrors([f"{base}/{relative}" for base in ECMWF_BASES],
+                                       lambda url: provider._ecmwf_file(url, source, 0, set(STATIC)))
+        except NotReady as missing:
+            error = missing
+            continue
+        fields = {key: on_grid(field, grid) for key, field in fields.items()}
+        for field in fields.values():
+            field.metadata["static_cycle"] = source
+        files._save(cache, fields)
+        return {key: fields[key] for key in wanted}
+    raise error
+
+
+def fetch(client, cycle, hour, wanted, grid):
+    """``Provider.fetch`` for an APIHUB cycle: the open-data keys ``wanted`` on ``axes(grid)``."""
+    from .sources import NotReady, SnowfallUnavailable, SourceDeferred
+    wanted = set(wanted)
+    result = {}
+    try:
+        if wanted & STATIC:
+            result.update(static_fields(client, cycle, wanted & STATIC, grid))
+        files = Files(client)
+        if wanted - STATIC - {"precipitation_type"}:
+            fields = files.fields(grid, cycle, hour)
+            missing = wanted - STATIC - {"precipitation_type"} - fields.keys()
+            if missing == {"snowfall_water_equivalent"}:
+                raise SnowfallUnavailable("APIHUB ECMWF file has no snowfall (sf)")
+            if missing:
+                raise ApihubError(f"APIHUB ECMWF file lacks {sorted(missing)}")
+            result.update({key: fields[key] for key in wanted - STATIC - {"precipitation_type"}})
+        if "precipitation_type" in wanted:
+            result.update(files.fields(grid, cycle, hour, ext=True))
+    except (SourceDeferred, NotReady):
+        raise
+    except Exception as error:
+        # A hard failure (bad file, decode, permission): this cycle's retries use open data instead.
+        fallback(client.root, cycle, f"{type(error).__name__}: {str(error)[:160]}")
+        raise NotReady("APIHUB ECMWF failed; this cycle falls back to open data") from None
+    return result
+
+
+def probe(session, cycle, hour, *, timeout=(3, 8)):
+    """True when the nhem file of this lead is served (reads the first bytes only); None on errors."""
+    key = auth_key()
+    try:
+        with session.get(BASE, params={"file": file_path("nhem", cycle, hour), "authKey": key}, stream=True,
+                         timeout=timeout) as response:
+            if response.status_code != 200:
+                return None
+            return next(response.iter_content(64), b"")[:4] == b"GRIB"
+    except requests.RequestException:
+        return None
