@@ -79,11 +79,39 @@ class GridFileTest(unittest.TestCase):
         offset = (12 + length + 7) // 8 * 8
         j, i = 5, 7
         start = offset + (j * len(header["lon"]) + i) * header["point_bytes"]
-        record = np.frombuffer(blob[start:start + header["point_bytes"]], "<i2").reshape(len(grid.FIELDS), 3)
+        # Only the required fields and the optional ones with data are stored (tmax/tmin here).
+        self.assertEqual([field["name"] for field in header["fields"]], [*grid.REQUIRED_NAMES, "tmax", "tmin"])
+        record = np.frombuffer(blob[start:start + header["point_bytes"]], "<i2").reshape(len(header["fields"]), 3)
         self.assertAlmostEqual(record[0, 0] * 0.01, series.data[0, 0, j, i], places=2)
         self.assertEqual(record[5, 1], 123)
         self.assertEqual(record[0, 2], grid.MISSING)
         self.assertEqual(len(blob), offset + len(header["lat"]) * len(header["lon"]) * header["point_bytes"])
+
+    def test_pressure_level_fields_are_stored_by_name_only_when_present(self):
+        series = self.make()
+        shape = series.terrain.shape
+        upper = {name: np.full(shape, 1.5) for name in grid.UPPER_FIELD_NAMES}
+        upper["z500"] = np.full(shape, 5640.0)
+        values = {name: np.zeros(shape) for name in grid.REQUIRED_NAMES}
+        series.set_lead(6, {**values, **upper})
+        blob = series.encode()
+        names = [field["name"] for field in json.loads(blob[12:12 + struct.unpack("<I", blob[8:12])[0]])["fields"]]
+        self.assertEqual(names, list(grid.FIELD_NAMES))
+        decoded = grid.GridSeries.decode(blob)
+        self.assertEqual(decoded.filled(), [0, 3, 6])
+        self.assertAlmostEqual(float(decoded.data[grid.FIELD_NAMES.index("z500"), 2, 0, 0]), 5640.0)
+        self.assertAlmostEqual(float(decoded.data[grid.FIELD_NAMES.index("t925"), 2, 0, 0]), 1.5)
+        self.assertTrue(np.isnan(decoded.data[grid.FIELD_NAMES.index("t850"), :2]).all())
+        # A file holding the upper fields but no tmax/tmin still maps every field by name.
+        plain = grid.GridSeries("aifs", "2026121300", series.latitude, series.longitude, [6], series.terrain, series.land)
+        plain.set_lead(6, {**values, **upper})
+        again = grid.GridSeries.decode(plain.encode())
+        self.assertAlmostEqual(float(again.data[grid.FIELD_NAMES.index("z500"), 0, 0, 0]), 5640.0)
+        self.assertTrue(np.isnan(again.data[grid.FIELD_NAMES.index("tmax")]).all())
+        pack = collector.station_pack(plain, [{"id": "1", "lat": 35.0, "lon": 127.0, "elevation_m": 100}], 50)
+        self.assertEqual([field["name"] for field in pack["fields"]], [*grid.REQUIRED_NAMES, *grid.UPPER_FIELD_NAMES])
+        self.assertEqual(pack["stations"]["1"]["z500"], [5640.0])
+        self.assertNotIn("tmax", pack["stations"]["1"])
 
     def test_box_slices_keep_one_point_outside_each_edge(self):
         lat, lon = axes()
@@ -203,6 +231,48 @@ class PlanTest(unittest.TestCase):
             mg.physical(both)
         result = mg.physical(both, 21)
         self.assertEqual((result["tmax"][0], result["tmin"][0], result["extreme_start"]), (7.0, -3.0, 21))
+
+    def test_upper_fields_onto_the_box_grid(self):
+        lat, lon = np.arange(30.0, 41.0, 1.0), np.arange(120.0, 136.0, 1.0)
+        plane = np.add.outer(lat, lon)
+        fields = {key: base.Decoded(plane + 273.15 if key.startswith("temperature") else plane, lat, lon, {})
+                  for key in mg.UPPER_KEYS}
+        fields["geopotential_500"] = base.Decoded(np.full(plane.shape, 5600.0 * base.GRAVITY), lat, lon, {})
+        target_lat, target_lon = np.array([33.5, 35.25]), np.array([125.5, 127.0])
+        result = mg.upper_onto(fields, target_lat, target_lon)
+        self.assertEqual(set(result), set(grid.UPPER_FIELD_NAMES))
+        np.testing.assert_allclose(result["t850"], np.add.outer(target_lat, target_lon))
+        np.testing.assert_allclose(result["u925"], np.add.outer(target_lat, target_lon))
+        np.testing.assert_allclose(result["z500"], 5600.0)
+        with self.assertRaises(ValueError):
+            mg.upper_onto(fields, np.array([29.0, 31.0]), target_lon)
+        with mock_env(METEOGRAM_UPPER_MODELS="gfs, cmc,kim"):
+            self.assertEqual(mg.upper_models(), ("gfs", "cmc"))
+        for empty in (None, ""):
+            with mock_env(METEOGRAM_UPPER_MODELS=empty):
+                self.assertEqual(mg.upper_models(), mg.DEFAULT_UPPER_MODELS)
+        with mock_env(METEOGRAM_UPPER_MODELS="none"):
+            self.assertEqual(mg.upper_models(), ())
+
+    def test_missing_pressure_levels_never_block_the_surface(self):
+        source = mg.MeteogramSource.__new__(mg.MeteogramSource)
+        source.model = "gfs"
+        lat, lon = np.array([34.0, 35.0]), np.array([126.0, 127.0])
+        good = {key: base.Decoded(np.full((2, 2), 280.0), lat, lon, {}) for key in mg.UPPER_KEYS}
+        for outcome, expected in ((good, True), (base.NotReady("later"), False), (ValueError("odd"), False)):
+            def upper(cycle, lead, outcome=outcome):
+                if isinstance(outcome, Exception):
+                    raise outcome
+                return outcome
+            source.upper = upper
+            with contextlib.redirect_stdout(io.StringIO()):
+                result = source.with_upper("2026121300", 6, lat, lon, {"t2m": np.zeros((2, 2))})
+            self.assertEqual("t850" in result, expected)
+        source.upper = lambda cycle, lead: (_ for _ in ()).throw(base.SourceDeferred("busy"))
+        with self.assertRaises(base.SourceDeferred):
+            source.with_upper("2026121300", 6, lat, lon, {})
+        source.model = "ukmo"  # not collected: upper() is never asked
+        self.assertEqual(source.with_upper("2026121300", 6, lat, lon, {}), {})
 
     def test_extreme_window_choice(self):
         # ECMWF at +66 h: 3 h (63-66) and 6 h (60-66); the window from the previous lead wins, else the shortest.
@@ -775,6 +845,24 @@ if __name__ == "__main__":
     unittest.main()
 
 
+@contextlib.contextmanager
+def mock_env(**values):
+    saved = {key: os.environ.get(key) for key in values}
+    try:
+        for key, value in values.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+        yield
+    finally:
+        for key, value in saved.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+
 def kma_ecmwf_file(path, lead):
     """A small GRIB1 file shaped like the APIHUB e010 Asia file (north first, tp run total in m)."""
     import eccodes as ec
@@ -803,6 +891,20 @@ def kma_ecmwf_file(path, lead):
             ec.codes_set_values(handle, values.ravel())
             ec.codes_write(handle, stream)
             ec.codes_release(handle)
+        # Pressure levels (the real file has 25) only at +6 h here: t 925/850/700, u/v 925/850, gh 500 (gpm).
+        if lead == 6:
+            for param, level, value in ((130, 925, 285.0), (130, 850, 280.0), (130, 700, 270.0), (131, 925, 3.0),
+                                        (132, 925, -2.0), (131, 850, 8.0), (132, 850, 1.0), (156, 500, 5600.0)):
+                handle = ec.codes_grib_new_from_samples("regular_ll_pl_grib1")
+                for key, setting in (("Ni", 31), ("Nj", 21), ("latitudeOfFirstGridPointInDegrees", 40.0),
+                                     ("latitudeOfLastGridPointInDegrees", 30.0), ("longitudeOfFirstGridPointInDegrees", 120.0),
+                                     ("longitudeOfLastGridPointInDegrees", 135.0), ("iDirectionIncrementInDegrees", 0.5),
+                                     ("jDirectionIncrementInDegrees", 0.5), ("jScansPositively", 0), ("paramId", param),
+                                     ("level", level), ("stepRange", str(lead))):
+                    ec.codes_set(handle, key, setting)
+                ec.codes_set_values(handle, np.full(21 * 31, value))
+                ec.codes_write(handle, stream)
+                ec.codes_release(handle)
 
 
 class KmaEcmwfTest(unittest.TestCase):
@@ -860,6 +962,13 @@ class KmaEcmwfTest(unittest.TestCase):
                 source.lead("2026121312", 99)
             files.ready_until = 156
             self.assertEqual(source.lead("2026121312", 156)["extreme_start"], 150)
+            # Pressure levels come from the same file: +6 h has them, +93 h (none in the file) only the surface.
+            upper = source.lead("2026121312", 6)
+            np.testing.assert_allclose(upper["t925"], 285.0 - 273.15, atol=0.01)
+            np.testing.assert_allclose(upper["v850"], 1.0, atol=0.01)
+            np.testing.assert_allclose(upper["z500"], 5600.0, atol=0.5)
+            self.assertEqual(upper["t2m"].shape, upper["z500"].shape)
+            self.assertNotIn("t850", fields)
             # A source that never built the grid (grid loaded from R2) still boxes on the static axes.
             fresh = ecmwf_kma.KmaEcmwfSource(self.Files(work, 96), self.Static({"2026121312"}))
             self.assertEqual(fresh.lead("2026121312", 3)["t2m"].shape, fields["t2m"].shape)

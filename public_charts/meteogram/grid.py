@@ -36,11 +36,23 @@ FIELDS = (
     # lead without them (lead 0, a source window that does not end there, AIFS/AIGFS) is complete.
     {"name": "tmax", "unit": "degC", "scale": 0.01, "optional": True},
     {"name": "tmin", "unit": "degC", "scale": 0.01, "optional": True},
+    # Pressure-level fields (12-19, user: 925/850/700 hPa temperature, 925/850 hPa wind, 500 hPa
+    # height). Optional like tmax/tmin: a model or lead without them still publishes its surface.
+    {"name": "t925", "unit": "degC", "scale": 0.01, "optional": True},
+    {"name": "u925", "unit": "m/s", "scale": 0.01, "optional": True},
+    {"name": "v925", "unit": "m/s", "scale": 0.01, "optional": True},
+    {"name": "t850", "unit": "degC", "scale": 0.01, "optional": True},
+    {"name": "u850", "unit": "m/s", "scale": 0.01, "optional": True},
+    {"name": "v850", "unit": "m/s", "scale": 0.01, "optional": True},
+    {"name": "t700", "unit": "degC", "scale": 0.01, "optional": True},
+    {"name": "z500", "unit": "gpm", "scale": 1.0, "optional": True},
 )
 FIELD_NAMES = tuple(field["name"] for field in FIELDS)
 REQUIRED = tuple(index for index, field in enumerate(FIELDS) if not field.get("optional"))
 REQUIRED_NAMES = tuple(FIELDS[index]["name"] for index in REQUIRED)
-# Files written before 12-18 hold only these; they decode with the optional fields missing.
+UPPER_FIELD_NAMES = ("t925", "u925", "v925", "t850", "u850", "v850", "t700", "z500")
+# Files hold the required fields in this order, then only the optional fields that have any data
+# (files written before 12-18 hold only the first six). Readers map the rest by name.
 LEGACY_FIELD_NAMES = FIELD_NAMES[:6]
 # Candidates whose elevation difference is within this of the smallest count as equal and the
 # nearer one wins, so a far point cannot win by a few metres (user rule 12-13, option (b)).
@@ -166,13 +178,19 @@ class GridSeries:
     def series(self, j, i):
         return {name: self.data[f, :, j, i] for f, name in enumerate(FIELD_NAMES)}
 
+    def stored(self):
+        """Indices of the fields a file holds: every required one, optional ones with any data."""
+        return [f for f, field in enumerate(FIELDS)
+                if not field.get("optional") or np.isfinite(self.data[f]).any()]
+
     def header(self):
         return {"format": FORMAT, "model": self.model, "cycle": self.cycle,
                 "lat": [round(float(v), 5) for v in self.latitude],
                 "lon": [round(float(v), 5) for v in self.longitude],
-                "leads": self.leads, "filled": self.filled(), "fields": list(FIELDS), "missing": MISSING,
+                "leads": self.leads, "filled": self.filled(), "fields": [FIELDS[f] for f in self.stored()],
+                "missing": MISSING,
                 "layout": "point-major int16[fields][leads], points row-major lat south->north, lon west->east",
-                "point_bytes": len(FIELDS) * len(self.leads) * 2,
+                "point_bytes": len(self.stored()) * len(self.leads) * 2,
                 "terrain": [int(round(v)) for v in self.terrain.ravel()],
                 "land": [1 if v >= LAND_THRESHOLD else 0 for v in self.land.ravel()],
                 "land_threshold": LAND_THRESHOLD, "tie_tolerance_m": TIE_TOLERANCE_M,
@@ -183,7 +201,7 @@ class GridSeries:
         header = json.dumps(self.header(), ensure_ascii=False, separators=(",", ":")).encode()
         start = len(MAGIC) + 4 + len(header)
         offset = (start + 7) // 8 * 8
-        packed = np.stack([quantize(self.data[f], field["scale"]) for f, field in enumerate(FIELDS)])
+        packed = np.stack([quantize(self.data[f], FIELDS[f]["scale"]) for f in self.stored()])
         # (field, lead, lat, lon) -> (lat, lon, field, lead): one contiguous record per point.
         body = np.ascontiguousarray(packed.transpose(2, 3, 0, 1)).astype("<i2").tobytes()
         return MAGIC + struct.pack("<I", len(header)) + header + b"\0" * (offset - start) + body
@@ -200,13 +218,15 @@ class GridSeries:
         ny, nx, nl = len(header["lat"]), len(header["lon"]), len(header["leads"])
         stored = header["fields"]
         names = tuple(field["name"] for field in stored)
-        if names not in (FIELD_NAMES, LEGACY_FIELD_NAMES):
+        rest = names[len(LEGACY_FIELD_NAMES):]
+        optional = {field["name"] for field in FIELDS if field.get("optional")}
+        if names[:len(LEGACY_FIELD_NAMES)] != LEGACY_FIELD_NAMES or not set(rest) <= optional or len(set(rest)) != len(rest):
             raise ValueError("Meteogram grid fields changed")
         raw = np.frombuffer(blob, dtype="<i2", offset=offset, count=ny * nx * len(stored) * nl)
         raw = raw.reshape(ny, nx, len(stored), nl).transpose(2, 3, 0, 1)
         data = np.full((len(FIELDS), nl, ny, nx), np.nan)
         for f, field in enumerate(stored):
-            data[f] = dequantize(raw[f], field["scale"])
+            data[FIELD_NAMES.index(field["name"])] = dequantize(raw[f], field["scale"])
         static = {"format", "model", "cycle", "lat", "lon", "leads", "filled", "fields", "missing", "layout",
                   "point_bytes", "terrain", "land", "land_threshold", "extreme_start"}
         return cls(header["model"], header["cycle"], header["lat"], header["lon"], header["leads"],

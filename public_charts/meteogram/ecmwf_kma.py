@@ -37,6 +37,10 @@ SHORT_NAMES = {"2t": "temperature_2m", "2d": "dewpoint_2m", "10u": "wind_u_10m",
 UPPER_NAMES = {("t", 850): "temperature_850", ("t", 700): "temperature_700", ("r", 700): "relative_humidity_700",
                ("gh", 500): "geopotential_height_500", ("u", 850): "wind_u_850", ("v", 850): "wind_v_850",
                ("u", 250): "wind_u_250", ("v", 250): "wind_v_250"}
+# Pressure-level fields of the meteogram itself (user 12-19), read at every lead from the same file.
+METEOGRAM_UPPER = {("t", 925): "temperature_925", ("u", 925): "wind_u_925", ("v", 925): "wind_v_925",
+                   ("t", 850): "temperature_850", ("u", 850): "wind_u_850", ("v", 850): "wind_v_850",
+                   ("t", 700): "temperature_700", ("gh", 500): "geopotential_height_500"}
 MAX_BYTES = 160 * 1024 * 1024
 ATTEMPTS = 3
 STATIC_LOOKBACK_CYCLES = 5
@@ -107,14 +111,16 @@ class KmaEcmwfFiles:
                 self.sleep(5 * (attempt + 1))
 
 
-def decode(path, lead, previous=None, *, upper=False):
+def decode(path, lead, previous=None, *, upper=False, meteogram_upper=False):
     """{source key: Decoded} for ``SHORT_NAMES`` with ascending axes; with ``upper`` also the
     ``UPPER_NAMES`` pressure-level fields when the file has them (checked 12-18: gh, t, r, u, v, w on
     25 levels, 1-1000 hPa); plus ``temperature_max_2m`` and ``temperature_min_2m`` (metadata
-    ``startStep``) when the file has a max/min pair ending at ``lead``."""
+    ``startStep``) when the file has a max/min pair ending at ``lead``. With ``meteogram_upper`` also
+    the ``METEOGRAM_UPPER`` fields that are there (the caller checks they are all present)."""
     import eccodes as ec
     from .sources import ECMWF_EXTREME, extreme_pair
     fields, extremes = {}, {}
+    levels = {**(METEOGRAM_UPPER if meteogram_upper else {}), **(UPPER_NAMES if upper else {})}
     with open(path, "rb") as stream:
         while True:
             handle = ec.codes_grib_new_from_file(stream)
@@ -133,8 +139,8 @@ def decode(path, lead, previous=None, *, upper=False):
                     else:
                         continue
                 else:
-                    if key is None and upper and ec.codes_get(handle, "typeOfLevel") == "isobaricInhPa":
-                        key = UPPER_NAMES.get((short, int(ec.codes_get(handle, "level"))))
+                    if key is None and levels and ec.codes_get(handle, "typeOfLevel") == "isobaricInhPa":
+                        key = levels.get((short, int(ec.codes_get(handle, "level"))))
                     if key is None or key in fields:
                         continue
                 if ec.codes_get(handle, "endStep") != lead:
@@ -153,7 +159,8 @@ def decode(path, lead, previous=None, *, upper=False):
             fields[key] = base.Decoded(values, np.round(lat, 4), np.round(lon, 4), {})
     missing = set(SHORT_NAMES.values()) - set(fields)
     if upper and not set(UPPER_NAMES.values()) <= set(fields):
-        for key in UPPER_NAMES.values():
+        keep = set(METEOGRAM_UPPER.values()) if meteogram_upper else set()
+        for key in set(UPPER_NAMES.values()) - keep:
             fields.pop(key, None)
     if missing:
         raise KmaEcmwfError(f"KMA ECMWF file lacks {sorted(missing)}")
@@ -193,6 +200,8 @@ class KmaEcmwfSource:
         # Leads whose upper-air box is kept in ``upper`` {(cycle, lead): (lat, lon, pack fields)}.
         self.upper_leads = set()
         self.upper = {}
+        from .sources import upper_models
+        self.meteogram_upper = "ecmwf" in upper_models()
 
     def static(self, cycle):
         start = datetime.strptime(cycle, "%Y%m%d%H")
@@ -223,10 +232,13 @@ class KmaEcmwfSource:
                 from .sources import previous_lead
                 path = self.files.get(cycle, lead)
                 try:
-                    fields = decode(path, lead, previous_lead("ecmwf", cycle, lead), upper=lead in self.upper_leads)
+                    fields = decode(path, lead, previous_lead("ecmwf", cycle, lead), upper=lead in self.upper_leads,
+                                    meteogram_upper=self.meteogram_upper)
                 finally:
                     os.unlink(path)
-                upper_fields = {key: fields.pop(key) for key in UPPER_NAMES.values() if key in fields}
+                upper_fields = {key: fields[key] for key in UPPER_NAMES.values() if key in fields}
+                for key in set(UPPER_NAMES.values()) - set(METEOGRAM_UPPER.values()):
+                    fields.pop(key, None)
                 if len(upper_fields) == len(UPPER_NAMES):
                     from ..verify.upper import from_kma_ecmwf
                     try:
@@ -235,10 +247,17 @@ class KmaEcmwfSource:
                         pass
                 # Pick the static grid's rows/columns by value (0.01 deg): the two files' axes differ
                 # by float noise, so slicing each by the box edges can keep a different edge row.
+                levels = {key: fields.pop(key) for key in METEOGRAM_UPPER.values() if key in fields}
                 reference = next(iter(fields.values()))
                 rows, columns = _match(reference.latitude, lat_box), _match(reference.longitude, lon_box)
                 self._boxed[cycle, lead] = {key: np.asarray(field.values, dtype=np.float64)[np.ix_(rows, columns)]
                                             for key, field in fields.items()}
+                for key, field in levels.items():  # optional: a different grid only drops them
+                    try:
+                        cut = np.ix_(_match(field.latitude, lat_box), _match(field.longitude, lon_box))
+                    except KmaEcmwfError:
+                        continue
+                    self._boxed[cycle, lead][key] = np.asarray(field.values, dtype=np.float64)[cut]
                 if "temperature_max_2m" in fields:
                     self._starts[cycle, lead] = fields["temperature_max_2m"].metadata["startStep"]
             return self._boxed[cycle, lead]
@@ -253,4 +272,18 @@ class KmaEcmwfSource:
         else:
             rain = (total - self.boxed(cycle, previous)["total_precipitation"]) * 1000.0
         fields["precipitation"] = np.maximum(rain, 0.0)
-        return physical(fields, self._starts.get((cycle, lead)))
+        upper = {key: fields.pop(key) for key in METEOGRAM_UPPER.values() if key in fields}
+        result = physical(fields, self._starts.get((cycle, lead)))
+        if self.meteogram_upper:
+            from .sources import optional_upper, upper_physical
+
+            def convert():
+                if len(upper) != len(METEOGRAM_UPPER):
+                    raise ValueError(f"KMA ECMWF file lacks {sorted(set(METEOGRAM_UPPER.values()) - set(upper))}")
+                values = dict(upper)
+                values["geopotential_500"] = values.pop("geopotential_height_500") * base.GRAVITY
+                return upper_physical(values)
+            converted = optional_upper(convert, "ecmwf", cycle, lead)
+            if converted is not None:
+                result.update(converted)
+        return result

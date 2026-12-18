@@ -115,14 +115,15 @@ def rounded(values, scale):
 
 def station_pack(grid, stations, tie_m):
     result = {}
+    stored = [FIELDS[f] for f in grid.stored()]
     for station in stations:
         j, i, chosen = select_point(grid.latitude, grid.longitude, grid.terrain, grid.land,
                                     station["lat"], station["lon"], station.get("elevation_m"), tie_m=tie_m)
         series = grid.series(j, i)
         result[station["id"]] = {"grid": chosen, **{field["name"]: rounded(series[field["name"]], field["scale"])
-                                                    for field in FIELDS}}
+                                                    for field in stored}}
     return {"format": 1, "model": grid.model, "cycle": grid.cycle, "leads": grid.leads, "filled": grid.filled(),
-            "fields": [{"name": field["name"], "unit": field["unit"]} for field in FIELDS],
+            "fields": [{"name": field["name"], "unit": field["unit"]} for field in stored],
             "extreme_start": grid.extreme_start, "tie_tolerance_m": tie_m, "attribution": grid.meta.get("attribution"), "stations": result}
 
 
