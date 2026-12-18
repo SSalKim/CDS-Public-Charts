@@ -12,8 +12,12 @@ from . import obs
 def probe(session, auth_key, *, emit=print, now=None):
     now = now or datetime.now(timezone.utc)
     valid = (now - timedelta(hours=3)).replace(minute=0, second=0, microsecond=0)
-    text = obs.fetch_text(session, obs.ASOS_URL, {"tm": obs.kst_tm(valid), "stn": "0", "help": "1"}, auth_key,
-                          label="asos") or ""
+    try:
+        text = obs.fetch_text(session, obs.ASOS_URL, {"tm": obs.kst_tm(valid), "stn": "0", "help": "1"}, auth_key,
+                              label="asos") or ""
+    except obs.ObsError as error:  # the sonde part still runs
+        emit(json.dumps({"event": "probe_asos_failed", "error": str(error)}))
+        text = ""
     show("asos", text, emit)
     rows = obs.parse_asos(text)
     emit(json.dumps({"event": "probe_asos_parsed", "rows": len(rows), "wd_degrees_per_unit": obs.wind_unit(text),
@@ -21,9 +25,29 @@ def probe(session, auth_key, *, emit=print, now=None):
                     ensure_ascii=False))
     day = (now - timedelta(days=1)).strftime("%Y%m%d")
     params = {"YY": day[:4], "MM": day[4:6], "DD1": day[6:8], "DD2": day[6:8], "help": "1"}
-    text = obs.fetch_text(session, obs.SONDE_URL, params, auth_key, label="sonde") or ""
+    response = session.get(obs.SONDE_URL, params={**params, "authKey": auth_key}, timeout=(10, 90))
+    raw = response.content
+    emit(json.dumps({"event": "probe_sonde_raw", "status": response.status_code, "bytes": len(raw),
+                     "magic": raw[:16].hex(), "content_type": response.headers.get("Content-Type"),
+                     "disposition": response.headers.get("Content-Disposition")}))
+    text = obs.decode_text(raw).replace(auth_key, "***") if response.status_code == 200 else ""
     show("sonde", text, emit)
+    lines = text.splitlines()
+    starts = [n for n, line in enumerate(lines) if line.startswith("Date:")]
+    emit(json.dumps({"event": "probe_sonde_layout", "files": len(starts),
+                     "stations": [lines[n + 2].strip() for n in starts if n + 2 < len(lines)][:80],
+                     "dates": [lines[n][:60] for n in starts][:80],
+                     "head": lines[:70], "second_file_head": lines[starts[1]:starts[1] + 40] if len(starts) > 1 else []},
+                    ensure_ascii=False))
     ascents = obs.parse_sonde_raw(text)
+    temp_tm = (now - timedelta(hours=12)).replace(hour=0, minute=0, second=0, microsecond=0)
+    try:
+        temp = obs.fetch_text(session, obs.SONDE_URL.replace("upp_raw_down.php", "upp_temp.php"),
+                              {"tm": temp_tm.strftime("%Y%m%d%H%M"), "stn": "0", "pa": "0", "help": "1"},
+                              auth_key, label="upp_temp") or ""
+        show("upp_temp", temp, emit)
+    except obs.ObsError as error:
+        emit(json.dumps({"event": "probe_upp_temp_failed", "error": str(error)}))
     emit(json.dumps({"event": "probe_sonde_parsed", "ascents": len(ascents),
                      "stations": sorted({stn for stn, _ in ascents}),
                      "launches": sorted({launch.isoformat() for _, launch in ascents})[:12],
@@ -76,8 +100,9 @@ def probe_kim_upper(session, auth_key, *, emit=print, now=None):
         return body
 
     call({**base, "help": "1"}, "help")
+    call({**base, "vars": "T", "hf": "12", "lvl_lst": "850,700"}, "T@850,700")
     for kind, names in KIM_NAMES.items():
         for name in names:
-            body = call({**base, "vars": name, "hf": "12"}, f"{kind}:{name}")
+            body = call({**base, "vars": name, "hf": "12", "lvl_lst": "850"}, f"{kind}:{name}@850")
             if body and body.startswith(b"\x89HDF"):
                 break

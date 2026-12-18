@@ -35,6 +35,25 @@ SONDE_TEXT = """# STN TM PA GH TA TD WD WS LAT LON
 
 
 class AsosTest(unittest.TestCase):
+    def test_compressed_answers_are_unpacked(self):
+        import gzip
+        import io
+        import tarfile
+        payload = SONDE_TEXT.encode("euc-kr")
+        buffer = io.BytesIO()
+        with tarfile.open(fileobj=buffer, mode="w") as archive:
+            info = tarfile.TarInfo("UPP_RAW_20261217.txt")
+            info.size = len(payload)
+            archive.addfile(info, io.BytesIO(payload))
+        # A .tar.gz with newlines after the gzip stream, as upp_raw_down sends it.
+        self.assertEqual(obs.decode_text(gzip.compress(buffer.getvalue()) + b"\n\n"), SONDE_TEXT)
+
+    def test_asos_wind_unit_follows_the_help_line(self):
+        # Live answer 12-18: help says 36방위, the unit row still says 16, codes run 0-36.
+        text = ASOS_TEXT.replace("#START7777\n", "#START7777\n  #  3. WD     : 풍향 (36방위)\n")
+        self.assertEqual(obs.wind_unit(text), 10.0)
+        self.assertEqual(obs.parse_asos(text)[datetime(2026, 12, 18, 3, tzinfo=UTC), 159]["wd"], 80.0)
+
     def test_parse_converts_kst_units_missing_and_limits(self):
         rows = obs.parse_asos(ASOS_TEXT)
         when = datetime(2026, 12, 18, 3, tzinfo=UTC)
@@ -93,6 +112,49 @@ class SondeTest(unittest.TestCase):
         self.assertIn("850", record["hours"]["00"]["138"])
         lookup = obs.sonde_lookup([record])
         self.assertIn((datetime(2026, 12, 18, 0, tzinfo=UTC), 138), lookup)
+
+    def test_archive_files_keep_the_00_and_12_utc_ascents(self):
+        # upp_raw_down layout (probe 12-18): one file per sounding, descent files too, wind in knots.
+        def block(utc, rows):
+            head = (f"Date: 2026-12-18 08:19:55 (UTC {utc})\tNumber of  probe: X1\n\nStation information\n"
+                    "Station No : 47138\nLongitude  :  129.38\nLatitude   :  36.03\nAltitude(m):  44\n\nSounding Data\n\n"
+                    "Time(min:sec)   P(hPa)   T(C)   U(%)   Wspd(knot)   Wdir(deg)   Lon(deg)   Lat(deg)   Alt(m)   "
+                    "Geo(gpm)   Dew(deg)   Asc(m/m)\n")
+            return head + "".join(f"000:{n:02d} {p} {t} 50.0 {ws} 270.0 {129.38 + n / 100:.4f} 36.03 {z} {z} {td} {asc}\n"
+                                  for n, (p, t, td, z, ws, asc) in enumerate(rows))
+        up = [(1000, 5.0, 1.0, 100, 10, 300), (900, 0.0, -2.0, 950, 20, 300), (800, -4.0, -10.0, 1900, 30, 300),
+              (700, -10.0, -20.0, 3000, 40, 300), (500, -25.0, -40.0, 5600, 60, 300), (300, -45, -60, 9100, 80, 300),
+              (200, -55, -70, 11800, 90, 300), (250, -40, -65, 10300, 100, -300)]
+        down = [(10, -40, -80, 30000, 30, 0), (12, -40, -80, 29000, 30, -2000), (14, -40, -80, 28000, 30, -2000)]
+        text = (block("2026-12-17 23:19:55", down) + block("2026-12-17 23:19:55", up)
+                + block("2026-12-18 05:19:55", up))
+        ascents = obs.parse_sonde_raw(text)
+        self.assertEqual(len(ascents[138, datetime(2026, 12, 17, 23, 19, 55, tzinfo=UTC)]), 7)  # stops at the top
+
+        class Response:
+            status_code = 200
+            content = text.encode()
+
+        class Session:
+            def get(self, url, params, timeout):
+                return Response()
+
+        record = obs.sonde_day(Session(), "secret-key", "20261218")
+        self.assertEqual(list(record["hours"]), ["00"])  # the 06 UTC sounding is not verified
+        level = record["hours"]["00"]["138"]["700"]
+        self.assertAlmostEqual(level["z"], 3000.0)
+        self.assertAlmostEqual(level["u"], 40 * obs.KNOT, places=1)  # knots -> m/s, westerly
+
+    def test_upp_temp_fallback_reads_standard_levels(self):
+        text = """# YYMMDDHHMI   STN      PA      GH      TA      TD      WD      WS FLAG
+202612180000 47102  1027.0  -999.0     1.0    -6.0   350.0     7.2 101000001100
+202612180000 47102   925.0   872.0    -7.3    -9.4   270.0    10.0 010000001000
+202612180000 47102   887.0  -999.0  -999.0  -999.0   340.0    10.3 000100000100
+202612180000 47102   850.0  1470.0    -8.4   -10.1  -999.0  -999.0 010000001000
+"""
+        levels = obs.parse_upp_temp(text)[102, datetime(2026, 12, 18, tzinfo=UTC)]
+        self.assertEqual(sorted(levels), ["850"])
+        self.assertEqual(levels["850"], {"t": -8.4, "td": -10.1, "z": 1470.0})
 
 
 def pack(model, cycle, leads, t2m, terrain, precip=0.5, stn="47108"):
@@ -339,15 +401,13 @@ class KimUpperTest(unittest.TestCase):
         import io
         import h5py
 
-        def netcdf(name, scale):
+        def netcdf(name, scale, level):
+            # lvl_lst answers one level; this one carries no pressure axis.
             buffer = io.BytesIO()
             with h5py.File(buffer, "w") as data:
                 data["lat"] = np.arange(40.75, 31.24, -0.25)
                 data["lon"] = np.arange(122.25, 134.26, 0.25)
-                data["lev"] = np.array([1000.0, 850.0, 700.0, 500.0, 250.0])
-                values = np.stack([np.full((len(data["lat"]), len(data["lon"])), level * scale)
-                                   for level in (1000, 850, 700, 500, 250)])
-                data[name] = values
+                data[name] = np.full((1, len(data["lat"]), len(data["lon"])), level * scale)
             return buffer.getvalue()
 
         from public_charts.meteogram.kim_api import KimUnknownVariable
@@ -355,12 +415,12 @@ class KimUpperTest(unittest.TestCase):
         class Api:
             calls = []
 
-            def get(self, cycle, lead, name, *, data, area, reader):
+            def get(self, cycle, lead, name, *, data, area, reader, extra):
                 self.calls.append(name)
                 known = {"T": 0.4, "rh": 0.08, "gh": 11.0, "u": 0.02, "V": 0.0}
                 if name not in known:
                     raise KimUnknownVariable(name)
-                return reader(netcdf(name, known[name]), name)
+                return reader(netcdf(name, known[name], int(extra["lvl_lst"])), name)
 
         source = upper.UpperSource("kim", None)
         source._kim, source._kim_names = Api(), {}
@@ -368,10 +428,11 @@ class KimUpperTest(unittest.TestCase):
         self.assertEqual((lat[0], lon[-1]), (31.5, 134.0))
         self.assertAlmostEqual(float(fields["t850"].mean()), 340.0 - 273.15)
         self.assertAlmostEqual(float(fields["z500"].mean()), 5500.0)
-        self.assertEqual(Api.calls, ["T", "rh", "hgt", "gh", "u", "v", "V"])  # documented names first, then fallbacks
+        # Documented names first, then fallbacks; one call per level.
+        self.assertEqual(Api.calls, ["T", "T", "rh", "hgt", "gh", "u", "u", "v", "V", "V"])
         Api.calls.clear()
         source.kim("2026121800", 24)
-        self.assertEqual(Api.calls, ["T", "rh", "gh", "u", "V"])  # one call per variable, names remembered
+        self.assertEqual(Api.calls, ["T", "T", "rh", "gh", "u", "u", "V", "V"])  # names remembered
 
 
 class LayoutTest(unittest.TestCase):

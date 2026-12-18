@@ -8,10 +8,15 @@ The key never reaches a log: no raise_for_status, no request URL in errors, only
 ASOS times are KST in the request (``tm``) and in the answer; everything stored is UTC.
 """
 from datetime import datetime, timedelta, timezone
+import bz2
+import io
 import json
 import math
 import re
+import tarfile
 import time
+import zipfile
+import zlib
 
 import requests
 
@@ -54,7 +59,40 @@ def kst_tm(valid_utc):
     return (valid_utc + KST).strftime("%Y%m%d%H%M")
 
 
+def _gunzip(body):
+    """gzip members in a row; upp_raw_down appends newlines after the stream (probe 12-18), so
+    anything after the last member that is not another member is ignored."""
+    out = []
+    while body[:2] == b"\x1f\x8b":
+        inflater = zlib.decompressobj(wbits=31)
+        out.append(inflater.decompress(body))
+        out.append(inflater.flush())
+        body = inflater.unused_data
+    return b"".join(out)
+
+
+def unpack(body):
+    """Raw bytes of a possibly compressed answer (upp_raw_down came back compressed, probe 12-18):
+    gzip / bzip2 / zip / tar members are joined in name order."""
+    for _ in range(3):
+        if body[:2] == b"\x1f\x8b":
+            body = _gunzip(body)
+        elif body[:3] == b"BZh":
+            body = bz2.decompress(body)
+        elif body[:4] == b"PK\x03\x04":
+            with zipfile.ZipFile(io.BytesIO(body)) as archive:
+                body = b"\n".join(archive.read(name) for name in sorted(archive.namelist()) if not name.endswith("/"))
+        elif len(body) > 262 and body[257:262] == b"ustar":
+            with tarfile.open(fileobj=io.BytesIO(body)) as archive:
+                members = sorted((member for member in archive.getmembers() if member.isfile()), key=lambda m: m.name)
+                body = b"\n".join(archive.extractfile(member).read() for member in members)
+        else:
+            break
+    return body
+
+
 def decode_text(body):
+    body = unpack(body)
     for encoding in ("utf-8", "euc-kr"):
         try:
             return body.decode(encoding)
@@ -102,7 +140,14 @@ def _limited(name, value):
 
 
 def wind_unit(text):
-    """Degrees per wind-direction code from the second header row token under WD ("16" = 16-point)."""
+    """Degrees per wind-direction code.
+
+    The help block names the unit ("WD : 풍향 (36방위)"); the live answer (probe 12-18) says 36방위
+    and carries codes 0-36 although the unit row under WD still reads "16", so the help line wins.
+    """
+    match = re.search(r"WD\s*:\s*풍향\s*\((\d+)\s*방위\)", text)
+    if match:
+        return {"16": 22.5, "36": 10.0}.get(match.group(1), 1.0)
     for line in text.splitlines():
         stripped = line.strip()
         if stripped.startswith("#") and re.match(r"#\s*KST\b", stripped):
@@ -116,7 +161,9 @@ def wind_unit(text):
 def parse_asos(text):
     """{(utc datetime, stn): {ta, td, ps, ws, wd, rn}} from a kma_sfctm2 answer.
 
-    RN is the hourly amount; -9 (no rain recorded) counts as 0 when the station reported a
+    RN is the hourly amount from April to October; from November to March it is the 3-hour amount at
+    03, 06, ... 24 KST and -9 in between, so summing the hours of a 6 h (UTC 00/06/12/18) window gives
+    the 6 h total either way. -9 (no rain recorded) counts as 0 when the station reported a
     temperature in the same row, otherwise as missing.
     """
     degrees = wind_unit(text)
@@ -202,9 +249,63 @@ def _sonde_time(token):
     return None
 
 
+KNOT = 0.514444
+SONDE_BLOCK_COLUMNS = {"p": "P(hPa)", "t": "T(C)", "rh": "U(%)", "ws": "Wspd(knot)", "wd": "Wdir(deg)",
+                       "lon": "Lon(deg)", "lat": "Lat(deg)", "z": "Geo(gpm)", "td": "Dew(deg)", "asc": "Asc(m/m)"}
+
+
+def parse_sonde_files(text):
+    """{(stn, launch utc): [level dicts]} from the upp_raw_down archive (probe 12-18): one text file per
+    sounding, each "Date: <KST> (UTC <launch>) Number of probe: ...", "Station No : 47102", then a
+    "Time(min:sec) P(hPa) T(C) U(%) Wspd(knot) Wdir(deg) Lon(deg) Lat(deg) Alt(m) Geo(gpm) Dew(deg)
+    Asc(m/m)" table of 1 s rows. A launch comes as an ascent file and a descent file (Asc < 0); only
+    the ascent up to its highest point is kept, and of two ascents of one launch the longer one."""
+    ascents = {}
+    lines = text.splitlines()
+    starts = [n for n, line in enumerate(lines) if line.startswith("Date:")] + [len(lines)]
+    for begin, end in zip(starts, starts[1:]):
+        block = lines[begin:end]
+        match = re.search(r"UTC\s+(\d{4}-\d{2}-\d{2})\s+(\d{2}:\d{2}:\d{2})", block[0])
+        station = next((re.search(r"Station\s+No\s*:\s*(\d+)", line) for line in block[:12]
+                        if re.search(r"Station\s+No\s*:", line)), None)
+        header = next((n for n, line in enumerate(block) if "P(hPa)" in line and "T(C)" in line), None)
+        if not match or not station or header is None:
+            continue
+        launch = datetime.strptime(" ".join(match.groups()), "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
+        names = block[header].split()
+        index = {key: names.index(label) for key, label in SONDE_BLOCK_COLUMNS.items() if label in names}
+        if not {"p", "t"} <= index.keys():
+            continue
+        rows = []
+        for line in block[header + 1:]:
+            parts = line.split()
+            if len(parts) < len(names):
+                continue
+            value = lambda key: _number(parts[index[key]]) if key in index else None
+            level = {"p": value("p"), "z": value("z"), "t": value("t"), "td": value("td"), "rh": value("rh"),
+                     "wd": value("wd"), "ws": value("ws"), "lat": value("lat"), "lon": value("lon"), "asc": value("asc")}
+            if level["ws"] is not None and level["ws"] >= 0:
+                level["ws"] *= KNOT
+            rows.append(level)
+        rising = [row["asc"] for row in rows if row["asc"] is not None]
+        if not rows or (rising and sorted(rising)[len(rising) // 2] < 0):
+            continue  # descent file
+        heights = [row["z"] if row["z"] is not None else -1e9 for row in rows]
+        top = max(range(len(rows)), key=heights.__getitem__)
+        levels = [{key: value for key, value in row.items() if key != "asc"} for row in rows[:top + 1]
+                  if row["p"] is not None and 50 <= row["p"] <= 1100]
+        key = (int(station.group(1)) % 1000, launch)
+        if levels and len(levels) > len(ascents.get(key, [])):
+            ascents[key] = levels
+    return ascents
+
+
 def parse_sonde_raw(text):
-    """{(stn, launch utc): [level dicts]} from upp_raw_down text. Columns are found by name in the
-    last '#' header line that names a pressure and a temperature column."""
+    """{(stn, launch utc): [level dicts]} from upp_raw_down text. The archive of per-sounding files
+    goes to ``parse_sonde_files``; otherwise columns are found by name in the last '#' header line
+    that names a pressure and a temperature column."""
+    if re.search(r"^Date:.*UTC", text[:2000], re.M):
+        return parse_sonde_files(text)
     columns = None
     ascents, rows = {}, []
     for line in text.splitlines():
@@ -290,13 +391,24 @@ def sonde_day(session, auth_key, day, *, emit=None, sleep=time.sleep, synoptic_w
     (or of the next day's 00 UTC), at standard levels."""
     start = datetime.strptime(day, "%Y%m%d").replace(tzinfo=timezone.utc)
     params = {"YY": day[:4], "MM": day[4:6], "DD1": day[6:8], "DD2": day[6:8], "help": "0"}
-    text = fetch_text(session, SONDE_URL, params, auth_key, sleep=sleep, emit=emit, label="sonde") or ""
+    try:
+        text = fetch_text(session, SONDE_URL, params, auth_key, sleep=sleep, emit=emit, label="sonde") or ""
+    except ObsError as error:
+        if emit:
+            emit({"event": "verify_sonde_raw_failed", "date": day, "error": str(error)})
+        text = ""
     ascents = parse_sonde_raw(text)
+    if not ascents:
+        return sonde_temp_day(session, auth_key, day, emit=emit, sleep=sleep)
     result = {}
     for (stn, launch), levels in ascents.items():
-        nominal = (launch + timedelta(hours=synoptic_window_h)).replace(minute=0, second=0)
+        # The synoptic hour this launch is for: the next 00 or 12 UTC at most synoptic_window_h ahead
+        # (launches run ~40 min early; 06/18 UTC soundings fall outside and are skipped).
+        nominal = (launch + timedelta(hours=synoptic_window_h)).replace(minute=0, second=0, microsecond=0)
         nominal = nominal.replace(hour=12 if nominal.hour >= 12 else 0)
-        if launch < nominal - timedelta(hours=synoptic_window_h) or not start <= nominal < start + timedelta(days=1):
+        if not launch <= nominal + timedelta(minutes=30) or nominal - launch > timedelta(hours=synoptic_window_h):
+            continue
+        if not start <= nominal < start + timedelta(days=1):
             continue
         # Descent records repeat pressures after the burst; keep the ascending part only.
         ascending, lowest = [], None
@@ -312,6 +424,54 @@ def sonde_day(session, auth_key, day, *, emit=None, sleep=time.sleep, synoptic_w
         emit({"event": "verify_sonde_day", "date": day, "ascents": len(ascents),
               "kept": sum(len(rows) for rows in result.values())})
     return {"format": 1, "date": day, "levels": list(STANDARD_LEVELS), "hours": result}
+
+
+TEMP_URL = "https://apihub-pub.kma.go.kr/api/typ01/url/upp_temp.php"
+
+
+def parse_upp_temp(text):
+    """{(stn, utc): {level: {...}}} from upp_temp (probe 12-18): YYMMDDHHMI(UTC) STN PA GH TA TD WD WS FLAG,
+    -999 missing, FLAG position 2 = standard level. No positions: the launch site stands in."""
+    result = {}
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) < 9 or not re.fullmatch(r"\d{12}", parts[0]) or len(parts[8]) < 2 or parts[8][1] != "1":
+            continue
+        pressure = _number(parts[2])
+        if pressure is None or int(round(pressure)) not in STANDARD_LEVELS:
+            continue
+        when = datetime.strptime(parts[0], "%Y%m%d%H%M").replace(tzinfo=timezone.utc)
+        value = lambda n, low, high: (lambda x: x if _valid(x, low, high) else None)(_number(parts[n]))
+        t, td, z = value(4, -100, 50), value(5, -120, 50), value(3, -500, 20000)
+        ws, wd = value(7, 0, 150), value(6, 0, 360)
+        level = {"t": t, "td": td, "z": z}
+        if ws is not None and wd is not None:
+            rad = math.radians(wd)
+            level["u"], level["v"] = round(-ws * math.sin(rad), 2), round(-ws * math.cos(rad), 2)
+        level = {name: value for name, value in level.items() if value is not None}
+        if level:
+            result.setdefault((int(parts[1]) % 1000, when), {})[str(int(round(pressure)))] = level
+    return result
+
+
+def sonde_temp_day(session, auth_key, day, *, emit=None, sleep=time.sleep):
+    """Fallback when the raw archive is missing: upp_temp standard levels at 00 and 12 UTC (no drift)."""
+    start = datetime.strptime(day, "%Y%m%d").replace(tzinfo=timezone.utc)
+    result = {}
+    for hour in (0, 12):
+        when = start + timedelta(hours=hour)
+        try:
+            text = fetch_text(session, TEMP_URL, {"tm": when.strftime("%Y%m%d%H%M"), "stn": "0", "pa": "0", "help": "0"},
+                              auth_key, sleep=sleep, emit=emit, label="upp_temp") or ""
+        except ObsError:
+            continue
+        for (stn, valid), levels in parse_upp_temp(text).items():
+            if valid == when:
+                result.setdefault(f"{hour:02d}", {})[str(stn)] = levels
+    if emit:
+        emit({"event": "verify_sonde_day", "date": day, "source": "upp_temp",
+              "kept": sum(len(rows) for rows in result.values())})
+    return {"format": 1, "date": day, "levels": list(STANDARD_LEVELS), "source": "upp_temp", "hours": result}
 
 
 def sonde_lookup(day_files):
