@@ -10,7 +10,7 @@ Without --dry-run objects go to the R2 bucket named by PUBLIC_CHARTS_R2_* (the c
 with it they are written under --out so the workflow can upload them as an artifact.
 """
 import argparse
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import os
@@ -53,12 +53,11 @@ def run_collect(args, storage):
 
 
 def run_stations(args, storage):
-    key = (os.environ.get("KMA_APIHUB_AUTH_KEY") or "").strip()
-    if not key:
-        raise SystemExit("KMA_APIHUB_AUTH_KEY is not set")
-    with requests.Session() as session:
-        info = stations.fetch_stn_inf(session, key, emit=lambda line: print(line, flush=True))
-    built = stations.build_stations(info, datetime.now(timezone.utc).isoformat(timespec="seconds"))
+    """Station list from the KMA station sheet snapshot (stations.SHEET_CSV), rows current on today's KST date."""
+    today = (datetime.now(timezone.utc) + timedelta(hours=9)).date().isoformat()
+    info = stations.load_sheet(today)
+    built = stations.build_stations(info, datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                                    source=f"KMA station sheet ({today})")
     emit({"event": "meteogram_stations", "stations": len(built["stations"]), "missing": built["missing"]})
     if not built["stations"]:
         return 1
