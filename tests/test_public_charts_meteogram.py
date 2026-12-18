@@ -456,6 +456,14 @@ SAMPLE_BYTES = StationsTest.SAMPLE.encode("euc-kr")
 
 
 class StnTotalTest(unittest.TestCase):
+    def test_comma_layout_keeps_rows_current_now(self):
+        text = ("#START7777\n# STN_ID : 지점번호\n#STN_ID,TM_ED,TM_ST,STN_KO,STN_EN,STN_SP,LAT,LON,HT,HT_PA,HT_TA,=\n"
+                "100,200611061200,199001010000,대관령,Daegwallyeong,1,37.68691,128.75876,842.52,843,1.5,=\n"
+                "100,,200611071200,대관령,Daegwallyeong,1,37.67713,128.71834,772.43,773.4,1.5,=\n"
+                "211,0,202701010000,인제,Inje,1,38.06,128.17,200.0,201,1.5,=\n#7777END\n")
+        info = stations.parse_stn_total(text, now_kst="202612181900")
+        self.assertEqual(info, {100: {"lat": 37.67713, "lon": 128.71834, "elevation_m": 772.43, "kma_name": "대관령"}})
+
     def test_parses_columns_from_the_header_and_never_logs_the_key(self):
         text = ("#START7777\n# STN_ID LON LAT STN_SP HT HT_PA STN_KO STN_EN\n"
                 " 90 128.56473 38.25085 1 17.53 18.06 속초 Sokcho\n"
