@@ -29,7 +29,7 @@ INDEX_KEY = PREFIX + "index.json"
 STATIONS_KEY = PREFIX + "stations.json"
 IMMUTABLE = "public, max-age=31536000, immutable"
 FRESH = "no-cache"
-KEEP_DAYS = 14
+KEEP_DAYS = 17  # verification scores 360 h leads until day 16 (verify.job.SCORE_DAYS)
 LOOKBACK_HOURS = 30
 WORKERS = 4
 MAX_GRID_BYTES = 32 * 1024 * 1024

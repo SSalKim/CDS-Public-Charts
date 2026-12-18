@@ -19,10 +19,10 @@ from . import obs, scores, upper
 PREFIX = "verify/"
 INDEX_KEY = PREFIX + "index.json"
 SUMMARY_KEY = PREFIX + "summary.json"
-KEEP_UPPER_DAYS = 14
+KEEP_UPPER_DAYS = 17  # > SCORE_DAYS: a cycle's last lead (360 h) is scored at day 16
 UPPER_LOOKBACK_HOURS = 36
 OBS_RECENT_DAYS = 2
-SCORE_DAYS = 12
+SCORE_DAYS = 16  # 360 h leads end on day 15; obs settle early on day 16
 SUMMARY_DAYS = 120
 LEAD_WINDOW_DAYS = 30
 METEOGRAM_UPPER = ("ecmwf",)
@@ -304,7 +304,7 @@ class Verifier:
             done = index["daily"].get(day)
             if done and done.get("final"):
                 continue
-            obs_days = [(start + timedelta(days=n)).strftime("%Y%m%d") for n in range(0, 12)]
+            obs_days = [(start + timedelta(days=n)).strftime("%Y%m%d") for n in range(0, SCORE_DAYS)]
             try:
                 packs = self.station_packs(day)
                 uppers = self.upper_packs(index, day)
@@ -320,7 +320,7 @@ class Verifier:
             models = sorted({model for model, _ in packs} | {model for model, _ in uppers})
             record = scores.daily_record(day, sums, models, generated_at=self.now.isoformat(timespec="seconds"))
             digest = hashlib.sha256(obs.dumps({**record, "generated_at": None}).encode()).hexdigest()[:12]
-            # Final once the last 240 h lead and its obs are in and the packs are about to expire.
+            # Final once the last 360 h lead and its obs are in and the packs are about to expire.
             final = back >= SCORE_DAYS
             if done and done.get("digest") == digest:
                 done["final"] = final
@@ -358,7 +358,7 @@ class Verifier:
                    "models": list(SURFACE_MODELS), "upper_models": list(upper.MODELS),
                    "variables": scores.VARIABLES, "thresholds": list(scores.THRESHOLDS),
                    "rules": {"lapse_rate_k_per_m": scores.LAPSE_RATE, "max_dz_m": self.max_dz,
-                             "day_leads": list(scores.DAY15), "cycles": list(scores.CYCLES),
+                             "day_leads": list(scores.RANK_LEADS), "cycles": list(scores.CYCLES),
                              "surface_point": "meteogram grid-point rule (KMA)", "upper_point": "bilinear at sonde position"},
                    "days": days,
                    "leads": {"days": LEAD_WINDOW_DAYS, "sums": scores.lead_sums(recent),
