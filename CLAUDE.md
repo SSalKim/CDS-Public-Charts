@@ -59,7 +59,7 @@
 | 12-13 | Meteogram 1단계: ECMWF·AIFS·GFS·CMC 한반도 격자 시계열 수집기, 지점 묶음, DEM, `meteogram.yml` |
 | 12-13 | Meteogram 2단계: ICON·UKMO·AIGFS 수집기, ECMWF 0.25°→0.1° 교체, KIM 탐색 명령 `probe-kma-kim` |
 | 12-17 | Meteogram KIM 수집기: APIHUB `kimgr` `sub=etc` NetCDF(1/12°), 탐색은 Actions에서 |
-| 12-18 | Meteogram ECMWF 00/12Z를 APIHUB e010 아시아 0.1°로 전환, 모든 모델을 원래 최소 시간 간격으로 수집 |
+| 12-18 | Meteogram ECMWF 00/12Z를 APIHUB e010 아시아 0.1°로 전환, 모든 모델을 원래 최소 시간 간격으로 수집, KIM은 APIHUB 영역 자르기 API로 1시간 |
 | 12-14 | 자원 절감: R2 manifest 조각은 index의 `uploaded` 기준 하루 1회만 재업로드(Class A 약 -13%). Actions 캐시는 런마다 이전 checkpoint·input 캐시를 지우고, checkpoint는 모델별 최신 3사이클만 보관(약 2 GB → 축소) |
 | 12-14 | 신규 산출물 `anltpw`(가강수량·MSLP·500 hPa 바람), `anlsfc`(지상 T-Td·Td·10 m 바람), KIM 스타일. 2026121418 사이클부터 전 모델, 리드의 마지막에 게시. PW는 GFS·IFS·ICON 원본, AIFS·CMC·UKMO·AIGFS는 q 8층 적분(IFS tcwv 대비 MAE 약 0.7 mm). AIGFS 이슬점은 RH 추정(NOMADS에 2 m DPT 없음, 하한 5%) |
 
@@ -109,8 +109,8 @@
 - KMA APIHUB ECMWF 사용은 사이트가 내부 운영(비공개) 목적이라 괜찮다고 사용자가 판단했다(12-13).
 - 2단계(12-13): ICON은 공개 위경도 격자가 없어 차트와 같은 방식(4점 역거리)으로 0.125°에 재격자화하되 한반도 주변만 한다. UKMO는 ASDI NetCDF 원격자(이슬점·10 m 바람 직접 제공). AIGFS 이슬점은 차트 파이프라인의 1000/925/850 hPa 습도 추정이며 index·헤더에 `estimated: ["td2m"]`로 표시한다. AIGFS 지형·육지는 같은 사이클 GFS 0.25°. UKMO는 육지 마스크가 없어 GFS LAND 최근접으로 대체하고, ICON은 FR_LAND를 먼저 시도한다.
 - ECMWF 소스(12-18): 00/12Z는 APIHUB `e010_v025_hfp_asia_h{HHH}.{tmfc}00.gb1`(0.1°, 95~155E·20~55N, GRIB1, 리드당 약 68 MB·약 60초, Range 없음)에서 받는다(`ecmwf_kma.py`, variant `kma0p1`, 교체 없음). 강수 `tp`는 0시부터의 누적(m)이라 직전 리드와 차분한다. 이 파일에는 lsm·지형이 없어 같은 사이클(없으면 6시간씩 이전 사이클)의 open data 0.1° sfc에서 읽는다. 06/18Z는 APIHUB에 없어 아래 open data 교체 규칙을 그대로 쓴다.
-- 시간 간격(12-18, 사용자): 모델마다 원래 내는 가장 촘촘한 간격으로 모은다. ECMWF 00/12 1h→90, 3h→144, 6h→360 / 06/18 3h→144. GFS 1h→120, 3h→360. ICON 1h→78, 3h→180(06/18은 120). UKMO 1h→54, 3h→144, 6h→168(06/18은 69). CMC 3h→240. AIFS·AIGFS 6h→360. KIM 아시아 3h→288(06/18은 87).
-- KIM 1시간(12-18): 1시간 파일은 전구(`glob_etc` 약 340 MB, `glob_prs` 약 1.5 GB, 135h까지)뿐이고 APIHUB가 Range를 무시해 리드당 약 100초 전체를 받아야 하므로 쓰지 않는다. 사용자가 기상청에 1시간 아시아 API를 요청하기로 했고, 그때까지 아시아 3시간을 유지한다. `upper7`은 30~1 hPa 성층권 7개 층(등압면 파일과 같은 변수)이다.
+- 시간 간격(12-18, 사용자): 모델마다 원래 내는 가장 촘촘한 간격으로 모은다. ECMWF 00/12 1h→90, 3h→144, 6h→360 / 06/18 3h→144. GFS 1h→120, 3h→360. ICON 1h→78, 3h→180(06/18은 120). UKMO 1h→54, 3h→144, 6h→168(06/18은 69). CMC 3h→240. AIFS·AIGFS 6h→360. KIM 1h→135, 3h→288(06/18은 1h→87).
+- KIM 1시간(12-18): 사용자가 활용신청한 APIHUB 영역 자르기 API `apihub-pub.kma.go.kr/api/typ06/url/nwp_nc_vars_down.php`(group=KIMG, data=U, vars 1개, hf 1개, lon1/lat1/lon2/lat2, dataType=NC)로 수집한다(`kim_api.py`). 서버가 전구 1시간 파일에서 박스만 잘라 준다(91×68, 약 33 kB, 0.5~2초, 다섯 번에 한 번꼴로 약 50초 뒤 504 → 재시도). `apihub.kma.go.kr`은 403이다. 리드 00/12는 1h→135, 3h→288, 06/18은 1h→87. 리드당 t2m·td2m·u10m·v10m·psl·prec_acc 6회 호출, 강수는 `prec_acc` 차분, 정적은 topo·slmsk. 지점 시계열 API(`nwp_nc_tser_down.php`)는 최근접 격자라 우리 격자 선택 규칙을 쓸 수 없어 쓰지 않는다. 기존 `sub=etc` 파일 경로(`kim.py`, 3시간)는 예비로 남긴다. `upper7`은 30~1 hPa 성층권 7개 층이다.
 - ECMWF 교체 규칙(06/18Z, 구현 12-13): 0.25°로 사이클을 올린 뒤 같은 사이클의 0.1° sfc 파일이 보이면 0.25° 수집을 멈추고 0.1°를 모은다. 0.1° 리드 수가 0.25° 이상이 될 때까지는 격자 파일만 index 항목의 `upgrade`에 두고(뷰어는 무시), 그 뒤 새 rev로 교체하고 이전 객체를 지운다. 사이클 항목의 `variant`가 `0p25`/`0p1`이다.
 - KIM(12-17): APIHUB `nwp_file_down.php?nwp=kimgr&sub=etc&tmfc=&ef=`(사용자가 찾은 주소)가 리드마다 단일면 NetCDF 1개(`g576_v091_easia_etc.2byte.ft{HHH}.{tmfc}.nc`, 약 30 MB, 1/12° 위경도, int16+scale/offset)를 준다. `sub=prs`는 등압면만(약 124 MB), `unis`는 없다. 00/12는 3시간 간격 288h, 06/18은 87h. 12Z는 약 7시간 뒤 모두 공개. 쓰는 변수: t2m, td2m, u10m, v10m, psl, topo, slmsk(1=육지), 강수는 `precl+precc`(`time_bnds` 3시간 구간, 0.01 mm)이고 구간이 다르면 `prec_acc`(누적, 0.1 mm) 차분. Actions의 `KMA_APIHUB_AUTH_KEY`로 받아진다(30일 이내만).
 - 보관 기본 14일(`METEOGRAM_KEEP_DAYS`). index.json이 유일한 상태이고, 격자·묶음은 rev가 붙은 immutable 객체다.

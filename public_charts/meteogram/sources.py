@@ -48,7 +48,7 @@ GRID_NOTE = {"ecmwf": "open data 0.25 deg", ("ecmwf", "0p1"): "open data 0.1 deg
              "icon": "R03B07 icosahedral remapped to 0.125 deg (four-neighbour inverse distance, as the charts)",
              "ukmo": "UM N1280 native 0.140625 x 0.09375 deg",
              "aigfs": "0.25 deg; 2 m dewpoint estimated from 1000/925/850 hPa humidity",
-             "kim": "KIM ne576 East Asia 1/12 deg (KMA APIHUB, 2-byte packed)"}
+             "kim": "KIM ne576 global 1/12 deg, box cut by the KMA APIHUB nwp_nc_vars_down API"}
 # Fields that are a model estimate, not a model output (the viewer marks them).
 ESTIMATED = {"aigfs": ("td2m",)}
 # ICON is remapped only around the box: one 0.125 deg cell beyond each edge, on the chart lattice.
@@ -101,7 +101,8 @@ def leads(model, cycle):
             return list(range(0, 55)) + list(range(57, 145, 3)) + list(range(150, 169, 6))
         return list(range(0, 55)) + list(range(57, 70, 3))
     if model == "kim":
-        from .kim import leads as kim_leads
+        # APIHUB box API on the global 1 h files (user 12-18): hourly to 135 h (87 h at 06/18).
+        from .kim_api import leads as kim_leads
         return kim_leads(cycle)
     raise ValueError(f"Meteogram has no source for {model}")
 

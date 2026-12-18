@@ -349,9 +349,9 @@ def http_source_factory(work):
         if model == "kim":
             import os
             import requests
-            from .kim import KimFiles, KimSource
+            from .kim_api import KimApi, KimApiSource
             session = requests.Session()
-            source = KimSource(KimFiles(session, (os.environ.get("KMA_APIHUB_AUTH_KEY") or "").strip()))
+            source = KimApiSource(KimApi(session, (os.environ.get("KMA_APIHUB_AUTH_KEY") or "").strip()))
             source.cleanup = session.close
             return source
         root = Path(work) / f"grib-{model}-{time.monotonic_ns()}"

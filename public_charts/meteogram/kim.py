@@ -1,4 +1,5 @@
-"""KIM (KMA) East Asia grid files from APIHUB for the meteogram.
+"""KIM (KMA) East Asia grid files from APIHUB for the meteogram (fallback; the collector uses the
+hourly box API in ``kim_api`` since 12-18).
 
 Source (user, 12-17): ``apihub-pub.kma.go.kr/api/typ06/url/nwp_file_down.php?nwp=kimgr&sub=etc``
 gives one NetCDF-4 file per lead, ``g576_v091_easia_etc.2byte.ft{HHH}.{tmfc}.nc`` (~30 MB): a
@@ -120,12 +121,14 @@ class KimSource:
         return lat_box, lon_box, boxed["terrain_height"], boxed["land_mask"], "kim slmsk"
 
     def lead(self, cycle, lead):
-        from .sources import _box, physical, previous_lead
+        from .sources import _box, physical
         names = tuple(SURFACE.values()) + ("precl", "precc", "prec_acc")
         lat, lon, fields, bounds, hour = read(self.files.get(cycle, lead), names)
         if hour is not None and abs(hour - lead) > 1e-3:
             raise KimError(f"KIM file is for +{hour:g}h, not +{lead}h")
-        previous = previous_lead("kim", cycle, lead)
+        plan = leads(cycle)  # this file source is 3-hourly (the collector now uses kim_api, 12-18)
+        position = plan.index(lead)
+        previous = plan[position - 1] if position else None
         if previous is None:
             rain = np.zeros_like(fields["t2m"])
         elif bounds is not None and abs(bounds[0] - previous) < 1e-3 and abs(bounds[1] - lead) < 1e-3:

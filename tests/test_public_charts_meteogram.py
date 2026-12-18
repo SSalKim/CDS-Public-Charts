@@ -8,7 +8,7 @@ import numpy as np
 
 from public_charts import r2
 from public_charts import sources as base
-from public_charts.meteogram import collector, dem, ecmwf_kma, grid, kim, kim_probe, kma_probe, stations
+from public_charts.meteogram import collector, dem, ecmwf_kma, grid, kim, kim_api, kim_probe, kma_probe, stations
 from public_charts.meteogram import sources as mg
 
 
@@ -503,7 +503,8 @@ class KimTest(unittest.TestCase):
     def test_leads(self):
         self.assertEqual((len(kim.leads("2026121712")), kim.leads("2026121712")[-1]), (97, 288))
         self.assertEqual(kim.leads("2026121706")[-1], 87)
-        self.assertEqual(mg.leads("kim", "2026121700")[:3], [0, 3, 6])
+        self.assertEqual(mg.leads("kim", "2026121700")[134:138], [134, 135, 138, 141])
+        self.assertEqual((mg.leads("kim", "2026121700")[-1], mg.leads("kim", "2026121706")[-1]), (288, 87))
 
     def test_static_and_lead_fields(self):
         files = {("2026121712", 0): kim_file(0, 0.0), ("2026121712", 3): kim_file(3, 1.0),
@@ -664,3 +665,73 @@ class KmaEcmwfTest(unittest.TestCase):
             self.assertEqual(os.listdir(work), [])
         self.assertEqual(ecmwf_kma.file_path("2026121712", 93),
                          "/ARCV/GRIB/MODL/ECMW/T127/202612/1712/e010_v025_hfp_asia_h093.202612171200.gb1")
+
+
+def kim_api_file(name, value):
+    import io
+    import h5py
+    lat = np.arange(32.9583, 38.80, 1 / 12)
+    lon = np.arange(124.4167, 132.10, 1 / 12)
+    stream = io.BytesIO()
+    with h5py.File(stream, "w") as data:
+        data["lat"], data["lon"] = lat.astype(np.float32), lon.astype(np.float32)
+        data[name] = np.full((len(lat), len(lon)), value, dtype=np.float32)
+    return stream.getvalue()
+
+
+class KimApiTest(unittest.TestCase):
+    class Response:
+        def __init__(self, status, body):
+            self.status_code, self.content = status, body
+
+        def close(self):
+            pass
+
+    def session(self, values, ready_until, flaky=()):
+        test = self
+
+        class Session:
+            calls = []
+
+            def get(self, url, params, timeout):
+                key = (params["vars"], int(params["hf"]))
+                self.calls.append(key)
+                if key in flaky and self.calls.count(key) == 1:
+                    return test.Response(504, b"<html>504 Gateway Time-out</html>")
+                if int(params["hf"]) > ready_until:
+                    return test.Response(200, "# ERROR: 파일 없음 (x.nc) KEY-1".encode("euc-kr"))
+                if params["vars"] not in values:
+                    return test.Response(200, "# ERROR: 변수 없음 KEY-1".encode("euc-kr"))
+                return test.Response(200, kim_api_file(params["vars"], values[params["vars"]](int(params["hf"]))))
+        return Session()
+
+    def test_static_lead_rain_and_errors(self):
+        values = {"t2m": lambda h: 280.0, "td2m": lambda h: 270.0, "u10m": lambda h: 1.0, "v10m": lambda h: 2.0,
+                  "psl": lambda h: 101300.0, "prec_acc": lambda h: 0.5 * h, "topo": lambda h: 120.0,
+                  "slmsk": lambda h: 1.0}
+        session = self.session(values, 136, flaky={("t2m", 138)})
+        api = kim_api.KimApi(session, "KEY-1", sleep=lambda _: None)
+        source = kim_api.KimApiSource(api)
+        lat, lon, terrain, land, note = source.static("2026121712")
+        self.assertEqual(note, "kim slmsk")
+        self.assertTrue(lat[0] <= 33.0 < lat[1] and lat[-2] < 38.7 <= lat[-1])
+        self.assertTrue(np.all(land == 1) and np.all(terrain == 120.0))
+        fields = source.lead("2026121712", 135)
+        np.testing.assert_allclose(fields["precip"], 0.5)
+        np.testing.assert_allclose(fields["t2m"], 280.0 - 273.15, atol=1e-4)
+        session.ready = 138
+        with self.assertRaises(base.NotReady):
+            source.lead("2026121712", 138)
+        bad = kim_api.KimApi(self.session({}, 10), "KEY-1", sleep=lambda _: None)
+        with self.assertRaises(kim_api.KimApiError) as caught:
+            bad.get("2026121712", 1, "t2m")
+        self.assertNotIn("KEY-1", str(caught.exception))
+        with self.assertRaises(kim_api.KimApiError):
+            kim_api.KimApi(session, "").get("2026121712", 1, "t2m")
+
+    def test_retries_a_gateway_timeout(self):
+        values = {"t2m": lambda h: 280.0}
+        session = self.session(values, 10, flaky={("t2m", 3)})
+        api = kim_api.KimApi(session, "KEY-1", sleep=lambda _: None)
+        api.get("2026121712", 3, "t2m")
+        self.assertEqual((api.requests, api.retries), (2, 1))
