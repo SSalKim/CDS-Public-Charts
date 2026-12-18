@@ -265,6 +265,22 @@ class CollectorTest(unittest.TestCase):
         self.run_once(360)
         self.assertEqual(self.storage.writes - writes, 1)
 
+    def test_a_slow_model_gets_time_slices_so_the_others_still_run(self):
+        ticks = [0.0]
+
+        class Slow(FakeSource):
+            def lead(self, cycle, lead):
+                ticks[0] += 10.0  # every lead costs 10 "seconds"
+                return super().lead(cycle, lead)
+        job = collector.Collector(self.storage, source_factory=lambda model: Slow(model, 360),
+                                  now=self.now, emit=self.events.append, workers=1, clock=lambda: ticks[0],
+                                  deadline=1000.0, slice_seconds=50)
+        index = job.run(["gfs", "aifs"])
+        gfs = index["models"]["gfs"]["cycles"]["2026121300"]["filled"]
+        aifs = index["models"]["aifs"]["cycles"]["2026121300"]["filled"]
+        self.assertGreater(aifs, 0)
+        self.assertGreater(gfs, 5)  # the slow model came back for more after the others had a turn
+
     def test_a_failed_lead_keeps_the_leads_before_it(self):
         index, job, _ = self.run_once(30, fail={12})
         entry = index["models"]["gfs"]["cycles"]["2026121300"]
