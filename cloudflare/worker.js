@@ -2,7 +2,7 @@ const GITHUB_API = "https://api.github.com";
 const OWNER = "SSalKim";
 const REF = "main";
 const USER_AGENT = "cds-cloudflare-scheduler";
-const SCHEDULER_VERSION = "20261219-meteogram-queue-v6";
+const SCHEDULER_VERSION = "20261219-obs-queue-v7";
 const ACTIVE_STATUSES = ["in_progress", "queued", "waiting", "pending", "requested"];
 // Once the production run has been going this long, one more run is dispatched to wait behind
 // it in the workflow's concurrency group, so GitHub starts it as soon as the slot frees instead
@@ -47,8 +47,19 @@ const TARGETS = {
     repo: "CDS-Public-Charts",
     workflow: "meteogram.yml",
     inputs: { command: "collect", dry_run: false }
+  },
+  // Hourly ASOS obs for the weekly guidance OBS line (verify.yml `command: obs`, ~2 minutes).
+  // GitHub's own hourly cron started only 2 of 8 runs overnight on 12-19, so OBS stalled. It rides
+  // the meteogram trigger at minute VERIFY_OBS_MINUTE (no extra Cron Trigger to add). verify.yml
+  // has one concurrency group and a new dispatch would replace a pending full run, so any
+  // unfinished verify run means skip, as for meteogram.
+  "verify-obs": {
+    repo: "CDS-Public-Charts",
+    workflow: "verify.yml",
+    inputs: { command: "obs", dry_run: false }
   }
 };
+const VERIFY_OBS_MINUTE = 14;
 const CRONS = {
   charts: "*/1 * * * *",
   vtg: "9,19,29,39,49,59 * * * *",
@@ -163,20 +174,29 @@ export function createDispatcher(fetcher = fetch, now = () => Date.now()) {
         }
       }
     }
-    if (target === "meteogram") {
+    if (target === "meteogram" || target === "verify-obs") {
       const recent = await githubRequest(`${base}/runs?per_page=10`, env.GITHUB_TOKEN);
       if (!recent.ok || !Array.isArray(recent.data?.workflow_runs)) {
         return { ok: false, target, skipped: true, status: recent.status,
           reason: "Workflow status unavailable; dispatch skipped" };
       }
       const runs = recent.data.workflow_runs.filter(run => run.status !== "completed");
-      const waiting = runs.find(run => run.status !== "in_progress" &&
-        !(now() - Date.parse(run.created_at ?? "") >= STALE_UNSTARTED_MS));
-      if (waiting) {
-        return { ok: true, target, skipped: true, run_id: waiting.id, run_status: waiting.status,
-          reason: "The next meteogram run is already waiting" };
+      if (target === "verify-obs") {
+        const active = runs.find(run =>
+          run.status === "in_progress" || !(now() - Date.parse(run.created_at ?? "") >= STALE_UNSTARTED_MS));
+        if (active) {
+          return { ok: true, target, skipped: true, run_id: active.id, run_status: active.status,
+            reason: "A verify run is already active or waiting" };
+        }
+      } else {
+        const waiting = runs.find(run => run.status !== "in_progress" &&
+          !(now() - Date.parse(run.created_at ?? "") >= STALE_UNSTARTED_MS));
+        if (waiting) {
+          return { ok: true, target, skipped: true, run_id: waiting.id, run_status: waiting.status,
+            reason: "The next meteogram run is already waiting" };
+        }
+        handoff = runs.find(run => run.status === "in_progress") ?? null;
       }
-      handoff = runs.find(run => run.status === "in_progress") ?? null;
     }
     if (target === "charts") {
       const recent = await githubRequest(`${base}/runs?branch=${REF}&per_page=5`, env.GITHUB_TOKEN);
@@ -207,11 +227,11 @@ export function createDispatcher(fetcher = fetch, now = () => Date.now()) {
     }
     if (!target && request.method === "GET") {
       return Response.json({ ok: true, service: USER_AGENT, version: SCHEDULER_VERSION, crons: CRONS,
-        allowedTargets: ["vtg", "cds", "charts", "meteogram", "both", "all"] });
+        allowedTargets: ["vtg", "cds", "charts", "meteogram", "verify-obs", "both", "all"] });
     }
     const targets = target === "all" || target === "both" ? ["vtg", "charts"]
       : target === "cds" || target === "vtg" ? ["vtg"] : target === "charts" ? ["charts"]
-      : target === "meteogram" ? ["meteogram"] : [];
+      : target === "meteogram" ? ["meteogram"] : target === "verify-obs" ? ["verify-obs"] : [];
     if (!targets.length) return Response.json({ ok: false, reason: "Unknown target" }, { status: 400 });
     if (request.method !== "POST") {
       return Response.json({ ok: false, reason: "Manual dispatch requires authenticated POST" },
@@ -240,14 +260,20 @@ export function createDispatcher(fetcher = fetch, now = () => Date.now()) {
         cron: event.cron, ok: false, skipped: true, reason: "Unrecognized cron expression" }));
       return;
     }
-    ctx.waitUntil(runTarget(target, env).then(result => {
-      console.log(JSON.stringify({ event: "scheduler_result", version: SCHEDULER_VERSION, cron: event.cron, ...result }));
-      if (!result.ok) {
-        const status = result.status === 0 ? "network/response error"
-          : Number.isInteger(result.status) ? `HTTP ${result.status}` : "no HTTP request sent";
-        throw new Error(`GitHub scheduler request failed [${result.target}] ${status}: ${result.reason}`);
-      }
-    }));
+    const items = [target];
+    // Cloudflare always passes scheduledTime; without it (tests, odd callers) no verify dispatch.
+    const minute = Number.isFinite(event.scheduledTime) ? new Date(event.scheduledTime).getUTCMinutes() : null;
+    if (target === "meteogram" && minute === VERIFY_OBS_MINUTE) items.push("verify-obs");
+    for (const item of items) {
+      ctx.waitUntil(runTarget(item, env).then(result => {
+        console.log(JSON.stringify({ event: "scheduler_result", version: SCHEDULER_VERSION, cron: event.cron, ...result }));
+        if (!result.ok) {
+          const status = result.status === 0 ? "network/response error"
+            : Number.isInteger(result.status) ? `HTTP ${result.status}` : "no HTTP request sent";
+          throw new Error(`GitHub scheduler request failed [${result.target}] ${status}: ${result.reason}`);
+        }
+      }));
+    }
   }
 
   return { fetch: handleFetch, scheduled, runTarget };

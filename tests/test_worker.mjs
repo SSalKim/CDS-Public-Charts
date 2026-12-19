@@ -327,7 +327,7 @@ test("health endpoint and retired manual URLs never call GitHub", async () => {
   const health = await dispatcher.fetch(new Request("https://worker.example/"), env);
   assert.equal(health.status, 200);
   const status=await health.json();
-  assert.equal(status.version, "20261219-meteogram-queue-v6");
+  assert.equal(status.version, "20261219-obs-queue-v7");
   assert.deepEqual(status.crons,{charts:"*/1 * * * *",vtg:"9,19,29,39,49,59 * * * *",meteogram:"4,14,24,34,44,54 * * * *"});
   for (const target of ["gdm", "gdm-check", "dmdw"]) {
     assert.equal((await dispatcher.fetch(new Request(`https://worker.example/?target=${target}`), env)).status, 410);
@@ -493,5 +493,30 @@ test("a meteogram run stuck unstarted for hours or an unreadable list behave lik
     : new Response("x", { status: 500 })));
   const result = await dispatcher.runTarget("meteogram", env);
   assert.equal(result.ok, false);
+  assert(!calls.some(call => call.method === "POST"));
+});
+
+test("verify obs rides the meteogram trigger once an hour, at minute 14", async () => {
+  for (const [minute, expected] of [[14, ["meteogram.yml", "verify.yml"]], [24, ["meteogram.yml"]]]) {
+    const { dispatcher, calls } = fixture();
+    const pending = [];
+    dispatcher.scheduled({ cron: "4,14,24,34,44,54 * * * *", scheduledTime: Date.UTC(2026, 11, 19, 5, minute) },
+      env, { waitUntil: task => pending.push(task) });
+    await Promise.all(pending);
+    const posts = calls.filter(call => call.method === "POST");
+    assert.deepEqual(posts.map(post => post.url.match(/workflows\/([^/]+)\/dispatches$/)[1]), expected);
+    if (minute === 14) {
+      assert.deepEqual(JSON.parse(posts[1].body), { ref: "main", inputs: { command: "obs", dry_run: false } });
+    }
+  }
+});
+
+test("any unfinished verify run prevents a verify obs dispatch", async () => {
+  const { dispatcher, calls } = fixture((url, options) => options.method === "POST" ? null
+    : Response.json({ workflow_runs: [{ id: 9, status: "queued", created_at: new Date().toISOString() }] }));
+  const result = await dispatcher.runTarget("verify-obs", env);
+  assert.equal(result.skipped, true);
+  assert.equal(result.reason, "A verify run is already active or waiting");
+  assert.match(calls[0].url, /verify.yml\/runs/);
   assert(!calls.some(call => call.method === "POST"));
 });

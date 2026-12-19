@@ -9,7 +9,8 @@
 - **도메인**: 뷰어는 `cds3.uzo1o1.party`, R2 이미지는 `cds.uzo1o1.party`(버킷 cds-public-charts). cds4와 github.io는 12월 중순까지 레거시로 유지한다.
 - **스케줄러**: Cloudflare Worker(`cloudflare/worker.js`)가 1분마다 생산 런을 dispatch한다. **GitHub push로는 배포되지 않는다.** 사용자가 대시보드에 코드를 붙여 넣어 배포한다.
 - **Meteogram**: `meteogram.yml`(GitHub 호스팅, 수동 dispatch, `dry_run` 기본 true, 명령 collect/stations/dem/probe-kma-ecmwf/probe-kma-kim)이 R2 `meteogram/`에 쓴다. 생산 런과 분리되어 있다. 결정 사항은 8장.
-- **검증**: `verify.yml`(GitHub 호스팅, 하루 4번 cron `35 2,8,14,20 * * *` 실제 실행 + 매시 10분 관측만(`obs`, Meteogram OBS용; GitHub 예약이 빠지거나 늦는다) + 수동 dispatch는 `dry_run` 기본 true, 명령 run/probe-kma-obs/probe-kma-kim-upper)이 R2 `verify/`에 쓴다. 지상 예보는 Meteogram 지점 묶음을 그대로 쓴다. 뷰어는 CDS `verify.html`. 결정 사항은 9장.
+- **검증**: `verify.yml`(GitHub 호스팅, 하루 4번 cron `35 2,8,14,20 * * *` 실제 실행 + 매시 관측만(`obs`, Meteogram OBS용) + 수동 dispatch는 `dry_run` 기본 true, 명령 run/obs/probe-kma-obs/probe-kma-kim-upper)이 R2 `verify/`에 쓴다. 지상 예보는 Meteogram 지점 묶음을 그대로 쓴다. 뷰어는 CDS `verify.html`. 결정 사항은 9장.
+  - 매시 관측은 GitHub cron `10 * * * *`만으로는 자주 빠져서(12-19 밤 8번 중 2번만 실행, OBS가 10KST에 멈춤) Worker가 meteogram 트리거의 14분 틱에 `verify.yml`을 `command: obs`로 dispatch한다(대상 `verify-obs`, 미완료 verify 런이 있으면 건너뜀, Cron Trigger 추가 없음). GitHub cron은 예비로 남긴다.
 - **현재 운영 변수**: R2_IMAGES/STATE=only, R2_MODE=required, WORKERS=4, HOSTED_HELPER=true, 보조 모델 `aifs,ukmo,gfs,cmc,aigfs`, 노트북 헬퍼(DUAL_COMPUTE)=false.
 
 ## 2. 소통 규칙
@@ -73,6 +74,7 @@
 기준: 실제 런, 비밀값, 브라우저 확인이 필요하면 **로컬**, 코드와 테스트로 끝나면 **클라우드**. 항목이 끝나면 그 PR에서 이 목록을 고친다.
 
 ### 로컬 Code 세션
+1. **Worker `20261219-obs-queue-v7` 배포**(verify obs + Meteogram 큐 대기 합본): verify.yml에 `obs` 명령이 있는 main이 머지된 **뒤에** 붙여 넣는다(그 전에는 dispatch가 422로 실패). 배포 후 `GET /` 버전과 매시 14분대 `Verify obs` 런이 생기는지 본다.
 1. **Worker 배포 확인 (#74)**: Worker 주소의 `GET /` 응답에 `20261208-stale-queued-v3`가 나오는지 확인한다.
 2. **주간 검토 (12-08 주)**: 지난 며칠 런 로그로 듀얼 러너 필요성, 렌더 시간, 지연(원시자료 → 게시 목표 약 3분)을 사용자와 함께 검토한다. 메인 러너 포화(4 vCPU, GFS·AIGFS·CMC 동시 도착)가 주 병목이다.
 3. **듀얼 러너 적용·검증**: 클라우드 PR이 오면 변수로 켜고 실제 런에서 처리량, 지연, API 사용량을 확인한다. 변수 변경은 사용자 승인이 필요하다.
@@ -88,7 +90,7 @@
    - 2단계 모델(`icon,ukmo,aigfs`)도 dry_run으로 한 번 돌린다. ICON은 클라우드에서 DWD에 접속할 수 없어 실제 자료로 확인하지 못했다. `land_source`가 `icon FR_LAND`인지, 런 시간이 20분 예산 안인지 본다.
    - ECMWF 00/12Z는 APIHUB에서 리드당 약 60초가 걸려(1시간 간격 144리드) 한 사이클을 채우는 데 여러 런이 든다. 첫 실제 런에서 사이클당 런 수와 다른 모델 지연을 확인한다. collect에 ecmwf나 kim이 있으면 `KMA_APIHUB_AUTH_KEY`가 필요하다.
    - Worker `20261218-meteogram-v5`를 배포하고 Cron Trigger `4,14,24,34,44,54 * * * *`를 추가한다(meteogram collect, 미완료 런이 있으면 건너뜀). R2 CORS는 `AllowedHeaders: ["*"]`라 Range가 이미 허용된다(12-18 확인).
-   - Worker `20261219-meteogram-queue-v6`를 배포한다(Cron은 그대로). collect 런이 돌고 있고 대기 런이 없으면 하나를 더 dispatch해 뒤에 세운다. 배포 뒤 Actions에 실행 1개 + 대기 1개가 유지되는지, 런마다 `passes`·`added_leads`와 R2 쓰기 수(index를 게시마다 저장해 늘어남)를 본다.
+   - Worker `20261219-obs-queue-v7`(위 1번과 같은 배포)부터 Meteogram 큐 대기가 들어간다(Cron은 그대로). collect 런이 돌고 있고 대기 런이 없으면 하나를 더 dispatch해 뒤에 세운다. 배포 뒤 Actions에 실행 1개 + 대기 1개가 유지되는지, 런마다 `passes`·`added_leads`와 R2 쓰기 수(index를 게시마다 저장해 늘어남)를 본다.
    - 최고·최저기온(12-18): 첫 collect에서 `meteogram_extremes_skipped` 이벤트가 있는지 본다. CMC·ICON은 클라우드에서 원자료에 접속할 수 없어 구간(GRIB startStep)을 확인하지 못했고, KIM 영역 API의 `tmax`/`tmin`도 미확인이다.
    - 등압면 요소(12-19): 첫 collect에서 `meteogram_upper_skipped` 이벤트와 런 시간 증가를 본다. ECMWF 00/12 APIHUB gb1에 925 hPa가 실제로 있는지도 여기서 확인된다. CMC·ICON을 켜려면 변수 `METEOGRAM_UPPER_MODELS`를 바꿔야 한다(승인 필요).
    - 실제 자료가 올라가면 뷰어 `meteogram.html`에서 지점과 위경도(예: `?lat=37.6&lon=128.6`)를 열어 확인한다. Range 요청이 CORS로 막히면 위경도 지점만 실패하고 지점 목록은 보인다.
