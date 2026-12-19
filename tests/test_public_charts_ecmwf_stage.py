@@ -67,6 +67,12 @@ class StageFormatTest(unittest.TestCase):
         objects[stage.lead_key("mg", CYCLE, 6)] = b"corrupt"
         self.assertIsNone(reader.fields("mg", CYCLE, 6))
 
+    def test_stage_keys_are_accepted_by_the_r2_client(self):
+        from public_charts import r2
+        for key in (stage.lead_key("mg", CYCLE, 0), stage.lead_key("asia", CYCLE, 360), stage.done_key(CYCLE)):
+            self.assertTrue(r2.KEY_PATTERN.fullmatch(key), key)
+        self.assertFalse(r2.KEY_PATTERN.fullmatch("stage/ecmwf/x/y.npz"))
+
     def test_chart_leads(self):
         self.assertEqual([lead for lead in (90, 96, 99, 102, 150, 252, 253) if stage.chart_lead(lead)],
                          [96, 102, 150, 252])
