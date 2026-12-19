@@ -23,6 +23,7 @@ from . import ecmwf_kma, sources as mg
 START_HOURS = 5.0          # begin polling this long after the cycle (first file ~5.8 h)
 GIVE_UP_HOURS = 9.0        # a lead still missing this long after its cycle is marked failed
 POLL_SECONDS = 10.0
+BACKOFF_SECONDS = (60.0, 120.0, 300.0)   # after a deferred answer (quota 403, 5xx, timeouts)
 HEARTBEAT_SECONDS = 120.0
 LEAD_ATTEMPTS = 3
 KEEP_HOURS = 36            # staged cycles older than this are deleted
@@ -52,6 +53,7 @@ class Ingest:
         self.state = {}      # cycle -> {"leads": set, "failed": set}
         self.attempts = {}
         self.last_beat = {}
+        self.delay, self.deferrals = POLL_SECONDS, 0
         self.summary = {"staged": 0, "failed": 0, "cycles": []}
 
     # --- state ------------------------------------------------------------------------------
@@ -117,13 +119,22 @@ class Ingest:
                 return False
             try:
                 self.stage_lead(cycle, lead)
+            except base.SourceDeferred as error:
+                # Quota (HTTP 403), server errors, timeouts: never a lead failure. Stop this pass and wait
+                # longer each time, so a spent quota costs a few tiny requests instead of every lead.
+                self.delay = BACKOFF_SECONDS[min(self.deferrals, len(BACKOFF_SECONDS) - 1)]
+                self.deferrals += 1
+                self.emit({"event": "ecmwf_ingest_deferred", "cycle": cycle, "lead": lead,
+                           "reason": str(getattr(error, "reason", error))[:80], "wait_seconds": self.delay})
+                return False
             except base.NotReady:
+                self.delay, self.deferrals = POLL_SECONDS, 0
                 if self.now() - parse(cycle) > timedelta(hours=GIVE_UP_HOURS):
                     record["failed"].add(lead)
                     self.emit({"event": "ecmwf_ingest_gave_up", "cycle": cycle, "lead": lead})
                     continue
                 return False  # files are published in order: later leads are not out either
-            except (base.SourceDeferred, ecmwf_kma.KmaEcmwfError, ValueError, OSError, KeyError) as error:
+            except (ecmwf_kma.KmaEcmwfError, ValueError, OSError, KeyError) as error:
                 count = self.attempts[cycle, lead] = self.attempts.get((cycle, lead), 0) + 1
                 self.emit({"event": "ecmwf_ingest_error", "cycle": cycle, "lead": lead, "attempt": count,
                            "error": type(error).__name__, "detail": str(error)[:160]})
@@ -133,6 +144,7 @@ class Ingest:
                     self.beat(cycle)
                 continue
             record["leads"].add(lead)
+            self.delay, self.deferrals = POLL_SECONDS, 0
             self.summary["staged"] += 1
             self.beat(cycle)
         return True
@@ -155,7 +167,7 @@ class Ingest:
             for cycle in pending:
                 if self.clock() - self.last_beat.get(cycle, -1e9) >= HEARTBEAT_SECONDS:
                     self.beat(cycle)
-            self.sleep(POLL_SECONDS)
+            self.sleep(self.delay)
         self.summary["cycles"] = [{"cycle": cycle, "leads": len(self.state[cycle]["leads"]),
                                    "failed": len(self.state[cycle]["failed"])} for cycle in order]
         self.emit({"event": "ecmwf_ingest_summary", **self.summary})

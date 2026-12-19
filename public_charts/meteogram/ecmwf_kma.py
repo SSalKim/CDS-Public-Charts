@@ -92,6 +92,10 @@ class KmaEcmwfFiles:
                     status = response.status_code
                     if status in (429, 500, 502, 503, 504):
                         raise base.SourceDeferred(f"kma_ecmwf_http_{status}")
+                    if status == 403:
+                        # The daily APIHUB quota (50 GB, 12-19) answers 403 until it resets: not a
+                        # lead failure, so callers wait instead of giving the lead up.
+                        raise base.SourceDeferred("kma_ecmwf_http_403")
                     if status != 200:
                         raise KmaEcmwfError(f"KMA ECMWF HTTP {status}")
                     size, head = 0, b""
