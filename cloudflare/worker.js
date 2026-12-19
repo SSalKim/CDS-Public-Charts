@@ -2,7 +2,7 @@ const GITHUB_API = "https://api.github.com";
 const OWNER = "SSalKim";
 const REF = "main";
 const USER_AGENT = "cds-cloudflare-scheduler";
-const SCHEDULER_VERSION = "20261218-meteogram-v5";
+const SCHEDULER_VERSION = "20261219-meteogram-queue-v6";
 const ACTIVE_STATUSES = ["in_progress", "queued", "waiting", "pending", "requested"];
 // Once the production run has been going this long, one more run is dispatched to wait behind
 // it in the workflow's concurrency group, so GitHub starts it as soon as the slot frees instead
@@ -31,8 +31,11 @@ const CANCEL_AFTER_MS = 8 * 60 * 1000;
 const FORCE_CANCEL_AFTER_MS = 12 * 60 * 1000;
 const RETIRED_TARGETS = new Set(["gdm", "gdm-check", "dmdw"]);
 // Meteogram collection (meteogram.yml) shares one concurrency group across branches and a new
-// dispatch would replace a pending run, so any run that has not completed (and is not a stale
-// unstarted one) means skip. A collect run lasts up to ~25 minutes; ticks every 10 minutes.
+// dispatch would replace a pending run. Like the chart handoff, a tick that finds a collect run
+// going and none waiting dispatches one more to wait behind it, so GitHub starts it the moment the
+// slot frees (12-19); a run already waiting (not stale) means skip. The queue is therefore at most
+// one running plus one waiting. A collect run polls for new leads for its whole ~20-minute budget;
+// ticks every 10 minutes.
 const TARGETS = {
   vtg: { repo: "CDS", workflow: "vtg.yml" },
   charts: {
@@ -166,12 +169,14 @@ export function createDispatcher(fetcher = fetch, now = () => Date.now()) {
         return { ok: false, target, skipped: true, status: recent.status,
           reason: "Workflow status unavailable; dispatch skipped" };
       }
-      const active = recent.data.workflow_runs.find(run => run.status !== "completed" &&
-        (run.status === "in_progress" || !(now() - Date.parse(run.created_at ?? "") >= STALE_UNSTARTED_MS)));
-      if (active) {
-        return { ok: true, target, skipped: true, run_id: active.id, run_status: active.status,
-          reason: "A meteogram run is already active or waiting" };
+      const runs = recent.data.workflow_runs.filter(run => run.status !== "completed");
+      const waiting = runs.find(run => run.status !== "in_progress" &&
+        !(now() - Date.parse(run.created_at ?? "") >= STALE_UNSTARTED_MS));
+      if (waiting) {
+        return { ok: true, target, skipped: true, run_id: waiting.id, run_status: waiting.status,
+          reason: "The next meteogram run is already waiting" };
       }
+      handoff = runs.find(run => run.status === "in_progress") ?? null;
     }
     if (target === "charts") {
       const recent = await githubRequest(`${base}/runs?branch=${REF}&per_page=5`, env.GITHUB_TOKEN);

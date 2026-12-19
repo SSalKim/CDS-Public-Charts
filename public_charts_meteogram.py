@@ -48,7 +48,8 @@ def run_collect(args, storage):
     job = collector.Collector(storage, source_factory=collector.http_source_factory(args.work),
                               deadline=time.monotonic() + args.minutes * 60, workers=args.workers,
                               keep_days=int(float_env("METEOGRAM_KEEP_DAYS", collector.KEEP_DAYS)),
-                              tie_m=float_env("METEOGRAM_TIE_M", grid.TIE_TOLERANCE_M), emit=emit)
+                              tie_m=float_env("METEOGRAM_TIE_M", grid.TIE_TOLERANCE_M), emit=emit,
+                              poll_seconds=None if args.no_poll else args.poll_seconds)
     job.run(models)
     return 1 if job.summary["errors"] and not job.summary["published"] else 0
 
@@ -117,6 +118,9 @@ def main(argv=None):
     parser.add_argument("--models", default=",".join(MODELS))
     parser.add_argument("--minutes", type=float, default=20.0, help="collection time budget")
     parser.add_argument("--workers", type=int, default=collector.WORKERS)
+    parser.add_argument("--poll-seconds", type=float, default=collector.POLL_SECONDS,
+                        help="collect: wait this long and look again when a pass found no new lead")
+    parser.add_argument("--no-poll", action="store_true", help="collect: one pass, then exit")
     args = parser.parse_args(argv)
     if args.command.startswith("probe-kma-"):
         return run_probe(args, None)

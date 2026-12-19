@@ -391,8 +391,9 @@ class EcmwfFromMeteogramTest(unittest.TestCase):
             late.upper_cycles = lambda model: ["2026121712", "2026121800"]
             late.cut_upper({"upper": {}}, ("ecmwf",))
             self.assertEqual(cut, ["ecmwf"])
-            # Retention drops the pack with its cycle.
+            # Retention drops the pack with its cycle (deleted once the index is saved).
             job_.discard(entry)
+            job_.save(index)
             self.assertIsNone(storage.get(entry["upper"]))
 
 

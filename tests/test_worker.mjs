@@ -327,7 +327,7 @@ test("health endpoint and retired manual URLs never call GitHub", async () => {
   const health = await dispatcher.fetch(new Request("https://worker.example/"), env);
   assert.equal(health.status, 200);
   const status=await health.json();
-  assert.equal(status.version, "20261218-meteogram-v5");
+  assert.equal(status.version, "20261219-meteogram-queue-v6");
   assert.deepEqual(status.crons,{charts:"*/1 * * * *",vtg:"9,19,29,39,49,59 * * * *",meteogram:"4,14,24,34,44,54 * * * *"});
   for (const target of ["gdm", "gdm-check", "dmdw"]) {
     assert.equal((await dispatcher.fetch(new Request(`https://worker.example/?target=${target}`), env)).status, 410);
@@ -462,14 +462,26 @@ test("meteogram collect dispatches on its own ten-minute trigger", async () => {
   assert.deepEqual(JSON.parse(posts[0].body), { ref: "main", inputs: { command: "collect", dry_run: false } });
 });
 
-test("any unfinished meteogram run, on any branch, prevents another dispatch", async () => {
-  for (const status of ["in_progress", "queued", "pending", "waiting"]) {
+test("a waiting meteogram run, on any branch, prevents another dispatch", async () => {
+  for (const status of ["queued", "pending", "waiting", "requested"]) {
     const { dispatcher, calls } = fixture((url, options) => options.method === "POST" ? null
-      : Response.json({ workflow_runs: [{ id: 7, status, head_branch: "claude/x", created_at: new Date().toISOString() }] }));
+      : Response.json({ workflow_runs: [
+        { id: 6, status: "in_progress", head_branch: "main", created_at: new Date().toISOString() },
+        { id: 7, status, head_branch: "claude/x", created_at: new Date().toISOString() }] }));
     const result = await dispatcher.runTarget("meteogram", env);
     assert.equal(result.skipped, true, status);
+    assert.equal(result.run_id, 7);
     assert(!calls.some(call => call.method === "POST"));
   }
+});
+
+test("a running meteogram run with none waiting gets one more run queued behind it", async () => {
+  const { dispatcher, calls } = fixture((url, options) => options.method === "POST" ? null
+    : Response.json({ workflow_runs: [{ id: 9, status: "in_progress", created_at: new Date().toISOString() }] }));
+  const result = await dispatcher.runTarget("meteogram", env);
+  assert.equal(result.skipped, false);
+  assert.equal(result.behind_run_id, 9);
+  assert.equal(calls.filter(call => call.method === "POST").length, 1);
 });
 
 test("a meteogram run stuck unstarted for hours or an unreadable list behave like charts", async () => {

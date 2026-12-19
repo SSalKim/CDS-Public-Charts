@@ -35,6 +35,9 @@ WORKERS = 4
 # Longest stretch one model/cycle may fill before the others get their turn (12-18: APIHUB ECMWF at
 # ~60 s per lead used the whole 20-minute budget and starved ICON/UKMO/AIGFS/KIM).
 SLICE_SECONDS = 240
+# 12-19: a collect run stays for its whole budget and looks again for new leads this often when a
+# pass found nothing, instead of exiting and waiting up to 10 minutes for the next dispatch.
+POLL_SECONDS = 60
 MAX_GRID_BYTES = 32 * 1024 * 1024
 ATTRIBUTION = {"ecmwf": "Data Sourced from ECMWF (CC BY 4.0)", "aifs": "Data Sourced from ECMWF (CC BY 4.0)",
                "gfs": "Data Sourced from NOAA NCEP", "cmc": "Data Sourced from ECCC MSC",
@@ -143,9 +146,14 @@ def pack_key(model, cycle, rev):
 
 class Collector:
     def __init__(self, storage, *, source_factory, now=None, deadline=None, workers=WORKERS, keep_days=KEEP_DAYS,
-                 tie_m=TIE_TOLERANCE_M, emit=None, clock=time.monotonic, slice_seconds=SLICE_SECONDS):
+                 tie_m=TIE_TOLERANCE_M, emit=None, clock=time.monotonic, slice_seconds=SLICE_SECONDS,
+                 poll_seconds=None, sleep=time.sleep):
         self.storage, self.source_factory = storage, source_factory
+        # A fixed ``now`` (tests) stays fixed; otherwise every pass reads the clock again.
+        self.fixed_now = now
         self.now = now or datetime.now(timezone.utc)
+        self.poll_seconds, self.sleep = poll_seconds, sleep
+        self.grids, self.garbage, self.dirty = {}, [], False
         self.deadline, self.clock = deadline, clock
         self.workers, self.keep_days, self.tie_m = workers, keep_days, tie_m
         self.slice_seconds, self.sliced = slice_seconds, False
@@ -165,6 +173,33 @@ class Collector:
         self.stations = [station for station in (stations or {}).get("stations", []) if inside(station, BOX)]
         if stations is None:
             self.emit({"event": "meteogram_stations_missing"})
+        passes = 0
+        try:
+            while True:
+                before = self.summary["added_leads"]
+                self.work(index, models)
+                passes += 1
+                if self.poll_seconds is None or self.expired():
+                    break
+                if self.summary["added_leads"] == before:
+                    if self.deadline is not None and self.clock() + self.poll_seconds >= self.deadline:
+                        break
+                    self.sleep(self.poll_seconds)
+                if self.fixed_now is None:
+                    self.now = datetime.now(timezone.utc)
+            self.retention(index)
+        finally:
+            # Saved even when a pass raised, so the leads already uploaded are not lost (12-18: six
+            # runs crashed after collecting and published nothing).
+            self.save(index)
+        self.summary["writes"] = self.storage.writes
+        self.summary["passes"] = passes
+        self.emit({"event": "meteogram_summary", **self.summary})
+        return index
+
+    def work(self, index, models):
+        """One pass over every model's candidate cycles, newest tier first. The index is saved after
+        each cycle that published, so the viewer sees a lead minutes before the run ends."""
         for tier in self.order(models):
             pending = tier
             while pending and not self.expired():
@@ -174,17 +209,23 @@ class Collector:
                         break
                     self.sliced = False
                     self.cycle(index, model, cycle)
+                    if self.dirty:
+                        self.save(index)
                     if self.sliced:
                         again.append((model, cycle))
                 pending = again
             if self.expired():
                 break
-        self.retention(index)
+
+    def save(self, index):
+        """Write the index, then delete the objects it no longer names (never the other way round,
+        so a reader never follows the index to a deleted grid)."""
         index.update(format=1, updated_at=self.now.isoformat(timespec="seconds"), box=BOX, stations=STATIONS_KEY)
         put_json(self.storage, INDEX_KEY, index, FRESH)
-        self.summary["writes"] = self.storage.writes
-        self.emit({"event": "meteogram_summary", **self.summary})
-        return index
+        self.dirty = False
+        garbage, self.garbage = self.garbage, []
+        for key in garbage:
+            self.delete(key)
 
     def order(self, models):
         """Tiers: every model's newest cycle first, then each model's next newest. A tier is worked
@@ -274,6 +315,7 @@ class Collector:
             self.storage.put(key, blob, cache_control=IMMUTABLE, content_type="application/octet-stream")
             entry["upgrade"] = {"variant": variant, "grid": key, "filled": len(filled),
                                 "updated_at": self.now.isoformat(timespec="seconds")}
+            self.dirty = True
             if pending and pending.get("grid") != key:
                 self.drop(pending.get("grid"))
         return True
@@ -288,10 +330,16 @@ class Collector:
             cleanup()
 
     def load(self, key):
+        """A grid by its key; kept in memory between passes so a waiting cycle is not read again."""
         if not key:
             return None
+        if key in self.grids:
+            return self.grids[key]
         blob = self.storage.get(key)
-        return None if blob is None else GridSeries.decode(blob)
+        grid = None if blob is None else GridSeries.decode(blob)
+        if grid is not None:
+            self.grids[key] = grid
+        return grid
 
     def new_grid(self, source, model, cycle, variant):
         try:
@@ -371,6 +419,9 @@ class Collector:
             if grid.meta.get(name):
                 record[name] = grid.meta[name]
         cycles[grid.cycle] = record
+        self.dirty = True
+        self.grids = {key: value for key, value in self.grids.items() if value is not grid}
+        self.grids[keys["grid"]] = grid
         self.summary["published"].append({"model": grid.model, "cycle": grid.cycle, "filled": len(filled),
                                           "leads": len(grid.leads)})
         self.emit({"event": "meteogram_published", "model": grid.model, "cycle": grid.cycle, "rev": rev,
@@ -392,6 +443,7 @@ class Collector:
             return
         old = entry.get("stations")
         entry.update(stations=key, stations_rev=self.stations_rev)
+        self.dirty = True
         if old and old != key:
             self.drop(old)
         self.emit({"event": "meteogram_repacked", "model": model, "cycle": cycle, "stations": len(self.stations)})
@@ -406,8 +458,12 @@ class Collector:
             self.drop(pending)
 
     def drop(self, key):
-        if not key:
-            return
+        """Delete ``key`` once the index that no longer names it has been saved."""
+        if key:
+            self.grids.pop(key, None)
+            self.garbage.append(key)
+
+    def delete(self, key):
         try:
             self.storage.delete(key)
         except Exception as error:
