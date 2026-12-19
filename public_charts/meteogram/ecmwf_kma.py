@@ -192,8 +192,9 @@ class KmaEcmwfSource:
 
     model = "ecmwf"
 
-    def __init__(self, files, static_source):
-        self.files, self.static_source = files, static_source
+    def __init__(self, files, static_source, stage=None):
+        # ``stage``: an ecmwf_stage.StageReader; leads the ECMWF ingest job staged are not downloaded here.
+        self.files, self.static_source, self.stage = files, static_source, stage
         self._boxed, self._locks, self._guard = {}, {}, threading.Lock()
         self._starts = {}
         self._axes = None
@@ -230,12 +231,14 @@ class KmaEcmwfSource:
         with lock:
             if (cycle, lead) not in self._boxed:
                 from .sources import previous_lead
-                path = self.files.get(cycle, lead)
-                try:
-                    fields = decode(path, lead, previous_lead("ecmwf", cycle, lead), upper=lead in self.upper_leads,
-                                    meteogram_upper=self.meteogram_upper)
-                finally:
-                    os.unlink(path)
+                fields = self.stage.fields("mg", cycle, lead) if self.stage is not None else None
+                if fields is None:
+                    path = self.files.get(cycle, lead)
+                    try:
+                        fields = decode(path, lead, previous_lead("ecmwf", cycle, lead),
+                                        upper=lead in self.upper_leads, meteogram_upper=self.meteogram_upper)
+                    finally:
+                        os.unlink(path)
                 upper_fields = {key: fields[key] for key in UPPER_NAMES.values() if key in fields}
                 for key in set(UPPER_NAMES.values()) - set(METEOGRAM_UPPER.values()):
                     fields.pop(key, None)

@@ -1,0 +1,186 @@
+"""Single ECMWF 00/12 UTC downloader (12-19, user): fetch each KMA APIHUB Asia gb1 file as soon as it
+is published, decode it once and stage the results on R2 (``ecmwf_stage``) for the Meteogram collector
+and the chart pipeline, which would otherwise each download the same ~68 MB file.
+
+Files are published one after another from ~5.8 h after the cycle (h0 14:47 KST for 00Z on 12-18, the
+last of ~145 within ~2 h), so the job downloads strictly one at a time (three parallel streams collapsed
+to 0.1-0.5 MB/s on 12-18), in lead order, waiting ``POLL_SECONDS`` when the next lead is not out yet.
+A run stays up to its time budget (GitHub's per-job limit is generous, the Worker keeps one run waiting
+behind the running one); a heartbeat in ``done.json`` tells consumers the ingest is alive.
+
+Writes only ``stage/ecmwf/`` keys, never meteogram/index.json, so it needs no lock with the collector.
+"""
+from datetime import datetime, timedelta, timezone
+import json
+import os
+import tempfile
+import time
+
+from .. import ecmwf_stage as stage
+from .. import sources as base
+from . import ecmwf_kma, sources as mg
+
+START_HOURS = 5.0          # begin polling this long after the cycle (first file ~5.8 h)
+GIVE_UP_HOURS = 9.0        # a lead still missing this long after its cycle is marked failed
+POLL_SECONDS = 10.0
+HEARTBEAT_SECONDS = 120.0
+LEAD_ATTEMPTS = 3
+KEEP_HOURS = 36            # staged cycles older than this are deleted
+LOOKBACK_HOURS = 20
+
+
+def cycles(now):
+    """00/12 UTC cycles whose files may be out, newest first, within ``LOOKBACK_HOURS``."""
+    latest = (now - timedelta(hours=START_HOURS)).replace(minute=0, second=0, microsecond=0)
+    result, current = [], latest
+    while current >= now - timedelta(hours=LOOKBACK_HOURS):
+        if current.hour in (0, 12):
+            result.append(current.strftime("%Y%m%d%H"))
+        current -= timedelta(hours=1)
+    return result
+
+
+def parse(cycle):
+    return datetime.strptime(cycle, "%Y%m%d%H").replace(tzinfo=timezone.utc)
+
+
+class Ingest:
+    def __init__(self, storage, files, *, now=lambda: datetime.now(timezone.utc), sleep=time.sleep,
+                 clock=time.monotonic, emit=print, upper_leads=()):
+        self.storage, self.files, self.now, self.sleep, self.clock = storage, files, now, sleep, clock
+        self.emit, self.upper_leads = emit, set(upper_leads)
+        self.state = {}      # cycle -> {"leads": set, "failed": set}
+        self.attempts = {}
+        self.last_beat = {}
+        self.summary = {"staged": 0, "failed": 0, "cycles": []}
+
+    # --- state ------------------------------------------------------------------------------
+    def load(self, cycle):
+        if cycle not in self.state:
+            body = self.storage.get(stage.done_key(cycle))
+            record = json.loads(body.decode("utf-8")) if body else {}
+            self.state[cycle] = {"leads": set(record.get("leads", ())), "failed": set()}
+        return self.state[cycle]
+
+    def beat(self, cycle, complete=False):
+        record = self.state[cycle]
+        self.storage.put(stage.done_key(cycle), stage.state_body(cycle, record["leads"], record["failed"],
+                                                                  complete, self.now()),
+                         cache_control=stage.FRESH, content_type="application/json")
+        self.last_beat[cycle] = self.clock()
+
+    # --- one lead ---------------------------------------------------------------------------
+    def stage_lead(self, cycle, lead):
+        """Download, decode and upload one lead; NotReady when KMA has not published it."""
+        started = self.clock()
+        path = self.files.get(cycle, lead)
+        downloaded = self.clock()
+        size = os.path.getsize(path)
+        try:
+            previous = mg.previous_lead("ecmwf", cycle, lead)
+            fields = ecmwf_kma.decode(path, lead, previous, upper=lead in self.upper_leads, meteogram_upper=True)
+            blob = stage.pack(stage.crop(fields), cycle, lead)
+            self.storage.put(stage.lead_key("mg", cycle, lead), blob, cache_control=stage.IMMUTABLE,
+                             content_type="application/octet-stream", max_bytes=stage.MAX_BYTES)
+            chart = None
+            if stage.chart_lead(lead):
+                chart = self.stage_chart(path, cycle, lead)
+        finally:
+            os.unlink(path)
+        self.emit({"event": "ecmwf_ingest_lead", "cycle": cycle, "lead": lead, "bytes": size,
+                   "download_seconds": round(downloaded - started, 1),
+                   "process_seconds": round(self.clock() - downloaded, 1), "stage_bytes": len(blob),
+                   "chart": chart, "published_after_cycle_min": round((self.now() - parse(cycle)).total_seconds() / 60)})
+
+    def stage_chart(self, path, cycle, lead):
+        """The chart decode for the Korea diagnostics; a failure here never fails the lead."""
+        try:
+            from .. import apihub_ecmwf
+            fields = apihub_ecmwf.decode(path, "asia", cycle, lead)
+            blob = stage.pack(fields, cycle, lead)
+            self.storage.put(stage.lead_key("asia", cycle, lead), blob, cache_control=stage.IMMUTABLE,
+                             content_type="application/octet-stream", max_bytes=stage.MAX_BYTES)
+            return len(blob)
+        except Exception as error:
+            self.emit({"event": "ecmwf_ingest_chart_skipped", "cycle": cycle, "lead": lead,
+                       "error": type(error).__name__, "detail": str(error)[:160]})
+            return None
+
+    # --- loop -------------------------------------------------------------------------------
+    def pass_cycle(self, cycle, deadline):
+        """Stage every published lead of ``cycle`` in order; returns True when all are staged or given up."""
+        record = self.load(cycle)
+        for lead in mg.leads("ecmwf", cycle):
+            if lead in record["leads"] or lead in record["failed"]:
+                continue
+            if self.clock() >= deadline:
+                return False
+            try:
+                self.stage_lead(cycle, lead)
+            except base.NotReady:
+                if self.now() - parse(cycle) > timedelta(hours=GIVE_UP_HOURS):
+                    record["failed"].add(lead)
+                    self.emit({"event": "ecmwf_ingest_gave_up", "cycle": cycle, "lead": lead})
+                    continue
+                return False  # files are published in order: later leads are not out either
+            except (base.SourceDeferred, ecmwf_kma.KmaEcmwfError, ValueError, OSError, KeyError) as error:
+                count = self.attempts[cycle, lead] = self.attempts.get((cycle, lead), 0) + 1
+                self.emit({"event": "ecmwf_ingest_error", "cycle": cycle, "lead": lead, "attempt": count,
+                           "error": type(error).__name__, "detail": str(error)[:160]})
+                if count >= LEAD_ATTEMPTS:
+                    record["failed"].add(lead)
+                    self.summary["failed"] += 1
+                    self.beat(cycle)
+                continue
+            record["leads"].add(lead)
+            self.summary["staged"] += 1
+            self.beat(cycle)
+        return True
+
+    def run(self, deadline, order=None):
+        order = order or cycles(self.now())
+        self.cleanup()
+        for cycle in order:
+            self.load(cycle)
+        pending = [cycle for cycle in order if not self.done(cycle)]
+        while pending and self.clock() < deadline:
+            for cycle in list(pending):
+                if self.pass_cycle(cycle, deadline):
+                    self.beat(cycle, complete=True)
+                    pending.remove(cycle)
+                    self.emit({"event": "ecmwf_ingest_complete", "cycle": cycle,
+                               "leads": len(self.state[cycle]["leads"]), "failed": sorted(self.state[cycle]["failed"])})
+            if not pending or self.clock() >= deadline:
+                break
+            for cycle in pending:
+                if self.clock() - self.last_beat.get(cycle, -1e9) >= HEARTBEAT_SECONDS:
+                    self.beat(cycle)
+            self.sleep(POLL_SECONDS)
+        self.summary["cycles"] = [{"cycle": cycle, "leads": len(self.state[cycle]["leads"]),
+                                   "failed": len(self.state[cycle]["failed"])} for cycle in order]
+        self.emit({"event": "ecmwf_ingest_summary", **self.summary})
+        return self.summary
+
+    def done(self, cycle):
+        """All leads staged already (a previous run finished the cycle)."""
+        record = self.state[cycle]
+        return all(lead in record["leads"] for lead in mg.leads("ecmwf", cycle))
+
+    def cleanup(self):
+        """Delete staged cycles older than KEEP_HOURS (their done.json lists what to remove)."""
+        limit = self.now() - timedelta(hours=KEEP_HOURS)
+        day = limit.replace(hour=limit.hour // 12 * 12, minute=0, second=0, microsecond=0)
+        for step in range(4):
+            cycle = (day - timedelta(hours=12 * step)).strftime("%Y%m%d%H")
+            body = self.storage.get(stage.done_key(cycle))
+            if not body:
+                continue
+            try:
+                leads = json.loads(body.decode("utf-8")).get("leads", [])
+            except ValueError:
+                leads = []
+            for lead in leads:
+                for kind in ("mg", "asia"):
+                    self.storage.delete(stage.lead_key(kind, cycle, lead))
+            self.storage.delete(stage.done_key(cycle))
+            self.emit({"event": "ecmwf_ingest_expired", "cycle": cycle, "leads": len(leads)})

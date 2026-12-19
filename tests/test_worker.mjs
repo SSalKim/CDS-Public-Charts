@@ -327,7 +327,7 @@ test("health endpoint and retired manual URLs never call GitHub", async () => {
   const health = await dispatcher.fetch(new Request("https://worker.example/"), env);
   assert.equal(health.status, 200);
   const status=await health.json();
-  assert.equal(status.version, "20261219-obs-queue-v7");
+  assert.equal(status.version, "20261219-ecmwf-ingest-v8");
   assert.deepEqual(status.crons,{charts:"*/1 * * * *",vtg:"9,19,29,39,49,59 * * * *",meteogram:"4,14,24,34,44,54 * * * *"});
   for (const target of ["gdm", "gdm-check", "dmdw"]) {
     assert.equal((await dispatcher.fetch(new Request(`https://worker.example/?target=${target}`), env)).status, 410);
@@ -519,4 +519,34 @@ test("any unfinished verify run prevents a verify obs dispatch", async () => {
   assert.equal(result.reason, "A verify run is already active or waiting");
   assert.match(calls[0].url, /verify.yml\/runs/);
   assert(!calls.some(call => call.method === "POST"));
+});
+
+test("ecmwf ingest rides the meteogram trigger only in the APIHUB publication windows", async () => {
+  for (const [hour, minute, expected] of [[5, 24, ["meteogram.yml"]], [5, 34, ["meteogram.yml", "ecmwf_ingest.yml"]],
+    [8, 24, ["meteogram.yml", "ecmwf_ingest.yml"]], [8, 34, ["meteogram.yml"]],
+    [17, 44, ["meteogram.yml", "ecmwf_ingest.yml"]], [12, 4, ["meteogram.yml"]]]) {
+    const { dispatcher, calls } = fixture();
+    const pending = [];
+    dispatcher.scheduled({ cron: "4,14,24,34,44,54 * * * *", scheduledTime: Date.UTC(2026, 11, 19, hour, minute) },
+      env, { waitUntil: task => pending.push(task) });
+    await Promise.all(pending);
+    const posts = calls.filter(call => call.method === "POST");
+    assert.deepEqual(posts.map(post => post.url.match(/workflows\/([^/]+)\/dispatches$/)[1]), expected, `${hour}:${minute}`);
+    if (expected.length > 1) {
+      assert.deepEqual(JSON.parse(posts[1].body), { ref: "main", inputs: { dry_run: false, minutes: "55" } });
+    }
+  }
+});
+
+test("a waiting ecmwf ingest run prevents another and a running one gets one queued behind it", async () => {
+  let { dispatcher, calls } = fixture((url, options) => options.method === "POST" ? null
+    : Response.json({ workflow_runs: [{ id: 3, status: "queued", created_at: new Date().toISOString() }] }));
+  let result = await dispatcher.runTarget("ecmwf-ingest", env);
+  assert.equal(result.skipped, true);
+  assert.match(calls[0].url, /ecmwf_ingest.yml\/runs/);
+  ({ dispatcher, calls } = fixture((url, options) => options.method === "POST" ? null
+    : Response.json({ workflow_runs: [{ id: 4, status: "in_progress", created_at: new Date().toISOString() }] })));
+  result = await dispatcher.runTarget("ecmwf-ingest", env);
+  assert.equal(result.skipped, false);
+  assert.equal(result.behind_run_id, 4);
 });

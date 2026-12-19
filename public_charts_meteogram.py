@@ -3,6 +3,7 @@
   python public_charts_meteogram.py collect  [--models ecmwf,aifs,gfs,cmc] [--dry-run --out DIR]
   python public_charts_meteogram.py stations [--dry-run --out DIR]    (needs KMA_APIHUB_AUTH_KEY)
   python public_charts_meteogram.py dem      [--dry-run --out DIR]
+  python public_charts_meteogram.py ecmwf-ingest [--minutes 55]    (needs KMA_APIHUB_AUTH_KEY; stages APIHUB ECMWF files on R2)
   python public_charts_meteogram.py probe-kma-ecmwf                 (needs KMA_APIHUB_AUTH_KEY; prints only)
   python public_charts_meteogram.py probe-kma-kim                   (needs KMA_APIHUB_AUTH_KEY; prints only)
   python public_charts_meteogram.py watch-kma-ecmwf --minutes 200   (needs KMA_APIHUB_AUTH_KEY; times arrivals of today's 00/12Z run)
@@ -45,7 +46,7 @@ def run_collect(args, storage):
     unknown = set(models) - set(MODELS)
     if unknown:
         raise SystemExit(f"Unsupported meteogram models: {sorted(unknown)}")
-    job = collector.Collector(storage, source_factory=collector.http_source_factory(args.work),
+    job = collector.Collector(storage, source_factory=collector.http_source_factory(args.work, storage),
                               deadline=time.monotonic() + args.minutes * 60, workers=args.workers,
                               keep_days=int(float_env("METEOGRAM_KEEP_DAYS", collector.KEEP_DAYS)),
                               tie_m=float_env("METEOGRAM_TIE_M", grid.TIE_TOLERANCE_M), emit=emit,
@@ -90,6 +91,21 @@ def run_watch(args):
     return 0
 
 
+def run_ecmwf_ingest(args, storage):
+    """Download each 00/12Z APIHUB ECMWF file once as it appears and stage it on R2 (ecmwf_ingest)."""
+    from public_charts.meteogram import ecmwf_ingest, ecmwf_kma
+    from public_charts.verify.upper import leads as upper_leads
+    key = (os.environ.get("KMA_APIHUB_AUTH_KEY") or "").strip()
+    if not key:
+        raise SystemExit("KMA_APIHUB_AUTH_KEY is not set")
+    os.makedirs(args.work, exist_ok=True)
+    with requests.Session() as session:
+        files = ecmwf_kma.KmaEcmwfFiles(session, key, args.work)
+        job = ecmwf_ingest.Ingest(storage, files, emit=emit, upper_leads=upper_leads("ecmwf"))
+        summary = job.run(time.monotonic() + args.minutes * 60)
+    return 1 if summary["failed"] and not summary["staged"] else 0
+
+
 def run_dem(args, storage):
     with requests.Session() as session:
         blob, header = dem.build(dem.http_tile_reader(session))
@@ -111,7 +127,7 @@ def run_dem(args, storage):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("command", choices=("collect", "stations", "dem", "probe-kma-ecmwf", "probe-kma-kim", "watch-kma-ecmwf"))
+    parser.add_argument("command", choices=("collect", "stations", "dem", "probe-kma-ecmwf", "probe-kma-kim", "watch-kma-ecmwf", "ecmwf-ingest"))
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--out", default="meteogram-out")
     parser.add_argument("--work", default=os.environ.get("RUNNER_TEMP", "/tmp") + "/meteogram-work")
@@ -127,7 +143,8 @@ def main(argv=None):
     if args.command == "watch-kma-ecmwf":
         return run_watch(args)
     storage = storage_for(args)
-    return {"collect": run_collect, "stations": run_stations, "dem": run_dem}[args.command](args, storage)
+    return {"collect": run_collect, "stations": run_stations, "dem": run_dem,
+            "ecmwf-ingest": run_ecmwf_ingest}[args.command](args, storage)
 
 
 if __name__ == "__main__":

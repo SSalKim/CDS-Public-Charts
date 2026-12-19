@@ -477,7 +477,7 @@ class Collector:
                 self.emit({"event": "meteogram_expired", "model": model, "cycle": cycle})
 
 
-def http_source_factory(work):
+def http_source_factory(work, storage=None):
     """Each model cycle gets its own byte cache, removed when the cycle is done."""
     def factory(model, variant=None):
         if model == "kim":
@@ -497,7 +497,11 @@ def http_source_factory(work):
             session = requests.Session()
             from ..verify.upper import leads as upper_leads
             files = KmaEcmwfFiles(session, (os.environ.get("KMA_APIHUB_AUTH_KEY") or "").strip(), str(root))
-            source = KmaEcmwfSource(files, mg.MeteogramSource(model, base.HttpCache(root / "static"), "0p1"))
+            stage = None
+            if storage is not None and os.environ.get("ECMWF_STAGE") != "off":
+                from ..ecmwf_stage import StageReader
+                stage = StageReader(storage.get)
+            source = KmaEcmwfSource(files, mg.MeteogramSource(model, base.HttpCache(root / "static"), "0p1"), stage)
             source.upper_leads = set(upper_leads("ecmwf"))
 
             def cleanup():
