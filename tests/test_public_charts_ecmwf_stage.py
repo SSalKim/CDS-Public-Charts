@@ -128,6 +128,27 @@ class IngestTest(unittest.TestCase):
             self.assertTrue(state["complete"])
             self.assertEqual(sorted(job.state[CYCLE]["failed"]), [3, 4])
 
+    def test_quota_403_backs_off_and_never_marks_leads_failed(self):
+        now = datetime(2026, 12, 13, 19, 0, tzinfo=timezone.utc)
+
+        class Quota(FakeFiles):
+            def get(self, cycle, lead):
+                if lead >= 2:
+                    raise base.SourceDeferred("kma_ecmwf_http_403")
+                return super().get(cycle, lead)
+
+        with tempfile.TemporaryDirectory() as work, tempfile.TemporaryDirectory() as out:
+            storage = collector.LocalStorage(out)
+            events, waits = [], []
+            job = ecmwf_ingest.Ingest(storage, Quota(work), now=lambda: now, sleep=waits.append, emit=events.append)
+            job.run(deadline=job.clock() + 0.3, order=[CYCLE])
+            self.assertEqual(sorted(job.state[CYCLE]["leads"]), [0, 1])
+            self.assertEqual(job.state[CYCLE]["failed"], set())
+            self.assertFalse(json.loads(storage.get(stage.done_key(CYCLE)))["complete"])
+            self.assertEqual(waits[0], 60.0)
+            self.assertEqual(max(waits), 300.0)
+            self.assertTrue(any(event["event"] == "ecmwf_ingest_deferred" for event in events))
+
     def test_cleanup_removes_old_cycles_only(self):
         now = datetime(2026, 12, 15, 6, 0, tzinfo=timezone.utc)
         with tempfile.TemporaryDirectory() as out, tempfile.TemporaryDirectory() as work:
