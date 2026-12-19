@@ -19,7 +19,7 @@ starting at the previous lead wins, else the shortest; GRIB step ranges give the
 
 The key never reaches a log: no raise_for_status, and request errors are re-raised without the URL.
 """
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import os
 import tempfile
 import threading
@@ -46,6 +46,15 @@ ATTEMPTS = 3
 STATIC_LOOKBACK_CYCLES = 5
 
 
+QUOTA_RESET_HOUR_UTC = 15  # 00:00 KST: the APIHUB daily quota (50 GB) resets (user, 12-19)
+
+
+def next_quota_reset(now):
+    """The next 00:00 KST (plus a minute) after ``now``."""
+    reset = now.astimezone(timezone.utc).replace(hour=QUOTA_RESET_HOUR_UTC, minute=1, second=0, microsecond=0)
+    return reset if reset > now else reset + timedelta(days=1)
+
+
 class KmaEcmwfError(RuntimeError):
     """A request or decode failed; the message never holds the request URL."""
 
@@ -63,10 +72,17 @@ class KmaEcmwfFiles:
         self.session, self.auth_key, self.work = session, auth_key, work
         self.sleep = sleep or time.sleep
         self.bytes = self.requests = 0
+        # After an HTTP 403 (daily quota spent) no request is sent until the reset instead of one a minute.
+        self.blocked_until = None
+        self.now = lambda: datetime.now(timezone.utc)
 
     def get(self, cycle, lead):
         if not self.auth_key:
             raise KmaEcmwfError("KMA_APIHUB_AUTH_KEY is not set")
+        if self.blocked_until is not None:
+            if self.now() < self.blocked_until:
+                raise base.SourceDeferred("kma_ecmwf_quota_wait")
+            self.blocked_until = None
         params = {"file": file_path(cycle, lead), "authKey": self.auth_key}
         handle, target = tempfile.mkstemp(suffix=".gb1", dir=self.work)
         os.close(handle)
@@ -95,6 +111,7 @@ class KmaEcmwfFiles:
                     if status == 403:
                         # The daily APIHUB quota (50 GB, 12-19) answers 403 until it resets: not a
                         # lead failure, so callers wait instead of giving the lead up.
+                        self.blocked_until = next_quota_reset(self.now())
                         raise base.SourceDeferred("kma_ecmwf_http_403")
                     if status != 200:
                         raise KmaEcmwfError(f"KMA ECMWF HTTP {status}")
