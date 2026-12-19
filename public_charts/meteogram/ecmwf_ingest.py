@@ -124,6 +124,9 @@ class Ingest:
                 # longer each time, so a spent quota costs a few tiny requests instead of every lead.
                 self.delay = BACKOFF_SECONDS[min(self.deferrals, len(BACKOFF_SECONDS) - 1)]
                 self.deferrals += 1
+                until = getattr(self.files, "blocked_until", None)
+                if until is not None:   # quota spent: nothing to ask before the reset
+                    self.delay = max(self.delay, (until - self.now()).total_seconds())
                 self.emit({"event": "ecmwf_ingest_deferred", "cycle": cycle, "lead": lead,
                            "reason": str(getattr(error, "reason", error))[:80], "wait_seconds": self.delay})
                 return False
@@ -167,7 +170,7 @@ class Ingest:
             for cycle in pending:
                 if self.clock() - self.last_beat.get(cycle, -1e9) >= HEARTBEAT_SECONDS:
                     self.beat(cycle)
-            self.sleep(self.delay)
+            self.sleep(max(0.0, min(self.delay, deadline - self.clock())))
         self.summary["cycles"] = [{"cycle": cycle, "leads": len(self.state[cycle]["leads"]),
                                    "failed": len(self.state[cycle]["failed"])} for cycle in order]
         self.emit({"event": "ecmwf_ingest_summary", **self.summary})

@@ -139,15 +139,54 @@ class IngestTest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as work, tempfile.TemporaryDirectory() as out:
             storage = collector.LocalStorage(out)
-            events, waits = [], []
-            job = ecmwf_ingest.Ingest(storage, Quota(work), now=lambda: now, sleep=waits.append, emit=events.append)
-            job.run(deadline=job.clock() + 0.3, order=[CYCLE])
+            events, waits, tick = [], [], [0.0]
+
+            def sleep(seconds):
+                waits.append(seconds)
+                tick[0] += seconds
+            job = ecmwf_ingest.Ingest(storage, Quota(work), now=lambda: now, sleep=sleep, emit=events.append,
+                                      clock=lambda: tick[0])
+            job.run(deadline=1500.0, order=[CYCLE])
             self.assertEqual(sorted(job.state[CYCLE]["leads"]), [0, 1])
             self.assertEqual(job.state[CYCLE]["failed"], set())
             self.assertFalse(json.loads(storage.get(stage.done_key(CYCLE)))["complete"])
             self.assertEqual(waits[0], 60.0)
             self.assertEqual(max(waits), 300.0)
             self.assertTrue(any(event["event"] == "ecmwf_ingest_deferred" for event in events))
+
+    def test_quota_wait_until_midnight_kst_sends_no_requests(self):
+        from public_charts.meteogram.ecmwf_kma import KmaEcmwfFiles, next_quota_reset
+        now = datetime(2026, 12, 19, 7, 55, tzinfo=timezone.utc)
+        self.assertEqual(next_quota_reset(now), datetime(2026, 12, 19, 15, 1, tzinfo=timezone.utc))
+        self.assertEqual(next_quota_reset(datetime(2026, 12, 19, 15, 30, tzinfo=timezone.utc)),
+                         datetime(2026, 12, 20, 15, 1, tzinfo=timezone.utc))
+
+        class Response:
+            status_code = 403
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        class Session:
+            calls = 0
+
+            def get(self, *args, **kwargs):
+                Session.calls += 1
+                return Response()
+
+        files = KmaEcmwfFiles(Session(), "KEY", tempfile.gettempdir(), sleep=lambda s: None)
+        files.now = lambda: now
+        for _ in range(3):
+            with self.assertRaises(base.SourceDeferred):
+                files.get(CYCLE, 3)
+        self.assertEqual(Session.calls, 1)             # one probe, then silence until the reset
+        files.now = lambda: datetime(2026, 12, 19, 15, 2, tzinfo=timezone.utc)
+        with self.assertRaises(base.SourceDeferred):
+            files.get(CYCLE, 3)
+        self.assertEqual(Session.calls, 2)
 
     def test_cleanup_removes_old_cycles_only(self):
         now = datetime(2026, 12, 15, 6, 0, tzinfo=timezone.utc)
