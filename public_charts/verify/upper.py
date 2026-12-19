@@ -21,7 +21,7 @@ import struct
 
 import numpy as np
 
-from .. import sources as base
+from .. import apihub_aux, sources as base
 from ..meteogram.grid import box_slices, quantize, dequantize
 
 MAGIC = b"CDSVUPR1"
@@ -251,7 +251,7 @@ class UpperSource:
             import requests
             from ..meteogram.kim_api import KimApi
             self._session = requests.Session()
-            self._kim = KimApi(self._session, (os.environ.get("KMA_APIHUB_AUTH_KEY") or "").strip())
+            self._kim = KimApi(self._session, apihub_aux.small_key())
             self._kim_names = {}
             previous = getattr(self, "cleanup", None)
 

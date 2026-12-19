@@ -28,7 +28,7 @@ import threading
 import numpy as np
 import requests
 
-from .. import sources as base
+from .. import apihub_aux, sources as base
 
 BASE = "https://apihub-pub.kma.go.kr/api/typ06/url/nwp_nc_vars_down.php"
 # One grid row/column beyond the meteogram box on every side (box_slices keeps those).
@@ -72,7 +72,7 @@ class KimApi:
         for attempt in range(ATTEMPTS):
             last = attempt == ATTEMPTS - 1
             try:
-                response = self.session.get(BASE, params=params, timeout=(10, 40))
+                response = self.session.get(apihub_aux.rehost(BASE, self.auth_key), params=params, timeout=(10, 40))
             except requests.RequestException as error:
                 if last:
                     raise base.SourceDeferred(f"kim_api_{type(error).__name__}") from None

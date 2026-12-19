@@ -16,7 +16,7 @@ import time
 
 import requests
 
-from public_charts import r2
+from public_charts import apihub_aux, r2
 from public_charts.meteogram import collector
 from public_charts.verify import job, probe, scores, upper
 
@@ -35,7 +35,7 @@ def main(argv=None):
     parser.add_argument("--out", default="verify-out")
     parser.add_argument("--work", default=os.environ.get("RUNNER_TEMP", "/tmp") + "/verify-work")
     args = parser.parse_args(argv)
-    key = (os.environ.get("KMA_APIHUB_AUTH_KEY") or "").strip()
+    key = apihub_aux.small_key()
     if args.command.startswith("probe-"):
         if not key:
             raise SystemExit("KMA_APIHUB_AUTH_KEY is not set")
