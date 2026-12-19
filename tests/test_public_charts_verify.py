@@ -86,6 +86,25 @@ class AsosTest(unittest.TestCase):
         self.assertEqual(lookup[datetime(2026, 12, 18, 3, tzinfo=UTC), 108]["ta"], 3.5)
 
 
+    def test_day_fetch_gives_up_after_consecutive_failures(self):
+        import requests
+
+        class Session:
+            calls = 0
+
+            def get(self, url, params, timeout):
+                Session.calls += 1
+                raise requests.ConnectTimeout("no route")
+
+        events = []
+        record = obs.asos_day(Session(), "SECRET", "20261218", emit=events.append, sleep=lambda _: None)
+        self.assertEqual(Session.calls, obs.ASOS_GIVE_UP_AFTER * obs.ATTEMPTS)
+        self.assertEqual(record["failed_hours"], list(range(24)))
+        self.assertEqual(record["hours"], {})
+        self.assertIn("verify_obs_gave_up", [event["event"] for event in events])
+        self.assertNotIn("SECRET", json.dumps(events))
+
+
 class SondeTest(unittest.TestCase):
     def test_raw_ascent_interpolates_standard_levels_and_stops_at_descent(self):
         ascents = obs.parse_sonde_raw(SONDE_TEXT)
