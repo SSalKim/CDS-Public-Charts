@@ -544,6 +544,59 @@ class CollectorTest(unittest.TestCase):
         self.assertEqual(entry["estimated"], ["td2m"])
         self.assertEqual(grid.GridSeries.decode(self.storage.get(entry["grid"])).meta["estimated"], ["td2m"])
 
+    def test_poll_waits_for_new_leads_within_the_budget_and_saves_the_index_each_time(self):
+        clock, ready = [0.0], [5]
+
+        class Growing(FakeSource):
+            def lead(self, cycle, lead):
+                self.ready_until = ready[0]
+                return super().lead(cycle, lead)
+
+        def sleep(seconds):
+            clock[0] += seconds
+            ready[0] += 6  # files keep arriving while the run waits
+
+        saved = []
+        put = self.storage.put
+
+        def spy(key, *args, **kwargs):
+            if key == collector.INDEX_KEY:
+                saved.append(json.loads(args[0])["models"]["gfs"]["cycles"]["2026121300"]["last_lead"])
+            return put(key, *args, **kwargs)
+        self.storage.put = spy
+        job = collector.Collector(self.storage, source_factory=lambda model: Growing(model, 5), now=self.now,
+                                  emit=self.events.append, clock=lambda: clock[0], deadline=200.0,
+                                  poll_seconds=60, sleep=sleep)
+        index = job.run(["gfs"])
+        self.assertEqual(index["models"]["gfs"]["cycles"]["2026121300"]["last_lead"], 23)
+        # Saved after every cycle that published (older gfs cycles grow too), then once at the end.
+        self.assertEqual([value for i, value in enumerate(saved) if i == 0 or saved[i - 1] != value], [5, 11, 17, 23])
+        # A pass that adds leads goes again at once; an empty one sleeps; the fourth sleep would cross 200 s.
+        self.assertEqual(job.summary["passes"], 8)
+
+    def test_the_index_is_saved_when_a_pass_raises_and_old_grids_go_after_it(self):
+        self.run_once(9)
+        old = collector.load_json(self.storage, collector.INDEX_KEY)["models"]["gfs"]["cycles"]["2026121300"]["grid"]
+        order = []
+        put, delete = self.storage.put, self.storage.delete
+        self.storage.put = lambda key, *a, **k: (order.append(("put", key)), put(key, *a, **k))[1]
+        self.storage.delete = lambda key: (order.append(("delete", key)), delete(key))[1]
+        job = collector.Collector(self.storage, source_factory=lambda model: FakeSource(model, 30), now=self.now,
+                                  emit=self.events.append)
+        publish = job.publish
+
+        def publish_then_fail(*args, **kwargs):
+            publish(*args, **kwargs)
+            if args[2].model == "aifs":
+                raise AttributeError("bug after the upload")
+        job.publish = publish_then_fail
+        with self.assertRaises(AttributeError):
+            job.run(["gfs", "aifs"])
+        index = collector.load_json(self.storage, collector.INDEX_KEY)
+        self.assertEqual(index["models"]["gfs"]["cycles"]["2026121300"]["last_lead"], 30)
+        self.assertIn("2026121300", index["models"]["aifs"]["cycles"])
+        self.assertLess(order.index(("put", collector.INDEX_KEY)), order.index(("delete", old)))
+
     def test_deadline_stops_before_fetching(self):
         index, job, _ = self.run_once(360, deadline=0, clock=lambda: 1)
         self.assertEqual(index["models"], {})

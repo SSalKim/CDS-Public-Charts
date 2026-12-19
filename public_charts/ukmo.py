@@ -2,6 +2,7 @@
 from datetime import datetime,timedelta,timezone
 import gc
 import hashlib
+import io
 import json
 from pathlib import Path
 import time
@@ -79,8 +80,11 @@ def diagnostic_ends(start,end):
 
 
 class NativeReader:
-    def __init__(self,root,cycle,*,deadline=None,fallback=None,bounds=BOUNDS):
+    def __init__(self,root,cycle,*,deadline=None,fallback=None,bounds=BOUNDS,whole_file=False):
         self.root,self.cycle=Path(root),cycle
+        # whole_file: one GET of the ~7-8 MB file instead of h5py's ~16-30 ranged reads, which are
+        # round-trip bound and serialised by h5py's global lock (meteogram, 12-19: ~3 s vs ~1 s).
+        self.whole_file=whole_file
         self.deadline=deadline
         self.fallback=Path(fallback) if fallback is not None else None
         self.bounds=tuple(bounds)
@@ -196,12 +200,15 @@ class NativeReader:
         with Session() as session:
             session.headers["User-Agent"]="CDS-UKMO-regional/1.0"
             block_size=262144 if self.bounds==BOUNDS else 1048576
-            fs=HTTPFileSystem(block_size=block_size)
-            fs.session,fs.js=session,False
-            try:
-                handle=fs.open(url,"rb",block_size=block_size)
-            except FileNotFoundError as error:
-                raise source_open_error(error) from None
+            if self.whole_file:
+                handle=io.BytesIO(session.get(url).content)
+            else:
+                fs=HTTPFileSystem(block_size=block_size)
+                fs.session,fs.js=session,False
+                try:
+                    handle=fs.open(url,"rb",block_size=block_size)
+                except FileNotFoundError as error:
+                    raise source_open_error(error) from None
             with handle as stream,h5py.File(stream,"r") as data:
                 if (int(data["forecast_period"][()])!=hour*3600 or int(data["forecast_reference_time"][()])!=int(run.timestamp())
                         or int(data["time"][()])!=int((run+timedelta(hours=hour)).timestamp())):

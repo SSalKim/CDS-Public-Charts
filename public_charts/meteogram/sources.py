@@ -575,7 +575,9 @@ class MeteogramSource:
     def ukmo_field(self, cycle, hour, token, unit, *, duration=None):
         if self.reader is None or self.reader.cycle != cycle:
             from ..ukmo import NativeReader
-            self.reader = NativeReader(self.client.root / "ukmo-native", cycle)
+            # Whole ~7-8 MB files: ~1 s each and parallel across leads, against ~3 s of ranged reads
+            # that h5py's global lock serialises (12-19).
+            self.reader = NativeReader(self.client.root / "ukmo-native", cycle, whole_file=True)
         arrays, _ = self.reader.field(hour, token, unit=unit, duration=duration)
         return base.Decoded(arrays["value"], arrays["latitude"], arrays["longitude"], {})
 
