@@ -1,0 +1,163 @@
+from datetime import datetime, timedelta, timezone
+import json
+import os
+import tempfile
+import unittest
+from unittest import mock
+
+import numpy as np
+
+from public_charts import apihub_ecmwf, ecmwf_stage as stage
+from public_charts import sources as base
+from public_charts.meteogram import collector, ecmwf_ingest, ecmwf_kma, sources as mg
+from test_public_charts_meteogram import KmaEcmwfTest, kma_ecmwf_file
+
+CYCLE = "2026121312"
+
+
+def decoded(value, shape=(5, 6)):
+    lat, lon = np.linspace(31.0, 41.0, shape[0]), np.linspace(122.0, 134.5, shape[1])
+    return base.Decoded(np.full(shape, value, dtype=np.float32), lat, lon, {"startStep": np.int64(3)})
+
+
+class FakeFiles:
+    def __init__(self, work, ready_until=360):
+        self.work, self.ready_until, self.calls = work, ready_until, []
+
+    def get(self, cycle, lead):
+        self.calls.append(lead)
+        if lead > self.ready_until:
+            raise base.NotReady("not yet")
+        path = f"{self.work}/{lead}.gb1"
+        kma_ecmwf_file(path, lead)
+        return path
+
+
+class StageFormatTest(unittest.TestCase):
+    def test_pack_round_trip_and_crop(self):
+        wide = base.Decoded(np.arange(21 * 31, dtype=np.float64).reshape(21, 31), np.linspace(30, 42, 21),
+                            np.linspace(120, 136, 31), {"startStep": np.int64(90)})
+        cut = stage.crop({"t": wide})["t"]
+        self.assertEqual(cut.values.dtype, np.float32)
+        self.assertGreaterEqual(cut.latitude.min(), 31.0 - 1e-6)
+        self.assertLessEqual(cut.longitude.max(), 134.5 + 1e-6)
+        back = stage.unpack(stage.pack({"t": cut}, CYCLE, 93), CYCLE, 93)["t"]
+        np.testing.assert_array_equal(back.values, cut.values)
+        np.testing.assert_array_equal(back.latitude, cut.latitude)
+        self.assertEqual(back.metadata, {"startStep": 90})
+        with self.assertRaises(ValueError):
+            stage.unpack(stage.pack({"t": cut}, CYCLE, 93), CYCLE, 96)
+
+    def test_reader_waits_only_while_the_ingest_is_alive(self):
+        now = datetime(2026, 12, 13, 20, 0, tzinfo=timezone.utc)
+        objects = {}
+        reader = stage.StageReader(objects.get, clock=lambda: now.timestamp(), state_ttl=0)
+        self.assertIsNone(reader.fields("mg", CYCLE, 3))          # no state: download yourself
+        objects[stage.done_key(CYCLE)] = stage.state_body(CYCLE, [0], [], False, now - timedelta(seconds=60))
+        with self.assertRaises(base.NotReady):                    # alive and not staged yet: wait
+            reader.fields("mg", CYCLE, 3)
+        objects[stage.done_key(CYCLE)] = stage.state_body(CYCLE, [0], [3], False, now - timedelta(seconds=60))
+        self.assertIsNone(reader.fields("mg", CYCLE, 3))          # the ingest gave up on it
+        objects[stage.done_key(CYCLE)] = stage.state_body(CYCLE, [0], [], False, now - timedelta(seconds=900))
+        self.assertIsNone(reader.fields("mg", CYCLE, 3))          # heartbeat is stale: ingest is dead
+        objects[stage.done_key(CYCLE)] = stage.state_body(CYCLE, [0], [], True, now)
+        self.assertIsNone(reader.fields("mg", CYCLE, 3))          # complete: leftovers are not coming
+        objects[stage.lead_key("mg", CYCLE, 3)] = stage.pack({"t": decoded(1.0)}, CYCLE, 3)
+        self.assertEqual(float(reader.fields("mg", CYCLE, 3)["t"].values[0, 0]), 1.0)
+        objects[stage.lead_key("mg", CYCLE, 6)] = b"corrupt"
+        self.assertIsNone(reader.fields("mg", CYCLE, 6))
+
+    def test_chart_leads(self):
+        self.assertEqual([lead for lead in (90, 96, 99, 102, 150, 252, 253) if stage.chart_lead(lead)],
+                         [96, 102, 150, 252])
+
+
+class IngestTest(unittest.TestCase):
+    def run_ingest(self, work, storage, ready_until, now, upper=()):
+        files = FakeFiles(work, ready_until)
+        events = []
+        job = ecmwf_ingest.Ingest(storage, files, now=lambda: now, sleep=lambda s: None, emit=events.append,
+                                  upper_leads=upper)
+        return job, files, events
+
+    def test_stages_in_order_then_consumers_skip_the_download(self):
+        now = datetime(2026, 12, 13, 19, 0, tzinfo=timezone.utc)
+        with tempfile.TemporaryDirectory() as work, tempfile.TemporaryDirectory() as out:
+            storage = collector.LocalStorage(out)
+            job, files, events = self.run_ingest(work, storage, 6, now, upper=(6,))
+            summary = job.run(deadline=job.clock() + 0.3, order=[CYCLE])
+            self.assertEqual(summary["staged"], 7)
+            self.assertEqual(files.calls[:8], [0, 1, 2, 3, 4, 5, 6, 7])  # strictly in order, stops at the gap
+            state = json.loads(storage.get(stage.done_key(CYCLE)))
+            self.assertEqual(state["leads"], [0, 1, 2, 3, 4, 5, 6])
+            self.assertFalse(state["complete"])
+            lead_events = [event for event in events if event["event"] == "ecmwf_ingest_lead"]
+            self.assertEqual(len(lead_events), 7)
+            self.assertIn("download_seconds", lead_events[0])
+            # A consumer with the stage reads every staged lead without downloading and gets the direct result.
+            direct_files = FakeFiles(work, 96)
+            with mock.patch.object(KmaEcmwfTest.Static, "static", KmaEcmwfTest.Static.static):
+                direct = ecmwf_kma.KmaEcmwfSource(direct_files, KmaEcmwfTest.Static({CYCLE}))
+                staged_files = FakeFiles(work, -1)  # any download attempt raises NotReady
+                staged = ecmwf_kma.KmaEcmwfSource(staged_files, KmaEcmwfTest.Static({CYCLE}),
+                                                  stage.StageReader(storage.get, state_ttl=0))
+                direct.upper_leads = staged.upper_leads = {6}
+                for lead in (0, 3, 6):
+                    a, b = direct.lead(CYCLE, lead), staged.lead(CYCLE, lead)
+                    self.assertEqual(a.keys(), b.keys())
+                    for key in a:
+                        np.testing.assert_allclose(a[key], b[key], atol=1e-3, err_msg=f"{lead} {key}")
+                self.assertEqual(staged_files.calls, [])
+                self.assertEqual(sorted(staged.upper), sorted(direct.upper))
+
+    def test_failed_lead_is_marked_and_given_up_after_the_deadline_hours(self):
+        late = datetime(2026, 12, 13, 12, 0, tzinfo=timezone.utc) + timedelta(hours=10)
+        with tempfile.TemporaryDirectory() as work, tempfile.TemporaryDirectory() as out:
+            storage = collector.LocalStorage(out)
+            job, files, events = self.run_ingest(work, storage, 2, late)
+            with mock.patch.object(mg, "leads", lambda model, cycle: [0, 1, 2, 3, 4]):
+                job.run(deadline=job.clock() + 5, order=[CYCLE])
+            state = json.loads(storage.get(stage.done_key(CYCLE)))
+            self.assertEqual(state["leads"], [0, 1, 2])
+            self.assertTrue(state["complete"])
+            self.assertEqual(sorted(job.state[CYCLE]["failed"]), [3, 4])
+
+    def test_cleanup_removes_old_cycles_only(self):
+        now = datetime(2026, 12, 15, 6, 0, tzinfo=timezone.utc)
+        with tempfile.TemporaryDirectory() as out, tempfile.TemporaryDirectory() as work:
+            storage = collector.LocalStorage(out)
+            for cycle in ("2026121300", "2026121412"):
+                storage.put(stage.done_key(cycle), stage.state_body(cycle, [0], [], True), cache_control="x",
+                            content_type="application/json")
+                storage.put(stage.lead_key("mg", cycle, 0), b"x", cache_control="x", content_type="application/octet-stream")
+            job, _, _ = self.run_ingest(work, storage, 0, now)
+            job.cleanup()
+            self.assertIsNone(storage.get(stage.done_key("2026121300")))
+            self.assertIsNone(storage.get(stage.lead_key("mg", "2026121300", 0)))
+            self.assertIsNotNone(storage.get(stage.done_key("2026121412")))
+
+    def test_cycles_window(self):
+        now = datetime(2026, 12, 19, 5, 40, tzinfo=timezone.utc)
+        self.assertEqual(ecmwf_ingest.cycles(now), ["2026121900", "2026121812"])
+        self.assertEqual(ecmwf_ingest.cycles(datetime(2026, 12, 19, 18, 0, tzinfo=timezone.utc)), ["2026121912", "2026121900"])
+        self.assertEqual(ecmwf_ingest.cycles(datetime(2026, 12, 19, 4, 0, tzinfo=timezone.utc)), ["2026121812"])
+
+
+class ChartStageTest(unittest.TestCase):
+    def test_files_use_the_staged_asia_fields_and_wait_for_a_live_ingest(self):
+        now = datetime.now(timezone.utc)
+        fields = {"temperature_850": decoded(280.0)}
+        objects = {stage.lead_key("asia", CYCLE, 102): stage.pack(fields, CYCLE, 102)}
+        with tempfile.TemporaryDirectory() as root:
+            client = mock.Mock(root=root, hits=0, deadline=None)
+            client._stage_reader = stage.StageReader(objects.get, state_ttl=0)
+            files = apihub_ecmwf.Files(client)
+            with mock.patch.object(files, "_download", side_effect=AssertionError("downloaded")):
+                got = files.fields("asia", CYCLE, 102)
+                self.assertEqual(float(got["temperature_850"].values[0, 0]), 280.0)
+                self.assertEqual(files.fields("asia", CYCLE, 102).keys(), got.keys())  # now cached on disk
+                objects[stage.done_key(CYCLE)] = stage.state_body(CYCLE, [102], [], False, now)
+                with self.assertRaises(base.NotReady):
+                    files.fields("asia", CYCLE, 108)
+                with self.assertRaises(AssertionError):   # not a chart lead: never waits on the stage
+                    files.fields("asia", CYCLE, 101)

@@ -2,7 +2,7 @@ const GITHUB_API = "https://api.github.com";
 const OWNER = "SSalKim";
 const REF = "main";
 const USER_AGENT = "cds-cloudflare-scheduler";
-const SCHEDULER_VERSION = "20261219-obs-queue-v7";
+const SCHEDULER_VERSION = "20261219-ecmwf-ingest-v8";
 const ACTIVE_STATUSES = ["in_progress", "queued", "waiting", "pending", "requested"];
 // Once the production run has been going this long, one more run is dispatched to wait behind
 // it in the workflow's concurrency group, so GitHub starts it as soon as the slot frees instead
@@ -57,9 +57,25 @@ const TARGETS = {
     repo: "CDS-Public-Charts",
     workflow: "verify.yml",
     inputs: { command: "obs", dry_run: false }
+  },
+  "ecmwf-ingest": {
+    repo: "CDS-Public-Charts",
+    workflow: "ecmwf_ingest.yml",
+    inputs: { dry_run: false, minutes: "55" }
   }
 };
 const VERIFY_OBS_MINUTE = 14;
+// ECMWF ingest (ecmwf_ingest.yml, 12-19): one downloader of the KMA APIHUB 00/12Z gb1 files, staged on R2
+// for the Meteogram collector and the charts. KMA publishes a cycle's files from ~5.8 h to ~7.6 h after
+// 00/12Z, so it rides the meteogram trigger only from 05:30 to 08:30 and from 17:30 to 20:30 UTC. Runs stay
+// up to 55 minutes; like meteogram, one more is queued behind a running one.
+const INGEST_WINDOWS_MIN = [[5 * 60 + 30, 8 * 60 + 30], [17 * 60 + 30, 20 * 60 + 30]];
+export function inIngestWindow(scheduledTime) {
+  if (!Number.isFinite(scheduledTime)) return false;
+  const at = new Date(scheduledTime);
+  const minute = at.getUTCHours() * 60 + at.getUTCMinutes();
+  return INGEST_WINDOWS_MIN.some(([from, to]) => minute >= from && minute < to);
+}
 const CRONS = {
   charts: "*/1 * * * *",
   vtg: "9,19,29,39,49,59 * * * *",
@@ -174,7 +190,7 @@ export function createDispatcher(fetcher = fetch, now = () => Date.now()) {
         }
       }
     }
-    if (target === "meteogram" || target === "verify-obs") {
+    if (target === "meteogram" || target === "verify-obs" || target === "ecmwf-ingest") {
       const recent = await githubRequest(`${base}/runs?per_page=10`, env.GITHUB_TOKEN);
       if (!recent.ok || !Array.isArray(recent.data?.workflow_runs)) {
         return { ok: false, target, skipped: true, status: recent.status,
@@ -193,7 +209,7 @@ export function createDispatcher(fetcher = fetch, now = () => Date.now()) {
           !(now() - Date.parse(run.created_at ?? "") >= STALE_UNSTARTED_MS));
         if (waiting) {
           return { ok: true, target, skipped: true, run_id: waiting.id, run_status: waiting.status,
-            reason: "The next meteogram run is already waiting" };
+            reason: `The next ${target} run is already waiting` };
         }
         handoff = runs.find(run => run.status === "in_progress") ?? null;
       }
@@ -227,11 +243,12 @@ export function createDispatcher(fetcher = fetch, now = () => Date.now()) {
     }
     if (!target && request.method === "GET") {
       return Response.json({ ok: true, service: USER_AGENT, version: SCHEDULER_VERSION, crons: CRONS,
-        allowedTargets: ["vtg", "cds", "charts", "meteogram", "verify-obs", "both", "all"] });
+        allowedTargets: ["vtg", "cds", "charts", "meteogram", "verify-obs", "ecmwf-ingest", "both", "all"] });
     }
     const targets = target === "all" || target === "both" ? ["vtg", "charts"]
       : target === "cds" || target === "vtg" ? ["vtg"] : target === "charts" ? ["charts"]
-      : target === "meteogram" ? ["meteogram"] : target === "verify-obs" ? ["verify-obs"] : [];
+      : target === "meteogram" ? ["meteogram"] : target === "verify-obs" ? ["verify-obs"]
+      : target === "ecmwf-ingest" ? ["ecmwf-ingest"] : [];
     if (!targets.length) return Response.json({ ok: false, reason: "Unknown target" }, { status: 400 });
     if (request.method !== "POST") {
       return Response.json({ ok: false, reason: "Manual dispatch requires authenticated POST" },
@@ -264,6 +281,7 @@ export function createDispatcher(fetcher = fetch, now = () => Date.now()) {
     // Cloudflare always passes scheduledTime; without it (tests, odd callers) no verify dispatch.
     const minute = Number.isFinite(event.scheduledTime) ? new Date(event.scheduledTime).getUTCMinutes() : null;
     if (target === "meteogram" && minute === VERIFY_OBS_MINUTE) items.push("verify-obs");
+    if (target === "meteogram" && inIngestWindow(event.scheduledTime)) items.push("ecmwf-ingest");
     for (const item of items) {
       ctx.waitUntil(runTarget(item, env).then(result => {
         console.log(JSON.stringify({ event: "scheduler_result", version: SCHEDULER_VERSION, cron: event.cron, ...result }));

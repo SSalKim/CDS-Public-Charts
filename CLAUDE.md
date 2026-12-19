@@ -11,6 +11,7 @@
 - **Meteogram**: `meteogram.yml`(GitHub 호스팅, 수동 dispatch, `dry_run` 기본 true, 명령 collect/stations/dem/probe-kma-ecmwf/probe-kma-kim)이 R2 `meteogram/`에 쓴다. 생산 런과 분리되어 있다. 결정 사항은 8장.
 - **검증**: `verify.yml`(GitHub 호스팅, 하루 4번 cron `35 2,8,14,20 * * *` 실제 실행 + 매시 관측만(`obs`, Meteogram OBS용) + 수동 dispatch는 `dry_run` 기본 true, 명령 run/obs/probe-kma-obs/probe-kma-kim-upper)이 R2 `verify/`에 쓴다. 지상 예보는 Meteogram 지점 묶음을 그대로 쓴다. 뷰어는 CDS `verify.html`. 결정 사항은 9장.
   - 매시 관측은 GitHub cron `10 * * * *`만으로는 자주 빠져서(12-19 밤 8번 중 2번만 실행, OBS가 10KST에 멈춤) Worker가 meteogram 트리거의 14분 틱에 `verify.yml`을 `command: obs`로 dispatch한다(대상 `verify-obs`, 미완료 verify 런이 있으면 건너뜀, Cron Trigger 추가 없음). GitHub cron은 예비로 남긴다.
+- **ECMWF 수신기**: `ecmwf_ingest.yml`(GitHub 호스팅, 수동 dispatch, `dry_run` 기본 true, 55분 상주)이 기상청 APIHUB 00/12Z asia gb1을 **한 번에 하나씩** 올라오는 즉시 받아 R2 `stage/ecmwf/`에 올린다. Meteogram collect와 일기도(asia 한반도 진단)가 이를 먼저 읽고, 없으면 직접 받는다. 결정 사항은 8장.
 - **현재 운영 변수**: R2_IMAGES/STATE=only, R2_MODE=required, WORKERS=4, HOSTED_HELPER=true, 보조 모델 `aifs,ukmo,gfs,cmc,aigfs`, 노트북 헬퍼(DUAL_COMPUTE)=false.
 
 ## 2. 소통 규칙
@@ -101,6 +102,8 @@
    - 첫 며칠 동안 런 로그의 `verify_summary`(upper_leads, scored, errors)와 런 시간(25분 예산)을 본다. ICON은 상층 필드당 약 45초, CMC 미러는 GitHub 러너에서 ConnectTimeout이 난 적이 있다.
    - 결과가 쌓이면 뷰어 `verify.html`에서 확인하고, 고도차 제외 기준(`VERIFY_MAX_DZ_M`, 기본 300 m)을 조정할지 본다.
 
+9. **ECMWF 수신기 배포·확인 (12-19)**: Worker `20261219-ecmwf-ingest-v8`(앞의 `obs-queue-v7` 내용 포함, 1번과 합쳐 한 번만 붙여 넣는다)를 배포한다. 배포 전에는 수신기가 자동으로 돌지 않고 직접 읽기로 동작한다. 첫 사이클에서 `ecmwf_ingest_lead`(download_seconds, 게시 시각 대비 분)와 Meteogram의 `meteogram_waiting`(not staged)을 보고, 일기도 로그에 `ecmwf_stage_hit`가 나오는지 확인한다. 끄려면 변수 `ECMWF_STAGE=off`(승인 필요).
+
 ### 클라우드 프로젝트
 1. **듀얼 러너 구현**: 변수로 켜고 끄며, 기본값은 꺼짐.
    - 메인은 조정만 맡는다(소스 감시, 리드 배정, 게시). 렌더링은 호스팅 보조 러너 2개가 하고, ICON도 포함한다.
@@ -154,3 +157,5 @@
 - 순위·기간 누적(12-18 사용자, Day 1~5→1~7): 변수마다 모든 모델이 Day 1~7(6~168 h)을 다 검증한 사이클만 합쳐 매긴다(모든 모델이 +168 h까지 낸다. 한 모델이라도 빠지면 그날은 순위 없음, 최신 순위일은 7~8일 늦음). 리드타임별 점수는 모델마다 최대 리드까지(240 h 상한).
 - 응답 형식(12-18 점검): ASOS `kma_sfctm2` 풍향은 도움말대로 36방위(단위 행은 16이지만 값이 0~36). RN은 4~10월 1시간, 11~3월은 03·06…24 KST의 3시간 값(그 사이 -9)이라 6시간 창 합계로 그대로 맞는다. 존데 `upp_raw_down`은 tar.gz(뒤에 줄바꿈 붙음, 하루 약 6 MB)이고 관측·발사마다 텍스트 파일 1개(1초 간격, 상승·하강 파일 따로, 바람 knot, Geo(gpm), 층별 위경도, 고정 지점 9곳). 상승 파일만 최고점까지 쓰고 00/12 UTC 발사만 검증한다. 원시자료가 없는 날은 `upp_temp`(표준등압면, UTC, 위치 없음 → 발사 지점) 예비. KIM `data=P`는 `lvl_lst`로 한 층씩 호출해야 한다(여러 층 동시 불가, 응답은 2차원).
 - 실행 순서: 관측 → 상층(점수 계산용으로 6분 남김) → 점수 → 요약.
+- **ECMWF 수신기(12-19, 사용자)**: 목표는 Meteogram도 일기도처럼 자료가 올라오자마자 띄우고, 같은 자료를 여러 번 받지 않는 것. APIHUB gb1은 기상청이 리드당 약 34초 간격으로 내므로(00Z 약 05:47Z부터 약 07:40Z까지) **직렬 한 개**로 충분하다. `public_charts/meteogram/ecmwf_ingest.py`가 리드순으로 받아 두 가지를 R2 `stage/ecmwf/{cycle}/`에 올린다: `mg-{lead}.npz`(Meteogram 디코드, 31~41N·122~134.5E 자른 float32, 검증 상층 포함)와 `asia-{lead}.npz`(일기도 한반도 진단용 디코드, 96h 이후 6시간 간격). `done.json`은 완료 리드, 포기한 리드, 2분 간격 심장박동이다. 소비자(`ecmwf_stage.StageReader`)는 객체가 없고 심장박동이 6분 안이면 기다리고(NotReady), 아니면(없음·낡음·완료·포기) 직접 받는다. 그래서 수신기가 죽어도 이전 동작으로 돌아간다. 일기도 nhem 0.25°(252h 이후)는 일기도가 계속 받는다(후속). Worker는 meteogram 틱에 얹어 UTC 05:30~08:30, 17:30~20:30에만 dispatch하고 실행 1 + 대기 1을 유지한다(55분 상주). stage 키는 index.json과 무관해 잠금이 필요 없다. 보관 36시간.
+- 같은 자료 중복 수신 조사(12-19, `/mnt/project-files/audit/download-audit-12-19.md`): 일기도·Meteogram·검증은 캐시를 공유하지 않아 AIFS·GFS(PRMSL·상층)·AIGFS·CMC·ICON 지표와 상층을 각자 받는다(Meteogram 수신의 약 10~15%). 후속: 일기도 박스 조각을 R2 `stage/`에 올려 재사용, 검증 상층을 Meteogram 팩에서 읽기, UKMO 극값 파일 축소(승인 필요).

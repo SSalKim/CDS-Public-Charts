@@ -198,6 +198,10 @@ class Files:
         if cached is not None:
             self.client.hits += 1
             return cached
+        staged = self._staged(grid, cycle, hour, ext)
+        if staged is not None:
+            self._save(path, staged)
+            return staged
         with _serial(self.directory, self.client.deadline):
             cached = self._load(path)
             if cached is not None:
@@ -209,6 +213,27 @@ class Files:
                 raw.unlink(missing_ok=True)
             self._save(path, fields)
             return fields
+
+    def _staged(self, grid, cycle, hour, ext):
+        """The Korea (asia) fields the ECMWF ingest job already decoded (ecmwf_stage), if staged. A lead
+        the ingest is still fetching raises NotReady; any other miss means download it here."""
+        from . import ecmwf_stage
+        if grid != "asia" or ext or not ecmwf_stage.chart_lead(hour) or os.environ.get("ECMWF_STAGE") == "off":
+            return None
+        try:
+            from . import r2
+            reader = getattr(self.client, "_stage_reader", None)
+            if reader is None:
+                reader = self.client._stage_reader = ecmwf_stage.StageReader(ecmwf_stage.public_get(r2.PUBLIC_BASE))
+            fields = reader.fields("asia", cycle, hour)
+        except Exception as error:
+            from .sources import NotReady
+            if isinstance(error, NotReady):
+                raise
+            return None
+        if fields is not None:
+            print(json.dumps({"event": "ecmwf_stage_hit", "cycle": cycle, "hour": hour, "grid": grid}), flush=True)
+        return fields
 
     @staticmethod
     def _load(path):
