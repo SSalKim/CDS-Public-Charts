@@ -20,6 +20,8 @@ import zlib
 
 import requests
 
+from .. import apihub_aux
+
 ASOS_URL = "https://apihub-pub.kma.go.kr/api/typ01/url/kma_sfctm2.php"
 SONDE_URL = "https://apihub-pub.kma.go.kr/api/typ01/url/upp_raw_down.php"
 KST = timedelta(hours=9)
@@ -103,6 +105,7 @@ def decode_text(body):
 
 def fetch_text(session, url, params, auth_key, *, sleep=time.sleep, emit=None, label="obs"):
     """GET with the key; returns text or None when the answer is empty. Never logs the URL."""
+    url = apihub_aux.rehost(url, auth_key)
     if not auth_key:
         raise ObsError("KMA_APIHUB_AUTH_KEY is not set")
     for attempt in range(ATTEMPTS):

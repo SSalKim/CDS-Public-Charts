@@ -227,3 +227,16 @@ class ChartStageTest(unittest.TestCase):
                     files.fields("asia", CYCLE, 108)
                 with self.assertRaises(AssertionError):   # not a chart lead: never waits on the stage
                     files.fields("asia", CYCLE, 101)
+
+
+class AuxAccountTest(unittest.TestCase):
+    def test_small_calls_use_the_auxiliary_key_and_host_only_when_it_is_set(self):
+        from public_charts import apihub_aux
+        url = "https://apihub-pub.kma.go.kr/api/typ01/url/kma_sfctm2.php"
+        with mock.patch.dict(os.environ, {"KMA_APIHUB_AUTH_KEY": "main", "KMA_APIHUB_AUTH_KEY_2": ""}):
+            self.assertEqual(apihub_aux.small_key(), "main")
+            self.assertEqual(apihub_aux.rehost(url, "main"), url)
+        with mock.patch.dict(os.environ, {"KMA_APIHUB_AUTH_KEY": "main", "KMA_APIHUB_AUTH_KEY_2": "aux"}):
+            self.assertEqual(apihub_aux.small_key(), "aux")
+            self.assertEqual(apihub_aux.rehost(url, "aux"), url.replace("apihub-pub", "apihub"))
+            self.assertEqual(apihub_aux.rehost(url, "main"), url)  # the ECMWF key keeps its host

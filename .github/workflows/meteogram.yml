@@ -75,6 +75,7 @@ jobs:
           PUBLIC_CHARTS_R2_SECRET_ACCESS_KEY: ${{ secrets.PUBLIC_CHARTS_R2_SECRET_ACCESS_KEY }}
           PUBLIC_CHARTS_R2_BUCKET: ${{ secrets.PUBLIC_CHARTS_R2_BUCKET }}
           KMA_APIHUB_AUTH_KEY: ${{ (inputs.command == 'stations' || startsWith(inputs.command, 'probe-kma-') || inputs.command == 'watch-kma-ecmwf' || (inputs.command == 'collect' && (contains(inputs.models, 'kim') || contains(inputs.models, 'ecmwf')))) && secrets.KMA_APIHUB_AUTH_KEY || '' }}
+          KMA_APIHUB_AUTH_KEY_2: ${{ secrets.KMA_APIHUB_AUTH_KEY_2 }}
           COMMAND: ${{ inputs.command }}
           MODELS: ${{ inputs.models }}
           MINUTES: ${{ inputs.minutes }}

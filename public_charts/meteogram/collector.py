@@ -19,7 +19,7 @@ import time
 
 import numpy as np
 
-from .. import sources as base
+from .. import apihub_aux, sources as base
 from .grid import BOX, FIELDS, GridSeries, TIE_TOLERANCE_M, select_point
 from .stations import inside
 from . import sources as mg
@@ -485,7 +485,7 @@ def http_source_factory(work, storage=None):
             import requests
             from .kim_api import KimApi, KimApiSource
             session = requests.Session()
-            source = KimApiSource(KimApi(session, (os.environ.get("KMA_APIHUB_AUTH_KEY") or "").strip()))
+            source = KimApiSource(KimApi(session, apihub_aux.small_key()))
             source.cleanup = session.close
             return source
         root = Path(work) / f"grib-{model}-{time.monotonic_ns()}"

@@ -86,6 +86,8 @@ jobs:
           PUBLIC_CHARTS_R2_SECRET_ACCESS_KEY: ${{ secrets.PUBLIC_CHARTS_R2_SECRET_ACCESS_KEY }}
           PUBLIC_CHARTS_R2_BUCKET: ${{ secrets.PUBLIC_CHARTS_R2_BUCKET }}
           KMA_APIHUB_AUTH_KEY: ${{ secrets.KMA_APIHUB_AUTH_KEY }}
+          # Small calls (KIM box API, ASOS, radiosonde) use the auxiliary account when this secret exists.
+          KMA_APIHUB_AUTH_KEY_2: ${{ secrets.KMA_APIHUB_AUTH_KEY_2 }}
           # `obs` is the obs-only run (hourly cron or the Worker's dispatch): the CLI's run command
           # with only the obs step and a short budget.
           COMMAND: ${{ inputs.command == 'obs' && 'run' || inputs.command || 'run' }}
