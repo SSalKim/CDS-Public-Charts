@@ -248,6 +248,14 @@ class Verifier:
                     self.failed("obs", error, kind=kind, day=day)
                     continue
                 count = len(value["hours"])
+                if kind == "asos" and value.get("failed_hours"):
+                    self.emit({"event": "verify_obs_incomplete", "kind": kind, "day": day,
+                               "failed_hours": len(value["failed_hours"])})
+                    if not count:
+                        # Nothing came back at all: the host is unreachable from here, so the sonde calls
+                        # and older days would only repeat the timeouts. The next run tries again.
+                        self.emit({"event": "verify_obs_unreachable", "day": day})
+                        return
                 if kind == "asos" and not count:
                     continue
                 complete = settled and (kind == "sonde" or (count >= 24 and not value.get("failed_hours")))

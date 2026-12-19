@@ -191,18 +191,31 @@ def parse_asos(text):
     return result
 
 
+# Consecutive failed hours after which a day fetch gives up. The host being unreachable otherwise costs
+# 24 h x 3 attempts of connect timeouts (~20 min), which holds the verify concurrency group and with it
+# the hourly obs runs behind it. The remaining hours are retried by the next run.
+ASOS_GIVE_UP_AFTER = 3
+
+
 def asos_day(session, auth_key, day, *, emit=None, sleep=time.sleep):
     """One UTC day of hourly ASOS obs: {"format", "date", "columns", "hours": {"HH": {stn: [...]}}}."""
     start = datetime.strptime(day, "%Y%m%d").replace(tzinfo=timezone.utc)
-    hours, failed = {}, []
+    hours, failed, streak = {}, [], 0
     for hour in range(24):
+        if streak >= ASOS_GIVE_UP_AFTER:
+            failed.extend(range(hour, 24))
+            if emit:
+                emit({"event": "verify_obs_gave_up", "kind": "asos", "date": day, "from_hour": hour})
+            break
         valid = start + timedelta(hours=hour)
         try:
             text = fetch_text(session, ASOS_URL, {"tm": kst_tm(valid), "stn": "0", "help": "0"}, auth_key,
                               sleep=sleep, emit=emit, label="asos")
         except ObsError:
             failed.append(hour)
+            streak += 1
             continue
+        streak = 0
         rows = {stn: row for (when, stn), row in parse_asos(text or "").items() if when == valid}
         if rows:
             hours[f"{hour:02}"] = {str(stn): [row[name] for name in ASOS_FIELDS] for stn, row in sorted(rows.items())}
