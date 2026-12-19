@@ -8,13 +8,16 @@ on:
     - cron: '35 2,8,14,20 * * *'
     # Hourly obs-only run (12-19): the weekly guidance OBS line reads verify/obs/asos, and GitHub
     # drops or delays scheduled runs (the 20:35 UTC run on 12-18 never started), so OBS stalled.
+    # This cron alone was not enough either (12-19: 2 of 8 hourly runs between 22 and 05 UTC
+    # started), so the Cloudflare Worker also dispatches `command: obs` every hour (worker.js,
+    # target verify-obs). Kept as a backup; a duplicate obs run is cheap and idempotent.
     - cron: '10 * * * *'
   workflow_dispatch:
     inputs:
       command:
-        description: run = upper-air packs, obs, scores, summary; probe-kma-obs / probe-kma-kim-upper = log KMA answers only
+        description: run = upper-air packs, obs, scores, summary; obs = hourly obs only (8 min); probe-kma-obs / probe-kma-kim-upper = log KMA answers only
         type: choice
-        options: [run, probe-kma-obs, probe-kma-kim-upper]
+        options: [run, obs, probe-kma-obs, probe-kma-kim-upper]
         default: run
       dry_run:
         description: Write to a run artifact instead of R2 (reads R2 read-only)
@@ -68,7 +71,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if [[ '${{ inputs.command || 'run' }}' == run && '${{ github.event.schedule }}' != '10 * * * *' ]]; then
+          if [[ '${{ inputs.command || 'run' }}' == run && '${{ github.event.schedule }}' != '10 * * * *' && '${{ inputs.steps || 'obs,upper,score,summary' }}' != obs ]]; then
             # ICON remapping and UKMO NetCDF use the chart stack.
             python -m pip install -r requirements-icon-charts.txt
           else
@@ -83,10 +86,12 @@ jobs:
           PUBLIC_CHARTS_R2_SECRET_ACCESS_KEY: ${{ secrets.PUBLIC_CHARTS_R2_SECRET_ACCESS_KEY }}
           PUBLIC_CHARTS_R2_BUCKET: ${{ secrets.PUBLIC_CHARTS_R2_BUCKET }}
           KMA_APIHUB_AUTH_KEY: ${{ secrets.KMA_APIHUB_AUTH_KEY }}
-          COMMAND: ${{ inputs.command || 'run' }}
-          STEPS: ${{ github.event.schedule == '10 * * * *' && 'obs' || inputs.steps || 'obs,upper,score,summary' }}
+          # `obs` is the obs-only run (hourly cron or the Worker's dispatch): the CLI's run command
+          # with only the obs step and a short budget.
+          COMMAND: ${{ inputs.command == 'obs' && 'run' || inputs.command || 'run' }}
+          STEPS: ${{ (github.event.schedule == '10 * * * *' || inputs.command == 'obs') && 'obs' || inputs.steps || 'obs,upper,score,summary' }}
           MODELS: ${{ inputs.models || 'ecmwf,aifs,gfs,aigfs,cmc,icon,ukmo,kim' }}
-          MINUTES: ${{ github.event.schedule == '10 * * * *' && '8' || inputs.minutes || '25' }}
+          MINUTES: ${{ (github.event.schedule == '10 * * * *' || inputs.command == 'obs') && '8' || inputs.minutes || '25' }}
           DRY_RUN: ${{ github.event_name == 'schedule' && 'false' || inputs.dry_run }}
         run: |
           set -euo pipefail
