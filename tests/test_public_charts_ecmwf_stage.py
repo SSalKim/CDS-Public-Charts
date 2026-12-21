@@ -114,6 +114,10 @@ class IngestTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as work, tempfile.TemporaryDirectory() as out:
             storage = collector.LocalStorage(out)
             job, files, events = self.run_ingest(work, storage, 6, now, upper=(6,))
+            # Only waiting moves the clock, so a slow runner cannot reach the deadline before the gap.
+            elapsed = [0.0]
+            job.clock = lambda: elapsed[0]
+            job.sleep = lambda seconds: elapsed.__setitem__(0, elapsed[0] + seconds)
             summary = job.run(deadline=job.clock() + 0.3, order=[CYCLE])
             self.assertEqual(summary["staged"], 7)
             self.assertEqual(files.calls[:8], [0, 1, 2, 3, 4, 5, 6, 7])  # strictly in order, stops at the gap

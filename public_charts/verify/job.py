@@ -11,14 +11,17 @@ from pathlib import Path
 import shutil
 import time
 
-from .. import sources as base
+from .. import r2_keys, r2_refusals, sources as base
 from ..meteogram import collector as mg
+from ..r2 import R2Error
 from ..meteogram.sources import FIRST_FILE_DELAY_HOURS, MODELS as SURFACE_MODELS
 from . import obs, scores, upper
 
-PREFIX = "verify/"
-INDEX_KEY = PREFIX + "index.json"
-SUMMARY_KEY = PREFIX + "summary.json"
+INDEX_KEY = r2_keys.VERIFY_INDEX
+SUMMARY_KEY = r2_keys.VERIFY_SUMMARY
+day_key = r2_keys.VERIFY_OBS       # (kind, day)
+daily_key = r2_keys.VERIFY_DAILY   # (day)
+upper_key = r2_keys.VERIFY_UPPER   # (model, cycle, rev)
 KEEP_UPPER_DAYS = 14
 UPPER_LOOKBACK_HOURS = 36
 OBS_RECENT_DAYS = 2
@@ -63,18 +66,6 @@ class ReadThroughStorage:
         self.local.delete(key)
 
 
-def day_key(kind, day):
-    return f"{PREFIX}obs/{kind}/{day}.json.gz"
-
-
-def daily_key(day):
-    return f"{PREFIX}daily/{day}.json.gz"
-
-
-def upper_key(model, cycle, rev):
-    return f"{PREFIX}upper/{model}/{cycle}.{rev}.bin.gz"
-
-
 def put_gz(storage, key, value, cache_control=FRESH):
     body = gzip.compress(obs.dumps(value).encode("utf-8"), compresslevel=6, mtime=0)
     storage.put(key, body, cache_control=cache_control, content_type="application/gzip")
@@ -103,6 +94,17 @@ class Verifier:
         return self.deadline is not None and self.clock() >= self.deadline
 
     def run(self, steps=("upper", "obs", "score", "summary"), upper_models=upper.MODELS):
+        try:
+            return self._run(steps, upper_models)
+        except R2Error:
+            # The index below is not reached (12-21 13:14Z, tastat): still publish what was refused,
+            # on the stored index, for the stall alert.
+            stored = mg.load_json(self.storage, INDEX_KEY)
+            if stored and r2_refusals.mark(stored).get("refused"):
+                mg.put_json(self.storage, INDEX_KEY, stored, FRESH)
+            raise
+
+    def _run(self, steps, upper_models):
         index = mg.load_json(self.storage, INDEX_KEY) or {"format": 1}
         for name in ("upper", "obs", "daily"):
             index.setdefault(name, {})
@@ -127,7 +129,7 @@ class Verifier:
         if "summary" in steps:
             self.write_summary(index)
         index.update(format=1, updated_at=self.now.isoformat(timespec="seconds"))
-        mg.put_json(self.storage, INDEX_KEY, index, FRESH)
+        mg.put_json(self.storage, INDEX_KEY, r2_refusals.mark(index), FRESH)
         self.summary["writes"] = self.storage.writes
         self.emit({"event": "verify_summary", **self.summary})
         return index

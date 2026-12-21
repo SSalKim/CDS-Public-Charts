@@ -124,3 +124,38 @@ node --test tests/test_worker.mjs
 ```
 
 The tests use mocked HTTP only and do not dispatch real GitHub workflows.
+
+## Stall alert (watch.js)
+
+[watch.js](watch.js) is a second, separate Worker. Every ten minutes it reads the public status
+files on R2 and posts to one Discord channel when something stalls, and once more when it ends.
+It runs on Cloudflare, so a stop of GitHub Actions is itself reported. It uses no GitHub token.
+
+| Alert | Fires when | Read from |
+| --- | --- | --- |
+| Production stopped | the coordinator's main loop is 20 minutes old | `status/coordinator.json` |
+| Charts late | a model cycle has no chart by its first limit, or not all by its second | `due` in that file, `manifest/index.json` |
+| ECMWF source late or stalled | nothing staged by 6 h 40, not complete by 8 h 30, or no new lead for 45 minutes | `stage/ecmwf/{cycle}/done.json` |
+| Observations stopped | no ASOS fetch for 150 minutes, or the newest hour is 270 minutes old | `verify/index.json` |
+| R2 write refused | a job's status file carries `refused` (`public_charts/r2_refusals.py`) | the files above, `meteogram/index.json` |
+| R2 unreadable | two ticks in a row without the heartbeat or the manifest | |
+
+The per-model limits are in `public_charts/watch_targets.py` and reach the Worker through the
+heartbeat, so changing them needs a merge, not a deployment. What is already reported is kept in
+one KV value; an alert that Discord rejects is tried again at the next tick.
+
+What it cannot tell: a stop of Cloudflare itself (the images are served from there too), or a
+job that crashed before it could write any status file, until that job's own limit above passes.
+
+Setup, once:
+
+1. Discord: server settings, Integrations, Webhooks, New Webhook; choose the channel and copy the URL.
+2. Cloudflare: create a Worker (for example `cds-watch`), replace its code with `watch.js`, deploy.
+3. Storage & Databases, KV: create a namespace. In the Worker's Settings, Bindings, add it as `WATCH_KV`.
+4. Settings, Variables and Secrets: add `DISCORD_WEBHOOK_URL` with type **Secret**. Never paste it
+   into code, an issue or a chat; anyone who has it can post to the channel.
+5. Settings, Trigger Events: add the Cron Trigger `*/10 * * * *`. The free plan allows five per account
+   and the scheduler uses three.
+
+The first tick posts a "connected" message. `GET /` shows the version, the last tick and the number
+of open alerts. Test offline with `node --test tests/test_watch.mjs`; it sends nothing.

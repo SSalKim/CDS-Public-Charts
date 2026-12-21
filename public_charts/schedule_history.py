@@ -22,7 +22,9 @@ import json
 import statistics
 import threading
 
-KEY = "status/schedule.json"
+from .r2_keys import STATUS_SCHEDULE
+
+KEY = STATUS_SCHEDULE
 CACHE = "public, max-age=60"
 SCHEMA = 1
 DAYS = 2   # user 12-21: the last 2 days (was 4)

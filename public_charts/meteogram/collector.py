@@ -19,14 +19,15 @@ import time
 
 import numpy as np
 
-from .. import apihub_aux, sources as base
+from .. import apihub_aux, r2_keys, r2_refusals, sources as base
 from .grid import BOX, FIELDS, GridSeries, TIE_TOLERANCE_M, select_point
 from .stations import inside
 from . import sources as mg
 
-PREFIX = "meteogram/"
-INDEX_KEY = PREFIX + "index.json"
-STATIONS_KEY = PREFIX + "stations.json"
+INDEX_KEY = r2_keys.METEOGRAM_INDEX
+STATIONS_KEY = r2_keys.METEOGRAM_STATIONS
+grid_key = r2_keys.METEOGRAM_GRID   # (model, cycle, rev)
+pack_key = r2_keys.METEOGRAM_PACK   # (model, cycle, rev)
 IMMUTABLE = "public, max-age=31536000, immutable"
 FRESH = "no-cache"
 KEEP_DAYS = 14
@@ -60,14 +61,14 @@ ATTRIBUTION = {"ecmwf": "Data Sourced from ECMWF (CC BY 4.0)", "aifs": "Data Sou
 
 
 class LocalStorage:
-    """Dry-run storage: objects become files under ``root``."""
+    """Dry-run storage: objects become files under ``root``. It refuses the names R2 would refuse."""
 
     def __init__(self, root):
         self.root = Path(root)
         self.writes = 0
 
     def put(self, key, body, *, cache_control, content_type, max_bytes=None):
-        path = self.root / key
+        path = self.root / r2_keys.check(key, "put")
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(body)
         self.writes += 1
@@ -144,18 +145,10 @@ def station_pack(grid, stations, tie_m):
             "extreme_start": grid.extreme_start, "tie_tolerance_m": tie_m, "attribution": grid.meta.get("attribution"), "stations": result}
 
 
-def grid_key(model, cycle, rev):
-    return f"{PREFIX}grid/{model}/{cycle}.{rev}.bin"
-
-
 def stations_rev(stations):
     """Short content hash of the station list a pack was built from."""
     text = json.dumps(stations, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(text.encode()).hexdigest()[:8]
-
-
-def pack_key(model, cycle, rev):
-    return f"{PREFIX}station/{model}/{cycle}.{rev}.json"
 
 
 class Collector:
@@ -236,7 +229,7 @@ class Collector:
         """Write the index, then delete the objects it no longer names (never the other way round,
         so a reader never follows the index to a deleted grid)."""
         index.update(format=1, updated_at=self.now.isoformat(timespec="seconds"), box=BOX, stations=STATIONS_KEY)
-        put_json(self.storage, INDEX_KEY, index, FRESH)
+        put_json(self.storage, INDEX_KEY, r2_refusals.mark(index), FRESH)
         self.dirty = False
         garbage, self.garbage = self.garbage, []
         for key in garbage:
@@ -355,7 +348,7 @@ class Collector:
         if pack is None:
             return previous
         blob = pack.encode()
-        key = f"verify/upper/{grid.model}/{grid.cycle}.{hashlib.sha256(blob).hexdigest()[:12]}.bin.gz"
+        key = r2_keys.VERIFY_UPPER(grid.model, grid.cycle, hashlib.sha256(blob).hexdigest()[:12])
         self.storage.put(key, blob, cache_control=IMMUTABLE, content_type="application/gzip")
         self.emit({"event": "meteogram_upper", "model": grid.model, "cycle": grid.cycle,
                    "leads": sorted(collected), "filled": len(pack.filled()), "bytes": len(blob)})

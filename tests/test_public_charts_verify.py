@@ -332,17 +332,40 @@ class JobTest(unittest.TestCase):
             self.assertIn("t2m", summary["leads"]["sums"])
             self.assertTrue(any(event["event"] == "verify_obs_skipped" for event in events))
 
+    def test_a_refused_write_that_ends_the_run_still_reaches_the_stored_index(self):
+        from public_charts import r2, r2_refusals
+        with tempfile.TemporaryDirectory() as root, tempfile.TemporaryDirectory() as runner, \
+                mock.patch.dict("os.environ", {"RUNNER_TEMP": runner}):
+            storage = collector.LocalStorage(root)
+            collector.put_json(storage, job.INDEX_KEY, {"format": 1, "updated_at": "before"}, "no-cache")
+            verifier = job.Verifier(storage, now=datetime(2026, 12, 21, 13, 14, tzinfo=UTC), emit=lambda event: None)
+            def refuse(index):
+                error = r2.R2Error("Unexpected R2 object key", operation="put")
+                r2_refusals.note("verify/obs/tastat/20261220.json.gz", error)
+                raise error
+            verifier.fetch_obs = refuse
+            with self.assertRaises(r2.R2Error):
+                verifier.run(steps=("obs",))
+            stored = json.loads(storage.get(job.INDEX_KEY))
+            self.assertEqual(stored["updated_at"], "before")
+            self.assertEqual(stored["refused"][0]["family"], "verify/obs")
+
     def test_read_through_storage_never_writes_remote(self):
+        key = job.SUMMARY_KEY
         with tempfile.TemporaryDirectory() as a, tempfile.TemporaryDirectory() as b:
             remote = collector.LocalStorage(b)
-            remote.put("x", b"remote", cache_control="", content_type="")
+            remote.put(key, b"remote", cache_control="", content_type="")
             storage = job.ReadThroughStorage(collector.LocalStorage(a), remote)
-            self.assertEqual(storage.get("x"), b"remote")
-            storage.put("x", b"local", cache_control="", content_type="")
-            self.assertEqual(storage.get("x"), b"local")
-            storage.delete("x")
-            self.assertIsNone(storage.get("x"))
-            self.assertEqual(remote.get("x"), b"remote")
+            self.assertEqual(storage.get(key), b"remote")
+            storage.put(key, b"local", cache_control="", content_type="")
+            self.assertEqual(storage.get(key), b"local")
+            storage.delete(key)
+            self.assertIsNone(storage.get(key))
+            self.assertEqual(remote.get(key), b"remote")
+
+    def test_a_dry_run_refuses_the_names_r2_refuses(self):
+        with tempfile.TemporaryDirectory() as root, self.assertRaises(r2.R2Error):
+            collector.LocalStorage(root).put("verify/new.json", b"{}", cache_control="", content_type="")
 
 
 class UpperSourceTest(unittest.TestCase):
