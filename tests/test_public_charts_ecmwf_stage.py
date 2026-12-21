@@ -223,6 +223,46 @@ class IngestTest(unittest.TestCase):
         self.assertFalse(any(event["event"] == "ecmwf_ingest_network_stuck" for event in events))
         self.assertGreater(sum(waits), 1400)
 
+    def test_receiver_cuts_a_trickling_transfer_and_asks_again(self):
+        from public_charts import apihub_ecmwf
+        from public_charts.meteogram.ecmwf_kma import KmaEcmwfFiles
+        clock = [0.0]
+        body = b"GRIB" + b"x" * 4000
+
+        class Response:
+            status_code = 200
+
+            def __init__(self, slow):
+                self.slow = slow
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def iter_content(self, size):
+                for start in range(0, len(body), 1024):
+                    if self.slow:
+                        clock[0] += 70.0
+                    yield body[start:start + 1024]
+
+        class Session:
+            def __init__(self):
+                self.replies = [Response(True), Response(False)]
+
+            def get(self, *args, **kwargs):
+                return self.replies.pop(0)
+
+        with tempfile.TemporaryDirectory() as work, \
+                mock.patch.object(apihub_ecmwf.time, "monotonic", lambda: clock[0]):
+            session = Session()
+            files = KmaEcmwfFiles(session, "KEY", work, sleep=lambda s: None)
+            path = files.get(CYCLE, 3)
+            self.assertEqual(os.path.getsize(path), len(body))
+            self.assertEqual(session.replies, [])
+            self.assertEqual(files.requests, 1)
+
     def test_network_failure_reasons(self):
         self.assertTrue(ecmwf_ingest.network_failure("kma_ecmwf_ConnectTimeout"))
         self.assertTrue(ecmwf_ingest.network_failure("kma_ecmwf_ChunkedEncodingError"))

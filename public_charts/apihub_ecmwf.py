@@ -50,6 +50,13 @@ DIRECTORY = "apihub-ecmwf"
 TAG = "ecmwf-kma"
 ATTEMPTS = 4
 MAX_BYTES = 400 * 1024 * 1024
+# A transfer that trickles is cut and started again (12-21 00Z: nhem h240 took 42 min in two attempts that
+# each ended in ChunkedEncodingError, h300 15 min; a fresh request usually takes 10-30 s). Every attempt
+# but the last is cut once it has run SLOW_AFTER_SECONDS below MIN_BYTES_PER_SECOND on average; the last
+# runs on, so a server that is slow for everyone still delivers. READ_TIMEOUT bounds a silent connection.
+SLOW_AFTER_SECONDS = 60.0
+MIN_BYTES_PER_SECOND = 2 * 1024 * 1024
+READ_TIMEOUT = 30
 # Without the file this long after the cycle (open data 0.25 is out ~7.5 h after it), use open data.
 FALLBACK_AFTER = timedelta(hours=9)
 STATIC_LOOKBACK = 5
@@ -67,6 +74,17 @@ _thread_lock = threading.Lock()
 
 class ApihubError(RuntimeError):
     """A hard APIHUB failure; the message never holds the request URL or key."""
+
+
+class SlowTransfer(requests.ConnectionError):
+    """The transfer fell below MIN_BYTES_PER_SECOND for SLOW_AFTER_SECONDS: cut it and ask again."""
+
+
+def check_rate(size, started, *, guard=True):
+    """Raise SlowTransfer when an attempt that may be cut (``guard``) is trickling."""
+    elapsed = time.monotonic() - started
+    if guard and elapsed >= SLOW_AFTER_SECONDS and size < MIN_BYTES_PER_SECOND * elapsed:
+        raise SlowTransfer(f"{size / 1048576:.0f} MB in {elapsed:.0f} s")
 
 
 def auth_key():
@@ -280,8 +298,9 @@ class Files:
         try:
             for attempt in range(ATTEMPTS):
                 try:
+                    attempt_started = time.monotonic()
                     with self.client.session.get(BASE, params={"file": path, "authKey": key}, stream=True,
-                                                 timeout=(10, 120)) as response:
+                                                 timeout=(10, READ_TIMEOUT)) as response:
                         self.client.requests += 1
                         status = response.status_code
                         if status in (429, 500, 502, 503, 504):
@@ -297,6 +316,7 @@ class Files:
                                 if size > MAX_BYTES:
                                     raise ApihubError("APIHUB file larger than expected")
                                 stream.write(chunk)
+                                check_rate(size, attempt_started, guard=attempt < ATTEMPTS - 1)
                     break
                 except requests.RequestException as error:
                     print(json.dumps({"event": "apihub_ecmwf_retry", **context, "attempt": attempt + 1,
