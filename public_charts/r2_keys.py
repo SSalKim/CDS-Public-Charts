@@ -92,6 +92,7 @@ METEOGRAM_PACK = Kind("meteogram/station/{model}/{cycle}.{rev}.json", model=MODE
 # Verification (verify/).
 VERIFY_INDEX = "verify/index.json"
 VERIFY_SUMMARY = "verify/summary.json"
+VERIFY_STATIONS = "verify/stations.json"
 VERIFY_OBS = Kind("verify/obs/{kind}/{day}.json.gz", kind=Field(r"asos|sonde|tastat"), day=DAY)
 VERIFY_FORECAST = Kind("verify/forecast/{day}.json.gz", day=DAY)
 VERIFY_DAILY = Kind("verify/daily/{day}.json.gz", day=DAY)

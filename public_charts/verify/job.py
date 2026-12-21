@@ -15,10 +15,11 @@ from .. import r2_keys, r2_refusals, sources as base
 from ..meteogram import collector as mg
 from ..r2 import R2Error
 from ..meteogram.sources import FIRST_FILE_DELAY_HOURS, MODELS as SURFACE_MODELS
-from . import archive, obs, scores, upper
+from . import archive, obs, scores, station_scores, upper
 
 INDEX_KEY = r2_keys.VERIFY_INDEX
 SUMMARY_KEY = r2_keys.VERIFY_SUMMARY
+STATIONS_KEY = r2_keys.VERIFY_STATIONS
 day_key = r2_keys.VERIFY_OBS       # (kind, day)
 daily_key = r2_keys.VERIFY_DAILY   # (day)
 forecast_key = r2_keys.VERIFY_FORECAST   # (day)
@@ -129,6 +130,10 @@ class Verifier:
             self.score(index)
         if "summary" in steps:
             self.write_summary(index)
+            try:
+                self.write_stations(index)
+            except Exception as error:  # the guidance's station note must not cost the index below
+                self.failed("stations", error)
         index.update(format=1, updated_at=self.now.isoformat(timespec="seconds"))
         mg.put_json(self.storage, INDEX_KEY, r2_refusals.mark(index), FRESH)
         self.summary["writes"] = self.storage.writes
@@ -437,3 +442,22 @@ class Verifier:
                    "leads": {"days": LEAD_WINDOW_DAYS, "sums": scores.lead_sums(recent),
                              "contingency": scores.lead_sums(recent, table=True)}}
         mg.put_json(self.storage, SUMMARY_KEY, summary, FRESH)
+
+    def write_stations(self, index):
+        """The guidance's "which model has fitted this station" file (``station_scores``)."""
+        stations = [station for station in self.stations().values() if station.get("panel") is not False]
+        first = self.now - timedelta(days=station_scores.WINDOW_DAYS + 11)  # the last group ends on day 11
+        days = [day for day in sorted(index["forecast"]) if day >= first.strftime("%Y%m%d")]
+        if not days or not stations:
+            return
+        observed = station_scores.Observations([station["stn"] for station in stations])
+        for kind, add in (("asos", observed.add_hours), ("tastat", observed.add_day)):
+            for day in sorted(index["obs"].get(kind, {})):
+                if day < days[0]:
+                    continue
+                record = self._json_cache.get(day_key(kind, day)) or get_gz(self.storage, day_key(kind, day))
+                if record:
+                    add(record)
+        records = [record for day in days if (record := get_gz(self.storage, forecast_key(day)))]
+        mg.put_json(self.storage, STATIONS_KEY, station_scores.build(
+            records, observed, stations, generated_at=self.now.isoformat(timespec="seconds")), FRESH)
