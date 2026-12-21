@@ -33,9 +33,9 @@ without them is still complete; only a transient failure (``SourceDeferred``) re
 Pressure-level fields (user 12-19: 925/850/700 hPa temperature, 925/850 hPa wind, 500 hPa height)
 are optional in the same way and bilinearly interpolated onto the surface box grid where the source
 grid differs (GFS pgrb2 0.25 deg onto sflux). They are collected for ``UPPER_MODELS`` (variable
-``METEOGRAM_UPPER_MODELS``; 12-21, user: every model). CMC and ICON need one global file per field and
-level, UKMO and KIM one request per field and level, so those four take them every ``UPPER_STEP``
-hours only (the viewer joins the points across the leads in between).
+``METEOGRAM_UPPER_MODELS``; 12-21, user: every model) at every lead the source has, as the surface
+fields (12-21, user). CMC and ICON need one global file per field and level, UKMO and KIM one request
+per field and level; a lead filled before its pressure levels arrive is completed later.
 
 One download, three pages (12-21, user): at the 12-hourly leads of 00/12 UTC cycles the source also
 cuts the radiosonde verification box (``verify.upper``) from the same files, kept in ``upper``
@@ -94,7 +94,10 @@ UPPER_CAPABLE = DEFAULT_UPPER_MODELS
 # Hours between pressure-level leads where each field and level is its own file or request (12-21):
 # CMC and ICON one global file per field and level (~8 files a lead), UKMO four ranged NetCDF reads,
 # KIM eight box-API calls. The surface stays at every lead. Every 12-hourly verification lead is kept.
-UPPER_STEP = {"cmc": 6, "icon": 6, "ukmo": 3, "kim": 3}
+# Every lead the source has (12-21, user: the weekly guidance takes each model at its finest
+# interval to its last lead, surface and upper air alike). The mechanism stays for a model whose
+# pressure levels come coarser than its surface fields.
+UPPER_STEP = {}
 
 
 def upper_wanted(model, lead):
