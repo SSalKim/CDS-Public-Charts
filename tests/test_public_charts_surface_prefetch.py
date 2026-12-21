@@ -54,6 +54,11 @@ class SurfacePrefetchTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as work, \
                 patch("public_charts.sources.collect",return_value=({},{"sources":[]},{})), \
                 patch("public_charts.producer.prefetch_surface",side_effect=SourceDeferred("source_mirrors_transient")):
+            # First time: the upper-air charts go ahead, the surface is marked pending with its reason.
+            first=prepare_lead(target(),work)
+            self.assertIsNone(first["error"])
+            self.assertEqual(first["surface_pending"],"source_mirrors_transient")
+            # Second time the lead is prepared, its surface inputs are waited for as before.
             error=prepare_lead(target(),work)["error"]
         self.assertEqual(error,{"type":"SourceDeferred","pending":True,"reason":"source_mirrors_transient",
                                 "phase":"surface"})
@@ -69,6 +74,47 @@ class SurfacePrefetchTests(unittest.TestCase):
             error=prepare_lead(target(),work)["error"]
         surface.assert_not_called()
         self.assertNotIn("phase",error)
+
+    def test_upper_air_goes_ahead_while_slow_surface_inputs_load_in_the_background(self):
+        from public_charts import parallel
+        finished=[]
+        def slow_surface(*args):
+            time.sleep(.6)
+            finished.append(True)
+        with tempfile.TemporaryDirectory() as work, \
+                patch.object(parallel,"SURFACE_WAIT_SECONDS",.1), \
+                patch("public_charts.sources.collect",return_value=({},{"sources":[]},{})), \
+                patch("public_charts.producer.prefetch_surface",side_effect=slow_surface):
+            started=time.monotonic()
+            result=prepare_lead(target(),work)
+            self.assertLess(time.monotonic()-started,.5)
+            self.assertIsNone(result["error"])
+            self.assertEqual(result["surface_pending"],policy.SURFACE_LOADING)
+            time.sleep(.8)
+            self.assertEqual(finished,[True])           # the fetch carried on in the background
+            # The lead comes back for its surface charts; this time everything is waited for.
+            result=prepare_lead(target(),work)
+            self.assertIsNone(result["error"])
+            self.assertNotIn("surface_pending",result)
+        # A quick surface fetch keeps the old single pass.
+        with tempfile.TemporaryDirectory() as work, \
+                patch("public_charts.sources.collect",return_value=({},{"sources":[]},{})), \
+                patch("public_charts.producer.prefetch_surface"):
+            self.assertNotIn("surface_pending",prepare_lead(target(),work))
+
+    def test_a_loading_surface_comes_back_soon_and_other_pending_surfaces_wait_as_before(self):
+        queue=LeadQueue([target(hour=108),target(hour=120)],set(),4)
+        first=queue.next(set())
+        with patch("public_charts.parallel.time.monotonic",return_value=1000):
+            queue.finished(first,{"type":"NotReady","pending":True,"phase":"surface","reason":policy.SURFACE_LOADING})
+        self.assertEqual(queue.retry_after[("icon",CYCLE,108)],1000+10)
+        self.assertIn(target(hour=108),queue.queues["icon"])           # back without a plan refresh
+        with patch("public_charts.parallel.time.monotonic",return_value=1011):
+            self.assertEqual(queue.next(set()),target(hour=108))
+        queue=LeadQueue([target(hour=108)],set(),4)
+        first=queue.next(set())
+        queue.finished(first,{"type":"NotReady","pending":True,"phase":"surface","reason":"source_mirrors_transient"})
+        self.assertNotIn(target(hour=108),queue.queues["icon"])
 
     def test_surface_prefetch_runs_the_render_preparations_without_drawing(self):
         cases=((target(hour=108),["window","total"]),(target(hour=0),["window"]),

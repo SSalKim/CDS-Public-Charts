@@ -40,6 +40,17 @@ MAX_POOL_RESTARTS = 2
 # therefore fetches its surface and earlier-step inputs on a prepare worker, and a render worker
 # is claimed only once all inputs are local. UKMO's own pipeline gathers its inputs in the render.
 SURFACE_PREFETCH_EXCLUDED = frozenset({"ukmo"})
+# Charts start as soon as their own inputs are in (12-21, user). The upper-air charts need only the
+# lead's base fields, so a prepare worker waits at most this long for the surface inputs (earlier
+# steps, the Korea diagnostics chain) before it hands the lead over for its upper-air charts; the
+# surface fetch goes on in the background and the lead comes back for the rest after
+# SURFACE_RETRY_SECONDS. On 2026-12-21 00Z ECMWF h252 had its base at 16:11 KST but waited for the
+# h240 step (42 min) and published at 17:03. The second prepare of a lead waits for everything, so a
+# render worker still only ever draws from local inputs. Typical surface prefetch: ICON 9-14 s,
+# ECMWF APIHUB 15-125 s (12-21 logs).
+SURFACE_WAIT_SECONDS = 20.0
+SURFACE_RETRY_SECONDS = 10.0
+SURFACE_DEFERRED_MARKER = "surface-deferred"
 # A model whose prepare is taking, or last took, longer than this, or last hit a transient source
 # error, leaves the last free prepare worker to a quicker model that has a lead waiting. Median
 # prepare times with surface and window inputs (2026-12-01/02 logs): GFS/AIGFS/AIFS ~10 s (p90
@@ -225,14 +236,23 @@ def prepare_lead(target, work):
         status = input_status({"observed_at": datetime.now(timezone.utc).isoformat(),
                                "seconds": round(time.monotonic() - started, 3),
                                "sources": metadata.get("sources", [])})
+        surface_pending = None
         if target["model"] not in SURFACE_PREFETCH_EXCLUDED:
             surface_started = time.monotonic()
-            prefetch_surface(target["model"], target["cycle"], target["hour"], root, arrays,
-                             child_path(input_cache.storage_work(work), "raw-cache", "checkpoints"))
+            marker = child_path(lead_workspace(work, target), SURFACE_DEFERRED_MARKER)
+            surface_pending = prefetch_or_defer(
+                lambda: prefetch_surface(target["model"], target["cycle"], target["hour"], root, arrays,
+                                         child_path(input_cache.storage_work(work), "raw-cache", "checkpoints")),
+                None if marker.exists() else SURFACE_WAIT_SECONDS)
+            if surface_pending is not None:
+                marker.parent.mkdir(parents=True, exist_ok=True)
+                marker.write_text(surface_pending, encoding="utf-8")
         del arrays
         result = {"error": None, "inputs": status, "pid":os.getpid(), "requests": statistics.get("requests", 0),
                   "bytes": statistics.get("bytes", 0),"reused_prepared":restored,
                   "field_cache_hits":statistics.get("field_cache_hits",0)}
+        if surface_pending is not None:
+            result["surface_pending"] = surface_pending
         if surface_started is not None:
             result["surface_seconds"] = round(time.monotonic() - surface_started, 3)
         return result
@@ -245,6 +265,38 @@ def prepare_lead(target, work):
     finally:
         grib_stage.flush()  # uploads in a background thread; never delays the lead
         gc.collect()
+
+
+def prefetch_or_defer(fetch, wait_seconds):
+    """Run ``fetch`` (a lead's surface prefetch). Returns None once it is done; a reason when the
+    upper-air charts should go ahead without it: policy.SURFACE_LOADING after ``wait_seconds`` (the fetch
+    goes on in a background thread and fills the same caches), or the reason of a pending
+    (NotReady) error. ``wait_seconds`` None waits for the end and raises as before."""
+    from .sources import NotReady
+    if wait_seconds is None:
+        fetch()
+        return None
+    outcome = {}
+
+    def run():
+        try:
+            fetch()
+        except BaseException as exception:   # kept for the caller; a late background error is dropped
+            outcome["error"] = exception
+        finally:
+            outcome["done"] = True
+
+    worker = Thread(target=run, name="chart-surface-prefetch", daemon=True)
+    worker.start()
+    worker.join(wait_seconds)
+    if not outcome.get("done"):
+        return policy.SURFACE_LOADING
+    error = outcome.get("error")
+    if error is None:
+        return None
+    if isinstance(error, NotReady):
+        return getattr(error, "reason", None) or "surface_not_ready"
+    raise error
 
 
 def stage_lead(target, work, existing, force=False, raw_override=None, renderer=None, preparation=None):
@@ -313,11 +365,17 @@ def stage_lead(target, work, existing, force=False, raw_override=None, renderer=
         kwargs = {"force": force, "checkpoint_root": checkpoints}
         if renderer is None:
             kwargs["progress"] = progress
+            if preparation and preparation.get("surface_pending"):
+                # The prepare worker is still fetching the surface inputs: draw the upper-air charts now.
+                kwargs["with_surface"] = False
         result = (renderer or produce_lead)(model, cycle, hour, raw, set(existing), emit, **kwargs)
         if result.get("pending") and not result.get("complete"):
             error = {"type": "NotReady", "pending": True, "phase": "surface"}
             if result.get("pending_reason"):
                 error["reason"] = result["pending_reason"]
+            if kwargs.get("with_surface") is False:
+                # Why the surface was left out: still loading, or a source not out yet (usual retry).
+                error["reason"] = preparation["surface_pending"]
     except Exception as exception:
         error = error_record(exception)
     finally:
@@ -547,6 +605,14 @@ class LeadQueue:
             self.counts[model] += 1
         elif error["pending"]:
             key = model, cycle
+            if error.get("phase") == "surface" and error.get("reason") == policy.SURFACE_LOADING:
+                # Upper-air charts are out and the surface inputs are still arriving on a prepare
+                # worker: take the lead again shortly instead of waiting for the next plan refresh.
+                self.retry_after[model,cycle,target["hour"]] = time.monotonic() + SURFACE_RETRY_SECONDS
+                queued = self.queues.setdefault(model, deque())
+                if target not in queued:
+                    queued.appendleft(target)
+                return
             if self.source_monitor or error.get("phase") == "surface":
                 self.retry_after[model,cycle,target["hour"]] = time.monotonic() + self.retry_seconds
                 if self.source_monitor and error.get("phase") != "surface":

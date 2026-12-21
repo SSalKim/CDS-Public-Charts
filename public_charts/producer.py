@@ -239,8 +239,12 @@ def draw_surface_products(model, cycle, base, done, emit, draw):
 
 
 def produce_lead(model, cycle, hour, root, existing, publish, *, force=False, checkpoint_root=None,
-                 progress=None):
-    """publish(product, domain, path, alias_of=None) commits one verified image."""
+                 progress=None, with_surface=True):
+    """publish(product, domain, path, alias_of=None) commits one verified image.
+
+    ``with_surface=False`` draws only the charts of the lead's own base fields (policy.products) and returns
+    pending (``policy.SURFACE_LOADING``) for the surface, rain and snow charts, whose inputs (earlier steps,
+    the Korea diagnostics chain) are still being fetched by the prepare worker."""
     if model=="ukmo":
         from .ukmo import produce_ukmo
         return produce_ukmo(cycle,hour,root,existing,publish,force=force,checkpoint_root=checkpoint_root,progress=progress)
@@ -297,6 +301,8 @@ def produce_lead(model, cycle, hour, root, existing, publish, *, force=False, ch
                           "sources": metadata.get("sources", [])})
     surface_needed = any(key not in completed or force for key in policy.expected_keys(model, cycle, hour)
                          if key.split("/")[-2] not in policy.products(cycle))
+    deferred = surface_needed and not with_surface
+    surface_needed = surface_needed and with_surface
     # Only immutable arrays are shared; all HTTP and checkpoint writes stay on one thread.
     with ThreadPoolExecutor(max_workers=1, thread_name_prefix="chart-rain-prefetch") as downloads:
         surface = (downloads.submit(prepare_surface, model, cycle, hour, root, base, set(completed),
@@ -306,6 +312,9 @@ def produce_lead(model, cycle, hour, root, existing, publish, *, force=False, ch
             for domain, selected in cropped.items():
                 if not done(product, domain):
                     emit(product, domain, draw(selected, product, domain))
+        if deferred:
+            return {"complete": False, "pending": "Surface inputs are still loading",
+                    "pending_reason": policy.SURFACE_LOADING, **{key: round(value, 3) for key, value in timings.items()}}
         if surface is None:
             return {"complete": True, **{key: round(value, 3) for key, value in timings.items()}}
         try:

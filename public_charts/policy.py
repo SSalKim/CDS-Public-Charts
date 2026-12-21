@@ -18,6 +18,9 @@ MODEL_SOURCE_CHECK_DELAY = {"icon": timedelta(hours=2, minutes=30)}
 # minute, so an unusually early release is still caught. Each start is the earliest first detection
 # of 2026-11-25..12-03 (UTC, after the cycle time) less 10-15 minutes. ICON keeps its check delay.
 SLOW_PROBE_SECONDS = 600
+# Pending reason of a lead whose upper-air charts went ahead while its surface inputs still load
+# (producer.produce_lead with_surface=False, parallel.prefetch_or_defer; 12-21, user).
+SURFACE_LOADING = "surface_inputs_loading"
 _SOURCE_FIRST_SEEN = {"gfs": (3, 15), "aigfs": (3, 20), "cmc": (3, 35), "aifs": (5, 5), "ukmo": (5, 15)}
 FAST_PROBE_AFTER = {**{(model, hour): timedelta(hours=h, minutes=m) for model, (h, m) in _SOURCE_FIRST_SEEN.items()
                        for hour in (0, 6, 12, 18)},
