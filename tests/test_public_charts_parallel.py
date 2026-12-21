@@ -3,6 +3,7 @@ import hashlib
 import io
 import json
 import os
+import re
 from pathlib import Path
 import sys
 import tempfile
@@ -723,6 +724,36 @@ class StagingTests(unittest.TestCase):
             self.assertEqual(sorted(hours), [0, 6])
             self.assertTrue(refreshed)
 
+    def test_an_idle_run_hands_over_as_soon_as_it_stops_taking_leads(self):
+        """Nothing running and no new lead allowed: waiting out the window only delays the next run."""
+        with tempfile.TemporaryDirectory() as directory:
+            started, hours = time.monotonic(), []
+            execute_leads(LeadQueue([], set(), 10), directory, 1, lambda item, staged: hours.append(item["hour"]),
+                          renderer=every_product_renderer, refresh=lambda: [], refresh_seconds=.1, idle_seconds=60,
+                          can_schedule=lambda: True, can_prepare=lambda: time.monotonic()-started < .5)
+            self.assertLess(time.monotonic()-started, 20)
+            self.assertEqual(hours, [])
+
+    def test_the_handover_waits_for_running_leads_and_ready_work_can_still_extend_it(self):
+        for extends, expected in ((False, [0]), (True, [0, 6])):
+            with self.subTest(extends=extends), tempfile.TemporaryDirectory() as directory:
+                queue, hours, running, extended = LeadQueue([target(), target(hour=6)], set(), 10), [], [], []
+
+                def can_schedule():
+                    # As BatchWindow.extend: ready work found while the window closes reopens it.
+                    if extends and running and not extended and queue.operational_waiting():
+                        extended.append(True)
+                    return True
+
+                execute_leads(queue, directory, 1,
+                              lambda item, staged: hours.append(item["hour"]) if not staged.get("partial") else None,
+                              renderer=every_product_renderer, started=lambda item, active: running.append(item),
+                              refresh=lambda: [], refresh_seconds=60, idle_seconds=60,
+                              can_schedule=can_schedule,
+                              # The window closes while the first lead runs.
+                              can_prepare=lambda: not running or bool(extended) and len(running) < 2)
+                self.assertEqual(sorted(hours), expected)
+
     def test_stop_condition_drains_started_work_without_submitting_more(self):
         with tempfile.TemporaryDirectory() as directory:
             stop, hours = threading.Event(), []
@@ -1060,6 +1091,60 @@ class CoordinatorTests(unittest.TestCase):
                           events)
             waited = [event for event in events if event.get("event") == "image_published" and event["hour"] == 6]
             self.assertTrue(waited and all("order_wait_seconds" in event for event in waited))
+
+    def test_images_are_reported_public_only_once_the_r2_index_lists_them(self):
+        """The page reads the R2 index: a deferred or failed index write is retried, not reported."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            args = argparse.Namespace(models=["aifs"], cycle=CYCLE, hours=[0],
+                                      start_cycle=None, dry_run=False, workdir=root / "work", local=False,
+                                      max_leads=2, force=False, workers=1, cache_root=None,
+                                      max_bytes=1_000_000, manifest=root / "manifest.json",
+                                      publish_incremental=True, fail_fast=True,
+                                      publish_interval_seconds=0, state_interval_seconds=3600)
+
+            class Publisher:
+                latest = None
+                calls = []
+
+                def due(self):
+                    return False
+
+                def publish(self, manifest, *, force=False):
+                    self.calls.append((len(manifest["charts"]), force))
+                    print(json.dumps({"event": "index", "call": len(self.calls)}))
+                    return "deferred" if len(self.calls) == 1 else "failed" if len(self.calls) == 2 else "published"
+
+            def execute(queue, work, workers, consume, **kwargs):
+                item = queue.next(set())
+                staged = stage_lead(item, work, set(), renderer=sample_renderer)
+                queue.rendered(item, staged)
+                queue.finished(item, staged["error"])
+                consume(item, staged)
+                deadline = time.monotonic() + 30
+                while '"image_published"' not in sys.stdout.getvalue():
+                    if time.monotonic() > deadline:
+                        self.fail("Publication did not settle")
+                    kwargs["on_idle"]()
+                    time.sleep(.01)
+
+            with patch("public_charts_run.execute_leads", side_effect=execute), \
+                 patch("public_charts_run.verify_public_url"), \
+                 patch("public_charts_run.publish_manifest"), \
+                 patch("public_charts.r2.publisher_from_env", return_value=("required", Publisher())), \
+                 patch("sys.stdout", new_callable=io.StringIO) as output:
+                self.assertEqual(run(args, FakeStore()), 0)
+            events = [json.loads(line) for line in output.getvalue().splitlines() if line.startswith("{")]
+            names = [event.get("event") for event in events if event.get("event") in ("index", "image_published")]
+            self.assertEqual(names[:3], ["index", "index", "index"])
+            self.assertIn("image_published", names[3:])
+
+    def test_the_r2_index_keeps_up_with_every_snapshot(self):
+        from public_charts import r2
+        import public_charts_run
+        source = Path(public_charts_run.__file__).read_text(encoding="utf-8")
+        interval = re.search(r'"--publish-interval-seconds", type=float, default=(\d+)', source)
+        self.assertLessEqual(r2.MIN_INDEX_SECONDS, int(interval.group(1)))
 
     def test_drive_state_is_written_once_per_interval_and_always_at_the_end(self):
         with tempfile.TemporaryDirectory() as directory:

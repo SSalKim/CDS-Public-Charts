@@ -35,16 +35,20 @@ def read_json(path, default):
         return default
 
 
-def write_json(path, value):
+def write_bytes(path, payload):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_suffix(".tmp")
-    temporary.write_text(json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n", encoding="utf-8")
+    temporary.write_bytes(payload)
     temporary.replace(path)
 
 
 def manifest_bytes(payload):
     return (json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
+
+
+def write_json(path, value):
+    write_bytes(path, manifest_bytes(value))
 
 def current_render_keys(rows):
     return {key for key,row in rows.items() if policy.render_is_current(row)}
@@ -347,14 +351,14 @@ def run(args, store=None):
     # Private Drive state and the Drive manifest copy are rewritten at most this often during a
     # run; the final snapshot always writes both before cleanup can run.
     state_interval = getattr(args, "state_interval_seconds", 60)
-    last_drive_write, state_dirty, drive_manifest = None, False, None
+    last_drive_write, state_dirty, drive_manifest, written_manifest = None, False, None, None
     remote = None
     source_monitor = None
     from public_charts.kma_gate import KmaReleaseGate
     kma_gate=KmaReleaseGate() if not local else None
     from public_charts.publish_order import PublishOrder
     publish_order = PublishOrder(report=lambda event: print(json.dumps(event), flush=True))
-    r2 = None
+    r2 = r2_mode = None
     if not local:
         from public_charts import r2 as r2_publication
         try:
@@ -409,7 +413,7 @@ def run(args, store=None):
                              "pending_delete_after": state.get("pending_delete_after", {})})
 
     def snapshot(final=False):
-        nonlocal last_publication, publication_dirty, last_drive_write, state_dirty, drive_manifest, order_recheck
+        nonlocal last_publication, publication_dirty, last_drive_write, state_dirty, drive_manifest, order_recheck, written_manifest
         state_dirty = state_dirty or publication_dirty
         drive_due = final or last_drive_write is None or time.monotonic() - last_drive_write >= state_interval
         drive_failed = False
@@ -433,7 +437,8 @@ def run(args, store=None):
         held = set() if final or local else publish_order.held(rows, publication_metrics.keys(), queue.unfinished_leads(),
                                                                 uploading_keys)
         manifest = policy.public_manifest([row for row in kept if policy.row_key(row) not in held] if held else kept)
-        previous = read_json(args.manifest, {})
+        # This process is the file's only writer, so the copy in memory saves parsing ~20 MB each time.
+        previous = written_manifest if written_manifest is not None else read_json(args.manifest, {})
         if previous.get("charts") == manifest["charts"] and previous.get("models") == manifest["models"]:
             manifest = previous
         if drive_due and not drive_failed and (final or manifest != drive_manifest):
@@ -448,17 +453,24 @@ def run(args, store=None):
                                   "http_status": error.http_status}), flush=True)
         if drive_due and not drive_failed:
             last_drive_write = time.monotonic()
-        write_json(args.manifest, manifest)
+        payload = manifest_bytes(manifest)
+        write_bytes(args.manifest, payload)
+        written_manifest = manifest
         write_json(work / "cleanup-plan.json", {"namespace": "cds-public-charts-v1", "folder_id": store.folder_id,
-                   "manifest_sha256": hashlib.sha256(manifest_bytes(manifest)).hexdigest(), "delete_ids": delete_ids,
+                   "manifest_sha256": hashlib.sha256(payload).hexdigest(), "delete_ids": delete_ids,
                    **({"storage_folders": store.storage_folders} if len(drive_accounts) > 1 else {})})
         if args.publish_incremental:
             publish_manifest(ROOT)
+        status = None
         if r2:
             # Git stays authoritative during dual-write; R2 failures never stop production.
-            r2_publication.safe_publish(r2, manifest, force=final)
+            status = r2_publication.safe_publish(r2, manifest, force=final)
         last_publication = time.monotonic()
-        publication_dirty = False
+        # The page reads the R2 index: images it does not list yet are not published (nor reported so),
+        # and the next interval tries again.
+        publication_dirty = not final and r2_mode == "required" and status in ("deferred", "failed")
+        if publication_dirty:
+            return kept, delete_ids
         now = datetime.now(timezone.utc)
         retained_keys = {policy.row_key(row) for row in manifest["charts"]}
         queue.mark_published(retained_keys)

@@ -13,12 +13,26 @@ from . import policy
 from .chart_style import KIM_LAYOUT_COLORS, PUBLIC_PROFILE, kim_layout_enabled, winter_composite_size
 from .diagnostics import interpolate
 from .extended_sources import ExtraFields, winter_fields
+from .fast_paths import spread_colours
 from .plotter import render
 from .quality import closed_contour_predicate, display_fields
 from .sources import MODELS, collect, accumulation_hours, korea_grid, NotReady
 
 CUMULATIVE_WORK_BUDGET_SECONDS = 300
 INPUT_WORK_BUDGET_SECONDS = 180
+
+
+_FROZEN = False
+
+
+def collect_garbage():
+    """Free a drawn figure's reference cycles. What is alive after the first chart (libraries, map
+    outlines) stays for the life of the process, so later passes skip it: ~0.1 s less per chart."""
+    global _FROZEN
+    gc.collect()
+    if not _FROZEN:
+        gc.freeze()
+        _FROZEN = True
 
 
 def crop(arrays, domain):
@@ -155,20 +169,19 @@ def palette_quantize(frame, reserved_keys=None):
     fixed = _rgb(unique[kept])
     rest = _rgb(unique[leftover])
     # Weight leftover colours by area, capped so a large near-fill cannot take every slot.
-    sample = np.repeat(rest, np.minimum(counts[leftover], 64), axis=0)
-    spare = PALETTE_COLORS - len(kept)
-    reduced = Image.fromarray(sample.reshape(1, -1, 3).astype(np.uint8)).quantize(
-        spare, method=Image.Quantize.MAXCOVERAGE, dither=Image.Dither.NONE)
-    extra = np.asarray(reduced.getpalette()[:3 * spare], dtype=np.int64).reshape(-1, 3)
+    # Pillow's MAXCOVERAGE palette of those colours, computed without building and mapping the image.
+    extra = spread_colours(rest, np.minimum(counts[leftover], 64), PALETTE_COLORS - len(kept))
     palette = np.vstack([fixed, extra]).astype(np.float32)
     colours = _rgb(unique).astype(np.float32)
     nearest = np.empty(len(unique), dtype=np.int64)
     palette_norm = (palette ** 2).sum(1)
+    twice = 2 * palette.T
     for start in range(0, len(unique), 4096):
-        block = colours[start:start + 4096]
-        # Exact for 8-bit values in float32; the first (fixed) entry wins ties.
-        distance = (block ** 2).sum(1)[:, None] - 2 * block @ palette.T + palette_norm[None, :]
-        nearest[start:start + 4096] = distance.argmin(1)
+        # The squared distance without the colour's own norm, negated. Exact for 8-bit values in
+        # float32; the first (fixed) entry wins ties.
+        closeness = colours[start:start + 4096] @ twice
+        closeness -= palette_norm
+        nearest[start:start + 4096] = closeness.argmax(1)
     mapped = palette.astype(np.uint8)[nearest][inverse].reshape(pixels.shape)
     return Image.fromarray(mapped)
 
@@ -309,7 +322,7 @@ def produce_lead(model, cycle, hour, root, existing, publish, *, force=False, ch
                       contour_filter=closed_contour_predicate(arrays, cycle), diagnostic_snowfall=diagnostic_snow,
                       diagnostic_label="Diagnostic" if diagnostic_snow else None,
                       return_frame=True, panel=panel)
-        gc.collect()
+        collect_garbage()
         timings["plot_seconds"] += time.monotonic() - started
         if progress:
             progress("product_finished", {"product": product, "domain": domain,
