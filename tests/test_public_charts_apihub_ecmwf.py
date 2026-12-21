@@ -152,6 +152,53 @@ class ApihubEcmwfTest(unittest.TestCase):
         self.assertNotIn(KEY, text)
         self.assertEqual(client.records[0]["file"], apihub.file_path("nhem", CYCLE, 252))
 
+    def test_leads_share_one_decoded_cache_and_download_each_file_once(self):
+        # 12-21 12Z: lead 264 downloaded nhem 252 again, which lead 252 had just fetched into its own workspace.
+        shared = Path(self.temp.name) / "shared"
+        session = Session([nhem_file(252), nhem_file(240), nhem_file(264)])
+        lead252 = Client(Path(self.temp.name) / "lead252" / "grib-cache", session)
+        lead264 = Client(Path(self.temp.name) / "lead264" / "grib-cache", session)
+        with mock.patch.dict(os.environ, {apihub.SHARED_ENV: str(shared)}), redirect_stdout(io.StringIO()):
+            for client, hours in ((lead252, (252, 240)), (lead264, (264, 252))):
+                for hour in hours:
+                    apihub.fetch(client, CYCLE, hour, {"precipitation"}, "nhem")
+        self.assertEqual([path.rsplit("_h", 1)[1][:3] for path in session.calls], ["252", "240", "264"])
+        self.assertEqual(lead264.hits, 1)
+        self.assertEqual(sorted(path.name for path in (shared / CYCLE).glob("*.npz")),
+                         ["nhem-240.npz", "nhem-252.npz", "nhem-264.npz"])
+        self.assertEqual(list(shared.rglob("*.tmp")) + list(shared.rglob("*.grb")), [])
+        self.assertFalse((lead252.root / apihub.DIRECTORY).exists())
+        # Without the variable each client keeps its own cache, as before.
+        alone = Client(Path(self.temp.name) / "alone" / "grib-cache", Session([nhem_file(252)]))
+        with redirect_stdout(io.StringIO()):
+            apihub.fetch(alone, CYCLE, 252, {"precipitation"}, "nhem")
+        self.assertTrue((alone.root / apihub.DIRECTORY / CYCLE / "nhem-252.npz").exists())
+
+    def test_a_torn_or_partial_shared_file_is_never_read(self):
+        shared = Path(self.temp.name) / "shared"
+        client = Client(Path(self.temp.name) / "lead" / "grib-cache", Session([nhem_file(252), nhem_file(252)]))
+        with mock.patch.dict(os.environ, {apihub.SHARED_ENV: str(shared)}), redirect_stdout(io.StringIO()):
+            apihub.fetch(client, CYCLE, 252, {"precipitation"}, "nhem")
+            path = shared / CYCLE / "nhem-252.npz"
+            path.write_bytes(path.read_bytes()[:100])   # another writer cut short: the hash no longer matches
+            fields = apihub.fetch(client, CYCLE, 252, {"precipitation"}, "nhem")
+        self.assertEqual(len(client.session.calls), 2)
+        self.assertAlmostEqual(float(fields["precipitation"].values.mean()), 12, places=3)
+
+    def test_shared_cache_drops_the_oldest_files_above_its_limit(self):
+        shared = Path(self.temp.name) / "shared"
+        session = Session([nhem_file(hour) for hour in (240, 252, 264)])
+        client = Client(Path(self.temp.name) / "lead" / "grib-cache", session)
+        with mock.patch.dict(os.environ, {apihub.SHARED_ENV: str(shared)}), redirect_stdout(io.StringIO()):
+            apihub.fetch(client, CYCLE, 240, {"precipitation"}, "nhem")
+            size = (shared / CYCLE / "nhem-240.npz").stat().st_size
+            with mock.patch.object(apihub, "SHARED_MAX_BYTES", int(size * 2.5)):
+                for hour in (252, 264):
+                    os.utime(shared / CYCLE / f"nhem-{hour - 12:03}.npz", (1, 1))
+                    apihub.fetch(client, CYCLE, hour, {"precipitation"}, "nhem")
+        names = sorted(path.name for path in (shared / CYCLE).iterdir())
+        self.assertEqual(names, ["nhem-252.json", "nhem-252.npz", "nhem-264.json", "nhem-264.npz"])
+
     def test_unpublished_file_waits_then_falls_back_after_the_cycle_is_old(self):
         session = Session([b"file is not exist " + KEY.encode(), b"file is not exist"])
         client = Client(self.root, session)
