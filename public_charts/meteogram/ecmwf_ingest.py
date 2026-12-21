@@ -9,10 +9,18 @@ A run stays up to its time budget (GitHub's per-job limit is generous, the Worke
 behind the running one); a heartbeat in ``done.json`` tells consumers the ingest is alive.
 
 Writes only ``stage/ecmwf/`` keys, never meteogram/index.json, so it needs no lock with the collector.
+
+Connection failures (12-21, user: charts later than the open data): APIHUB often answers with connect
+timeouts for minutes. They used to share the quota backoff (60/120/300 s), so one burst cost 5-25 min
+(12-20 00Z: h0 waited 05:43-06:10 UTC), and on 12-21 00Z one runner timed out on every request from
+06:31 to 07:26 UTC while the next run, on a fresh runner, fetched h150-h360 at once. Now a connection
+failure is retried after ``NETWORK_RETRY_SECONDS``; once the cycle has started publishing, failures
+lasting ``NETWORK_STUCK_SECONDS`` end the run so the queued run starts on another machine.
 """
 from datetime import datetime, timedelta, timezone
 import json
 import os
+import socket
 import tempfile
 import time
 
@@ -25,6 +33,9 @@ GIVE_UP_HOURS = 9.0        # a lead still missing this long after its cycle is m
 POLL_SECONDS = 10.0
 BACKOFF_SECONDS = (60.0, 120.0, 300.0)   # after a deferred answer (quota 403, 5xx, timeouts)
 HEARTBEAT_SECONDS = 120.0
+NETWORK_RETRY_SECONDS = 15.0    # after a connect/read timeout or a dropped connection (not quota, not 5xx)
+NETWORK_STUCK_SECONDS = 600.0   # connection failures this long with leads already out end the run
+HOST = "apihub-pub.kma.go.kr"
 LEAD_ATTEMPTS = 3
 KEEP_HOURS = 36            # staged cycles older than this are deleted
 LOOKBACK_HOURS = 20
@@ -45,6 +56,20 @@ def parse(cycle):
     return datetime.strptime(cycle, "%Y%m%d%H").replace(tzinfo=timezone.utc)
 
 
+def network_failure(reason):
+    """True for a request that got no HTTP answer at all (``kma_ecmwf_<requests exception>``)."""
+    reason = str(reason)
+    return reason.startswith("kma_ecmwf_") and not reason.startswith(("kma_ecmwf_http_", "kma_ecmwf_quota"))
+
+
+def addresses(host=HOST):
+    """The host's resolved addresses, logged with connection failures (a dead address in rotation?)."""
+    try:
+        return sorted({item[4][0] for item in socket.getaddrinfo(host, 443, proto=socket.IPPROTO_TCP)})
+    except OSError:
+        return []
+
+
 class Ingest:
     def __init__(self, storage, files, *, now=lambda: datetime.now(timezone.utc), sleep=time.sleep,
                  clock=time.monotonic, emit=print, upper_leads=()):
@@ -54,6 +79,9 @@ class Ingest:
         self.attempts = {}
         self.last_beat = {}
         self.delay, self.deferrals = POLL_SECONDS, 0
+        self.network_since = None   # clock() of the first connection failure in a row
+        self.stuck = False
+        self.progress = {}          # cycle -> datetime of the last staged lead
         self.summary = {"staged": 0, "failed": 0, "cycles": []}
 
     # --- state ------------------------------------------------------------------------------
@@ -62,12 +90,16 @@ class Ingest:
             body = self.storage.get(stage.done_key(cycle))
             record = json.loads(body.decode("utf-8")) if body else {}
             self.state[cycle] = {"leads": set(record.get("leads", ())), "failed": set()}
+            try:
+                self.progress[cycle] = datetime.fromisoformat(record["progress"])
+            except (KeyError, TypeError, ValueError):
+                pass
         return self.state[cycle]
 
     def beat(self, cycle, complete=False):
         record = self.state[cycle]
         self.storage.put(stage.done_key(cycle), stage.state_body(cycle, record["leads"], record["failed"],
-                                                                  complete, self.now()),
+                                                                  complete, self.now(), self.progress.get(cycle)),
                          cache_control=stage.FRESH, content_type="application/json")
         self.last_beat[cycle] = self.clock()
 
@@ -79,14 +111,13 @@ class Ingest:
         downloaded = self.clock()
         size = os.path.getsize(path)
         try:
+            # The charts first (user 12-21: the charts matter more than the Meteogram).
+            chart = self.stage_chart(path, cycle, lead) if stage.chart_lead(lead) else None
             previous = mg.previous_lead("ecmwf", cycle, lead)
             fields = ecmwf_kma.decode(path, lead, previous, upper=lead in self.upper_leads, meteogram_upper=True)
             blob = stage.pack(stage.crop(fields), cycle, lead)
             self.storage.put(stage.lead_key("mg", cycle, lead), blob, cache_control=stage.IMMUTABLE,
                              content_type="application/octet-stream", max_bytes=stage.MAX_BYTES)
-            chart = None
-            if stage.chart_lead(lead):
-                chart = self.stage_chart(path, cycle, lead)
         finally:
             os.unlink(path)
         self.emit({"event": "ecmwf_ingest_lead", "cycle": cycle, "lead": lead, "bytes": size,
@@ -120,17 +151,32 @@ class Ingest:
             try:
                 self.stage_lead(cycle, lead)
             except base.SourceDeferred as error:
-                # Quota (HTTP 403), server errors, timeouts: never a lead failure. Stop this pass and wait
-                # longer each time, so a spent quota costs a few tiny requests instead of every lead.
-                self.delay = BACKOFF_SECONDS[min(self.deferrals, len(BACKOFF_SECONDS) - 1)]
-                self.deferrals += 1
-                until = getattr(self.files, "blocked_until", None)
-                if until is not None:   # quota spent: nothing to ask before the reset
-                    self.delay = max(self.delay, (until - self.now()).total_seconds())
-                self.emit({"event": "ecmwf_ingest_deferred", "cycle": cycle, "lead": lead,
-                           "reason": str(getattr(error, "reason", error))[:80], "wait_seconds": self.delay})
+                # Quota (HTTP 403), server errors, timeouts: never a lead failure. Stop this pass and wait.
+                reason = str(getattr(error, "reason", error))[:80]
+                event = {"event": "ecmwf_ingest_deferred", "cycle": cycle, "lead": lead, "reason": reason}
+                if network_failure(reason):
+                    # No answer at all: retry soon instead of the quota backoff.
+                    self.delay = NETWORK_RETRY_SECONDS
+                    if self.network_since is None:
+                        self.network_since = self.clock()
+                    failing = self.clock() - self.network_since
+                    event.update(failing_seconds=round(failing), addresses=addresses())
+                    if record["leads"] and failing >= NETWORK_STUCK_SECONDS:
+                        self.stuck = True
+                        self.emit({**event, "event": "ecmwf_ingest_network_stuck"})
+                        return False
+                else:
+                    # HTTP 403/429/5xx: wait longer each time, so a spent quota costs a few tiny requests.
+                    self.network_since = None
+                    self.delay = BACKOFF_SECONDS[min(self.deferrals, len(BACKOFF_SECONDS) - 1)]
+                    self.deferrals += 1
+                    until = getattr(self.files, "blocked_until", None)
+                    if until is not None:   # quota spent: nothing to ask before the reset
+                        self.delay = max(self.delay, (until - self.now()).total_seconds())
+                self.emit({**event, "wait_seconds": self.delay})
                 return False
             except base.NotReady:
+                self.network_since = None
                 self.delay, self.deferrals = POLL_SECONDS, 0
                 if self.now() - parse(cycle) > timedelta(hours=GIVE_UP_HOURS):
                     record["failed"].add(lead)
@@ -147,6 +193,8 @@ class Ingest:
                     self.beat(cycle)
                 continue
             record["leads"].add(lead)
+            self.progress[cycle] = self.now()
+            self.network_since = None
             self.delay, self.deferrals = POLL_SECONDS, 0
             self.summary["staged"] += 1
             self.beat(cycle)
@@ -158,14 +206,16 @@ class Ingest:
         for cycle in order:
             self.load(cycle)
         pending = [cycle for cycle in order if not self.done(cycle)]
-        while pending and self.clock() < deadline:
+        while pending and self.clock() < deadline and not self.stuck:
             for cycle in list(pending):
                 if self.pass_cycle(cycle, deadline):
                     self.beat(cycle, complete=True)
                     pending.remove(cycle)
                     self.emit({"event": "ecmwf_ingest_complete", "cycle": cycle,
                                "leads": len(self.state[cycle]["leads"]), "failed": sorted(self.state[cycle]["failed"])})
-            if not pending or self.clock() >= deadline:
+                if self.stuck:
+                    break
+            if not pending or self.clock() >= deadline or self.stuck:
                 break
             for cycle in pending:
                 if self.clock() - self.last_beat.get(cycle, -1e9) >= HEARTBEAT_SECONDS:
@@ -173,6 +223,9 @@ class Ingest:
             self.sleep(max(0.0, min(self.delay, deadline - self.clock())))
         self.summary["cycles"] = [{"cycle": cycle, "leads": len(self.state[cycle]["leads"]),
                                    "failed": len(self.state[cycle]["failed"])} for cycle in order]
+        if self.stuck:
+            # Leave now: the run the Worker keeps queued starts on another runner (another address).
+            self.summary["stopped"] = "network_stuck"
         self.emit({"event": "ecmwf_ingest_summary", **self.summary})
         return self.summary
 

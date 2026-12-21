@@ -20,6 +20,7 @@ from .sources import (AIGFS_BASES, CANADA_BASES, ECMWF_BASES, GFS_BASES, NotRead
 INTERVAL_SECONDS = 60
 MAX_CHECKS_PER_MINUTE = 60
 LOOKAHEAD = 4
+APIHUB_CONNECT_SECONDS = 10
 
 
 def identity(target):
@@ -69,19 +70,23 @@ def _check_index(payload, kind):
 
 def probe_source(target):
     """Observe representative inputs only; full GRIB validation remains in collect."""
-    deadline=time.monotonic()+20
+    urls=probe_sources(target)
+    # The APIHUB probe may use its whole connect timeout; the open data keeps its own 20 s after it.
+    deadline=time.monotonic()+20+(APIHUB_CONNECT_SECONDS if any(kind == "apihub" for _,kind in urls) else 0)
     failures, retry_after, missing, rate_limited = [], 60, False, False
     with requests.Session() as session:
         session.headers["User-Agent"]="CDS-public-source-monitor/1.0"
-        for url,kind in probe_sources(target):
+        for url,kind in urls:
             remaining=deadline-time.monotonic()
             if remaining <= 0:
                 break
             started=datetime.now(timezone.utc).isoformat()
             if kind == "apihub":
                 from . import apihub_ecmwf
+                # APIHUB often takes several seconds to accept a connection; 3 s gave only
+                # ApihubProbeError on 12-21 00Z, so the APIHUB lead was never seen.
                 found=apihub_ecmwf.probe(session,target["cycle"],target["hour"],
-                                         timeout=(min(3,remaining),min(8,remaining)))
+                                         timeout=(min(APIHUB_CONNECT_SECONDS,remaining),min(8,remaining)))
                 detected=datetime.now(timezone.utc).isoformat()
                 if found:
                     return {"available":True,"source_id":hashlib.sha256(url.encode()).hexdigest(),

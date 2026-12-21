@@ -74,8 +74,31 @@ class StageFormatTest(unittest.TestCase):
         self.assertFalse(r2.KEY_PATTERN.fullmatch("stage/ecmwf/x/y.npz"))
 
     def test_chart_leads(self):
-        self.assertEqual([lead for lead in (90, 96, 99, 102, 150, 252, 253) if stage.chart_lead(lead)],
-                         [96, 102, 150, 252])
+        self.assertEqual([lead for lead in (0, 1, 3, 90, 96, 99, 102, 144, 147, 150, 153, 252, 253, 360)
+                          if stage.chart_lead(lead)], [0, 3, 90, 96, 99, 102, 144, 150, 252, 360])
+        # Every step the Korea snow and rain chains read is staged, so the charts download no asia file.
+        for hour in (252, 360):
+            self.assertTrue(all(stage.chart_lead(step) for step in base.native_steps("ecmwf", hour)))
+
+    def test_charts_stop_waiting_for_a_stalled_ingest_but_the_meteogram_waits(self):
+        now = datetime(2026, 12, 21, 7, 0, tzinfo=timezone.utc)
+        objects = {}
+        charts = stage.StageReader(objects.get, clock=lambda: now.timestamp(), state_ttl=0,
+                                   stall_seconds=stage.STALL_SECONDS)
+        meteogram = stage.StageReader(objects.get, clock=lambda: now.timestamp(), state_ttl=0)
+        objects[stage.done_key(CYCLE)] = stage.state_body(CYCLE, [144], [], False, now - timedelta(seconds=30),
+                                                          now - timedelta(seconds=120))
+        for reader in (charts, meteogram):
+            with self.assertRaises(base.NotReady):            # staging moves: wait
+                reader.fields("asia", CYCLE, 150)
+        objects[stage.done_key(CYCLE)] = stage.state_body(CYCLE, [144], [], False, now - timedelta(seconds=30),
+                                                          now - timedelta(minutes=20))
+        self.assertIsNone(charts.fields("asia", CYCLE, 150))      # heartbeat only, no lead for 20 min
+        with self.assertRaises(base.NotReady):
+            meteogram.fields("mg", CYCLE, 150)
+        objects[stage.done_key(CYCLE)] = stage.state_body(CYCLE, [], [], False, now - timedelta(seconds=30))
+        with self.assertRaises(base.NotReady):                # old state without progress: as before
+            charts.fields("asia", CYCLE, 0)
 
 
 class IngestTest(unittest.TestCase):
@@ -153,6 +176,58 @@ class IngestTest(unittest.TestCase):
             self.assertEqual(waits[0], 60.0)
             self.assertEqual(max(waits), 300.0)
             self.assertTrue(any(event["event"] == "ecmwf_ingest_deferred" for event in events))
+
+    def network_run(self, leads, ready=2, deadline=1500.0):
+        now = datetime(2026, 12, 21, 6, 30, tzinfo=timezone.utc)
+
+        class Timeouts(FakeFiles):
+            def get(self, cycle, lead):
+                if lead >= ready:
+                    self.calls.append(lead)
+                    raise base.SourceDeferred("kma_ecmwf_ConnectTimeout")
+                return super().get(cycle, lead)
+
+        work, out = tempfile.TemporaryDirectory(), tempfile.TemporaryDirectory()
+        self.addCleanup(work.cleanup)
+        self.addCleanup(out.cleanup)
+        storage = collector.LocalStorage(out.name)
+        events, waits, tick = [], [], [0.0]
+
+        def sleep(seconds):
+            waits.append(seconds)
+            tick[0] += seconds
+        job = ecmwf_ingest.Ingest(storage, Timeouts(work.name), now=lambda: now, sleep=sleep, emit=events.append,
+                                  clock=lambda: tick[0])
+        with mock.patch.object(ecmwf_ingest, "addresses", return_value=["192.0.2.1"]), \
+                mock.patch.object(mg, "leads", lambda model, cycle: leads):
+            summary = job.run(deadline=deadline, order=[CYCLE])
+        return job, storage, summary, events, waits
+
+    def test_connection_failures_retry_soon_and_a_stuck_runner_hands_over(self):
+        job, storage, summary, events, waits = self.network_run([0, 1, 2, 3])
+        self.assertEqual(sorted(job.state[CYCLE]["leads"]), [0, 1])
+        self.assertEqual(set(waits), {ecmwf_ingest.NETWORK_RETRY_SECONDS})   # never the 60-300 s quota backoff
+        self.assertEqual(summary.get("stopped"), "network_stuck")
+        stuck = [event for event in events if event["event"] == "ecmwf_ingest_network_stuck"]
+        self.assertEqual(len(stuck), 1)
+        self.assertGreaterEqual(stuck[0]["failing_seconds"], ecmwf_ingest.NETWORK_STUCK_SECONDS)
+        self.assertEqual(stuck[0]["addresses"], ["192.0.2.1"])
+        self.assertLess(sum(waits), ecmwf_ingest.NETWORK_STUCK_SECONDS + 60)
+        state = json.loads(storage.get(stage.done_key(CYCLE)))
+        self.assertIn("progress", state)
+        self.assertFalse(state["complete"])
+
+    def test_connection_failures_before_the_first_lead_keep_the_run(self):
+        job, _, summary, events, waits = self.network_run([0, 1], ready=0)
+        self.assertNotIn("stopped", summary)
+        self.assertFalse(any(event["event"] == "ecmwf_ingest_network_stuck" for event in events))
+        self.assertGreater(sum(waits), 1400)
+
+    def test_network_failure_reasons(self):
+        self.assertTrue(ecmwf_ingest.network_failure("kma_ecmwf_ConnectTimeout"))
+        self.assertTrue(ecmwf_ingest.network_failure("kma_ecmwf_ChunkedEncodingError"))
+        for reason in ("kma_ecmwf_http_403", "kma_ecmwf_http_503", "kma_ecmwf_quota_wait", "apihub_download_queue"):
+            self.assertFalse(ecmwf_ingest.network_failure(reason), reason)
 
     def test_quota_wait_until_midnight_kst_sends_no_requests(self):
         from public_charts.meteogram.ecmwf_kma import KmaEcmwfFiles, next_quota_reset
