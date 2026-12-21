@@ -15,7 +15,7 @@ from .diagnostics import interpolate
 from .extended_sources import ExtraFields, winter_fields
 from .plotter import render
 from .quality import closed_contour_predicate, display_fields
-from .sources import MODELS, collect, accumulation_hours, NotReady
+from .sources import MODELS, collect, accumulation_hours, korea_grid, NotReady
 
 CUMULATIVE_WORK_BUDGET_SECONDS = 300
 INPUT_WORK_BUDGET_SECONDS = 180
@@ -39,6 +39,23 @@ def crop(arrays, domain):
         if "precipitation_latitude" in arrays:
             selected.update(precipitation_latitude=rain_lat[yi], precipitation_longitude=rain_lon[xi])
     return selected
+
+
+def korea_fields(model, cycle, hour, root, base, *, include_precipitation=False, include_products=False,
+                 upper_level=200, deadline=None):
+    """The Korea map's fields: APIHUB ECMWF 00/12 UTC from the 0.1 deg asia file (no 0.25 deg value is
+    interpolated onto it; user 12-21: Korea always at asia 0.1 deg), every other source cut from ``base``."""
+    if korea_grid(model, cycle, root) is None:
+        return crop(base, "hkor")
+    arrays, _, _ = collect(model, cycle, hour, root, include_precipitation=include_precipitation and bool(hour),
+                           upper_level=upper_level, deadline=deadline, include_products=include_products, grid="asia")
+    if include_precipitation and not hour:
+        arrays = {**arrays, "precipitation": np.zeros_like(arrays["pressure_msl"], dtype=np.float64)}
+    return crop(arrays, "hkor")
+
+
+def upper_level(cycle):
+    return 300 if "gph300" in policy.products(cycle) else 200
 
 
 def compose(frames, vertical, cycle=None):
@@ -180,11 +197,12 @@ def prepare_surface(model, cycle, hour, root, base, completed, force, checkpoint
     products = bool(policy.surface_products(cycle))
     if hour or products:
         base, metadata, _ = collect(model, cycle, hour, root, include_precipitation=bool(hour),
-                                   upper_level=300 if "gph300" in policy.products(cycle) else 200,
+                                   upper_level=upper_level(cycle),
                                    deadline=started+INPUT_WORK_BUDGET_SECONDS, include_products=products)
     if not hour:
         base = {**base, "precipitation": np.zeros_like(base["pressure_msl"], dtype=np.float64)}
-    selected = crop(base, "hkor")
+    selected = korea_fields(model, cycle, hour, root, base, include_precipitation=True, include_products=products,
+                            upper_level=upper_level(cycle), deadline=started+INPUT_WORK_BUDGET_SECONDS)
     if progress:
         progress("surface", {"observed_at": datetime.now(timezone.utc).isoformat(),
                              "seconds": round(time.monotonic() - started, 3),
@@ -200,6 +218,10 @@ def prepare_diagnostic(model,cycle,hour,root,base,checkpoint_root,progress,*,cum
     if progress:
         progress("surface_phase",{"phase":"total_diagnostics" if cumulative else "window_diagnostics"})
     total=(extra.total_rain(hour) if hour else None) if cumulative else None
+    if korea_grid(model,cycle,root) is not None:
+        # The winter set's MSLP, rain and 925/850 hPa fields come from the asia file too (korea_fields).
+        base=korea_fields(model,cycle,hour,root,base,include_precipitation=True,upper_level=upper_level(cycle),
+                          deadline=started+INPUT_WORK_BUDGET_SECONDS)
     selected=(winter_fields(extra,base,hour,accumulation_hours(model,hour) or 0,cumulative=cumulative)[0]
               if policy.winter(model,cycle) else crop(base,"hkor"))
     if progress:
@@ -224,15 +246,18 @@ def prefetch_surface(model, cycle, hour, root, base, checkpoint_root):
         prepare_diagnostic(model, cycle, hour, root, base, checkpoint_root, None, cumulative=True)
 
 
-def draw_surface_products(model, cycle, base, done, emit, draw):
-    """anltpw and anlsfc on both maps, after every other chart of the lead (policy.surface_products)."""
+def draw_surface_products(model, cycle, base, done, emit, draw, korea=None):
+    """anltpw and anlsfc on both maps, after every other chart of the lead (policy.surface_products).
+    ``korea``: the Korea map's own fields (korea_fields) when they are not cut from ``base``."""
     names = policy.surface_products(cycle)
     if all(done(product, domain) for product in names for domain in ("asia", "hkor")):
         return
     from .moisture import product_arrays
-    fields = product_arrays(model, cycle, base)
     for domain in ("asia", "hkor"):
-        selected = crop(fields, domain)
+        if all(done(product, domain) for product in names):
+            continue
+        source = korea if domain == "hkor" and korea is not None else base
+        selected = crop(product_arrays(model, cycle, source), domain)
         for product in names:
             if not done(product, domain):
                 emit(product, domain, draw(selected, product, domain))
@@ -293,7 +318,7 @@ def produce_lead(model, cycle, hour, root, existing, publish, *, force=False, ch
 
     started = time.monotonic()
     base, metadata, _ = collect(model, cycle, hour, root, include_precipitation=False,
-                               upper_level=300 if "gph300" in policy.products(cycle) else 200,
+                               upper_level=upper_level(cycle),
                                deadline=started+INPUT_WORK_BUDGET_SECONDS)
     if progress:
         progress("base", {"observed_at": datetime.now(timezone.utc).isoformat(),
@@ -307,11 +332,23 @@ def produce_lead(model, cycle, hour, root, existing, publish, *, force=False, ch
     with ThreadPoolExecutor(max_workers=1, thread_name_prefix="chart-rain-prefetch") as downloads:
         surface = (downloads.submit(prepare_surface, model, cycle, hour, root, base, set(completed),
                                     force, checkpoint_root, progress) if surface_needed else None)
-        cropped = {domain: crop(base, domain) for domain in ("asia", "hkor")}
-        for product in policy.products(cycle):
-            for domain, selected in cropped.items():
-                if not done(product, domain):
-                    emit(product, domain, draw(selected, product, domain))
+        if korea_grid(model, cycle, root) is None:
+            cropped = {domain: crop(base, domain) for domain in ("asia", "hkor")}
+            for product in policy.products(cycle):
+                for domain, selected in cropped.items():
+                    if not done(product, domain):
+                        emit(product, domain, draw(selected, product, domain))
+        else:
+            # The Asia map first: the Korea map reads the asia file, which may still be on its way.
+            for product in policy.products(cycle):
+                if not done(product, "asia"):
+                    emit(product, "asia", draw(base, product, "asia"))
+            if any(not done(product, "hkor") for product in policy.products(cycle)):
+                korea = korea_fields(model, cycle, hour, root, base, upper_level=upper_level(cycle),
+                                     deadline=started+INPUT_WORK_BUDGET_SECONDS)
+                for product in policy.products(cycle):
+                    if not done(product, "hkor"):
+                        emit(product, "hkor", draw(korea, product, "hkor"))
         if deferred:
             return {"complete": False, "pending": "Surface inputs are still loading",
                     "pending_reason": policy.SURFACE_LOADING, **{key: round(value, 3) for key, value in timings.items()}}
@@ -319,6 +356,7 @@ def produce_lead(model, cycle, hour, root, existing, publish, *, force=False, ch
             return {"complete": True, **{key: round(value, 3) for key, value in timings.items()}}
         try:
             base, selected, total = surface.result()
+            korea_surface = selected
         except NotReady as error:
             return {"complete": False, "pending": str(error),
                     "pending_reason": getattr(error,"reason",None),
@@ -378,7 +416,8 @@ def produce_lead(model, cycle, hour, root, existing, publish, *, force=False, ch
                 emit("acrain", "hkor", draw(selected, "acrain", "hkor", accumulation=amount))
             if policy.supports_acrain(cycle, hour):
                 emit("acrain1", "hkor", alias_of=("acrain", "hkor"))
-        draw_surface_products(model, cycle, base, done, emit, draw)
+        draw_surface_products(model, cycle, base, done, emit, draw,
+                              korea=None if korea_grid(model, cycle, root) is None else korea_surface)
     except NotReady as error:
         return {"complete": False, "pending": str(error)}
     return {"complete": policy.expected_keys(model, cycle, hour) <= completed,

@@ -557,6 +557,9 @@ def winter_fields(extra,base,hour,interval,*,cumulative=True):
     version=("v4-rhproxy-sea-full" if policy.aigfs_sea_full(extra.cycle) else "v3-rhproxy-sea-ramp" if policy.aigfs_sea_ramp(extra.cycle) else "v2-rhproxy-sea" if policy.aigfs_sea_rh(extra.cycle)
              else "v1-rhproxy") if extra.model=="aigfs" else (("v4-gapfill" if policy.gfs_snow_gapfill(extra.cycle) else "v3-hourly")
              if extra.model=="gfs" and policy.hourly_gfs_snow(extra.cycle) else "v2")
+    if extra.tag!=extra.model:
+        # APIHUB ECMWF: from 12-21 the base fields (MSLP, rain, 925/850 hPa) are the asia 0.1 deg file's own.
+        version+="-asia0p1"
     target=extra.root/f"{hour:03}"/(f"winter-{version}.npz" if cumulative else f"winter-window-{version}.npz")
     metadata_path=target.with_suffix(".json")
     if target.exists() and metadata_path.exists():

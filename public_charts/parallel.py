@@ -218,7 +218,7 @@ def report_worker(phase, target):
 
 def prepare_lead(target, work):
     """Bounded disk-backed lookahead; no image allocation or Drive credentials."""
-    from .sources import collect
+    from .sources import NotReady, collect, korea_grid
     from .producer import prefetch_surface
     from . import grib_stage
     grib_stage.recorder_from_env()  # charts -> meteogram stage (12-21); None without R2 or with GRIB_STAGE=off
@@ -232,6 +232,15 @@ def prepare_lead(target, work):
                                                 include_precipitation=False,
                                                 upper_level=300 if "gph300" in policy.products(target["cycle"]) else 200,
                                                 deadline=started+180)
+        if korea_grid(target["model"], target["cycle"], root):
+            try:
+                # An APIHUB ECMWF Korea map is drawn from the 0.1 deg asia file (producer.korea_fields): read
+                # it here too. A lead the ECMWF ingest is still staging is read again by the render.
+                collect(target["model"], target["cycle"], target["hour"], root, include_precipitation=False,
+                        upper_level=300 if "gph300" in policy.products(target["cycle"]) else 200,
+                        deadline=started+180, grid="asia")
+            except NotReady:
+                pass
         input_cache.save(work,target,root)
         status = input_status({"observed_at": datetime.now(timezone.utc).isoformat(),
                                "seconds": round(time.monotonic() - started, 3),
