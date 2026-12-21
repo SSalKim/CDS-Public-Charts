@@ -82,7 +82,26 @@ def below_ground_levels(arrays, km):
     return out
 
 
+# display_fields of the last few inputs: every chart of a lead asks again with the same fields, and the
+# below-ground smoothing of all 925-700 hPa fields on UKMO's fine grid took ~0.5 s each time (12-21).
+_DISPLAY_CACHE = []
+_DISPLAY_CACHE_SIZE = 4
+
+
 def display_fields(arrays, cycle, domain="asia", model_id=None):
+    """``_display_fields`` reused while the same field objects are passed again (a new dict each call)."""
+    identity = (cycle, domain, model_id, tuple((key, id(value)) for key, value in arrays.items()))
+    for key, _, out in _DISPLAY_CACHE:
+        if key == identity:
+            return arrays if out is None else dict(out)
+    out = _display_fields(arrays, cycle, domain, model_id)
+    # The input values are kept, so the ids above cannot be reused by other arrays meanwhile.
+    _DISPLAY_CACHE.append((identity, tuple(arrays.values()), None if out is arrays else out))
+    del _DISPLAY_CACHE[:-_DISPLAY_CACHE_SIZE]
+    return out
+
+
+def _display_fields(arrays, cycle, domain="asia", model_id=None):
     """Fields as drawn: from the KMA-style cutover, Asia MSLP is terrain-smoothed for every model.
 
     From the smoothing cutover the width is per model and the 925-700 hPa fields are also smoothed
