@@ -50,6 +50,8 @@ jobs:
       OPENBLAS_NUM_THREADS: '1'
       OMP_NUM_THREADS: '1'
       VERIFY_MAX_DZ_M: ${{ vars.VERIFY_MAX_DZ_M }}
+      # Charts -> meteogram -> verification GRIB stage (grib_stage.py); off turns it off on this side.
+      GRIB_STAGE: ${{ vars.GRIB_STAGE }}
     steps:
       - uses: actions/checkout@v4
         with:

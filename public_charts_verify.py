@@ -55,6 +55,12 @@ def main(argv=None):
         storage = job.ReadThroughStorage(collector.LocalStorage(args.out), remote)
     else:
         storage = collector.R2Storage(r2.client_from_env())
+    from public_charts import grib_stage, sources as chart_sources
+    if grib_stage.enabled():
+        # Charts -> meteogram -> verification (12-21): a cycle the meteogram did not cover still takes the
+        # pressure levels the chart runner staged before downloading them.
+        chart_sources.DECODE_BOX = grib_stage.BOX
+        grib_stage.READER = grib_stage.Reader(storage.get)
     max_dz = float((os.environ.get("VERIFY_MAX_DZ_M") or "").strip() or scores.MAX_DZ_M)
     with requests.Session() as session:
         verifier = job.Verifier(storage, session=session, auth_key=key, work=args.work, emit=emit, max_dz=max_dz,

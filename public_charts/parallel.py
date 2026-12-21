@@ -209,6 +209,8 @@ def prepare_lead(target, work):
     """Bounded disk-backed lookahead; no image allocation or Drive credentials."""
     from .sources import collect
     from .producer import prefetch_surface
+    from . import grib_stage
+    grib_stage.recorder_from_env()  # charts -> meteogram stage (12-21); None without R2 or with GRIB_STAGE=off
     root = child_path(lead_workspace(work, target), "raw-cache")
     report_worker("prepare",target)
     started = time.monotonic()
@@ -241,6 +243,7 @@ def prepare_lead(target, work):
             error["phase"] = "surface"
         return {"error": error,"pid":os.getpid()}
     finally:
+        grib_stage.flush()  # uploads in a background thread; never delays the lead
         gc.collect()
 
 
@@ -248,6 +251,8 @@ def stage_lead(target, work, existing, force=False, raw_override=None, renderer=
     """Keep validated WebPs until the coordinator uploads them; never write Drive."""
     from .producer import produce_lead
     from .sources import NotReady
+    from . import grib_stage
+    grib_stage.recorder_from_env()
 
     model, cycle, hour = target["model"], target["cycle"], target["hour"]
     expected = policy.expected_keys(model, cycle, hour)
@@ -316,6 +321,7 @@ def stage_lead(target, work, existing, force=False, raw_override=None, renderer=
     except Exception as exception:
         error = error_record(exception)
     finally:
+        grib_stage.flush()
         if not raw_override:
             input_cache.save(work,target,raw)
             if error is None:

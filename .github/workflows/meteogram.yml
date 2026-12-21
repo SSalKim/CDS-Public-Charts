@@ -37,6 +37,8 @@ jobs:
       METEOGRAM_KEEP_DAYS: ${{ vars.METEOGRAM_KEEP_DAYS }}
       METEOGRAM_TIE_M: ${{ vars.METEOGRAM_TIE_M }}
       METEOGRAM_UPPER_MODELS: ${{ vars.METEOGRAM_UPPER_MODELS }}
+      # Charts -> meteogram -> verification GRIB stage (grib_stage.py); off turns it off on this side.
+      GRIB_STAGE: ${{ vars.GRIB_STAGE }}
     steps:
       - uses: actions/checkout@v4
         with:

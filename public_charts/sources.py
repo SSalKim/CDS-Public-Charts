@@ -19,6 +19,9 @@ from . import npz
 
 GRAVITY = 9.80665
 LEVELS = (200, 300, 500, 700, 850, 925)
+# (south, north, west, east): when set (the meteogram collector, 12-21), every decoded field is cut to
+# this box, the box grib_stage stages, so staged and downloaded fields share their axes.
+DECODE_BOX = None
 check_cancelled = lambda: None
 BOUNDS = (-5, 85, 20, 220)
 ECMWF_BASES = ("https://ecmwf-forecasts.s3.eu-central-1.amazonaws.com",
@@ -456,9 +459,31 @@ def decode(message, cycle, hour, key):
             meta["packing_error"] = error * (1000 if unit in {"m", "m of water equivalent"} else 1)
         if meta["numberOfMissing"] or not np.isfinite(values).all() or np.any(np.abs(values) >= 1e15):
             raise ValueError(f"Missing or invalid data in {key}")
-        return Decoded(values, lat[yi], lon[xi], meta)
+        result = Decoded(values, lat[yi], lon[xi], meta)
+        if DECODE_BOX is not None:
+            from .grib_stage import crop
+            result = crop(result, DECODE_BOX)
+        return result
     finally:
         ec.codes_release(handle)
+
+
+def decode_message(client, url, byte_range, cycle, hour, key):
+    """``decode(client.get(url, byte_range), ...)`` through the chart -> meteogram stage (grib_stage):
+    the meteogram takes a field the charts already decoded instead of downloading it; the charts record
+    what they decode for it."""
+    from . import grib_stage
+    reader = grib_stage.READER
+    if reader is not None:
+        hit = reader.lookup(url, byte_range, cycle, hour, key)
+        if hit is not None:
+            return Decoded(np.array(hit.values, dtype=np.float32), np.array(hit.latitude), np.array(hit.longitude),
+                           dict(hit.metadata))
+    field = decode(client.get(url, byte_range), cycle, hour, key)
+    recorder = grib_stage.RECORDER
+    if recorder is not None:
+        recorder.add(url, byte_range, cycle, hour, key, field)
+    return field
 
 
 # A mirror that cannot even be connected to (every attempt failed to connect) is tried last for
@@ -576,7 +601,7 @@ class Provider:
             offset, length = int(item["_offset"]), int(item["_length"])
             if offset < 0 or length <= 0:
                 raise NotReady("ECMWF index has an incomplete byte range")
-            result[key] = decode(self.client.get(url, (offset, offset+length-1)), cycle, hour, key)
+            result[key] = decode_message(self.client, url, (offset, offset+length-1), cycle, hour, key)
         return result
 
     def noaa(self, cycle, hour, wanted):
@@ -606,7 +631,7 @@ class Provider:
             if item["length"] <= 0:
                 raise NotReady("NCEP final inventory offset exceeds the published GRIB size")
             first, length = item["offset"], item["length"]
-            result[key] = decode(self.client.get(url, (first, first+length-1)), cycle, hour, key)
+            result[key] = decode_message(self.client, url, (first, first+length-1), cycle, hour, key)
         return result
 
     def sflux(self, cycle, hour):
@@ -626,7 +651,7 @@ class Provider:
         if "length" not in item:
             raise NotReady("GFS sflux PRATE range is not fully indexed")
         first,length=item["offset"],item["length"]
-        return decode(self.client.get(url,(first,first+length-1)),cycle,hour,"precipitation_rate")
+        return decode_message(self.client,url,(first,first+length-1),cycle,hour,"precipitation_rate")
 
     def sflux_surface(self,cycle,hour,wanted):
         self.client.context={"model":self.model,"cycle":cycle,"hour":hour,"source_kind":"sflux"}
@@ -668,7 +693,7 @@ class Provider:
             name = f"{cycle[:8]}T{cycle[8:]}Z_MSC_{model}_{part}_LatLon{resolution}_PT{hour:03}H.grib2"
             def retrieve(filename):
                 return self._mirrors([f"{base}/{relative}{filename}" for base in CANADA_BASES],
-                                     lambda url: decode(self.client.get(url), cycle, hour, key))
+                                     lambda url: decode_message(self.client, url, None, cycle, hour, key))
             try:
                 result[key] = retrieve(name)
             except NotReady:
