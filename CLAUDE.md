@@ -115,7 +115,7 @@
 
 8. **검증 운영 확인**: 응답 점검과 시험 실행은 12-18에 클라우드에서 끝났다(9장). 하루 4번 예약 실행이 돈다.
    - 첫 며칠 동안 런 로그의 `verify_summary`(upper_leads, scored, errors)와 런 시간(25분 예산)을 본다. ICON은 상층 필드당 약 45초, CMC 미러는 GitHub 러너에서 ConnectTimeout이 난 적이 있다.
-   - 결과가 쌓이면 뷰어 `verify.html`에서 확인하고, 고도차 제외 기준(`VERIFY_MAX_DZ_M`, 기본 300 m)을 조정할지 본다.
+   - 결과가 쌓이면 뷰어 `verify.html`에서 확인하고, 고도차 제외 기준(`VERIFY_MAX_DZ_M`, 기본 600 m)을 조정할지 본다.
 
 11. **GRIB 공유 확인 (12-21)**: 일기도 로그의 `grib_stage_put`/`grib_stage_failed`, 가이던스 로그의 `meteogram_grib_stage`(hits/misses)·`meteogram_stage_wait_expired`·GFS 리드 지연을 본다. 끄려면 변수 `GRIB_STAGE=off`(승인 필요). R2 수명 주기 규칙(`stage/grib/` 2일)을 두면 정리가 확실해진다(선택, 승인 필요).
 10. **주간예보가이던스 v2 확인 (12-21)**: 첫 collect에서 KIM·UKMO·CMC·ICON의 `meteogram_upper_skipped`·`meteogram_verify_upper_skipped`·`meteogram_upper`(검증 팩) 이벤트와 런 시간 증가를 본다(UKMO는 등압면 리드당 약 +17초, KIM은 리드당 API 8회). 변수 `METEOGRAM_UPPER_MODELS`가 설정돼 있으면 비우거나 네 모델을 넣어야 켜진다(승인 필요). 검증 런은 `asos_period`(sfctm3) 요청이 성공하는지, 실패 시 sfctm2 매시로 대체되는지, `verify/obs/tastat/`가 생기는지 본다.
@@ -174,7 +174,7 @@
 
 ## 9. 검증 결정 사항 (12-17~18)
 - 관측(12-21 사용자): ASOS는 `kma_sfctm3` 기간 조회(stn 빈칸 = 전 지점, UTC 하루 = KST 09시~다음 날 08시) 한 번으로 받고, 실패하거나 빈 답이면 예전처럼 `kma_sfctm2` 매시 호출로 대체한다. 머리줄 이름이 겹치므로(`RN RN RN RN SD SD SD`) 문서 순서로 열을 읽고 3시간 신적설 `sd3`(3·6…24 KST만, -9면 0)·적설 `sdt`도 저장한다. 관측 아침최저(03:01~09:00)·낮최고(09:01~18:00)는 `sts_ta.php`(disp=0 CSV, 끝난 날만, 발생 시각 포함)를 최근 날짜 한 번에 받아 `verify/obs/tastat/{KST날짜}.json.gz`에 둔다(끝나고 6시간 뒤 확정). 예전 설명: ASOS 매시(`kma_sfctm2`, stn=0, KST 요청) + 국내 레윈존데 원시자료(`upp_raw_down`, 고정 지점 상승 관측만, 층별 위경도로 표류 반영). 관측 파일은 `verify/obs/{asos|sonde}/{UTC날짜}.json.gz`에 영구 보관하고 Meteogram 관측 겹치기에도 쓴다.
-- 지상 예보 = Meteogram 지점 묶음(같은 격자 선택 규칙, 묶음의 `grid.terrain_m`). 2 m 기온은 WMO 감률 0.0065 K/m로 보정(보정 전 `t2m_raw`도 저장), 고도차 300 m 초과 지점 제외. 이슬점·기압·바람·강수는 보정 없음.
+- 지상 예보 = Meteogram 지점 묶음(같은 격자 선택 규칙, 묶음의 `grid.terrain_m`). 2 m 기온은 WMO 감률 0.0065 K/m로 보정(보정 전 `t2m_raw`도 저장), 고도차 600 m 초과 지점 제외(12-22에 300 m에서 올림: 공통 표본에서는 한 모델만 넘어도 지점이 통째로 빠져 97곳 중 북강릉·속초·동해·강릉·제주·서귀포·인제·함양군 8곳이 사라졌다. 지금 모델 격자의 최대 고도차는 524 m라 모두 남는다). 이슬점·기압·바람·강수는 보정 없음.
 - 상층: 00/12 UTC 사이클마다 31.5~40.5N, 122.5~134E 원래 격자 상자(850 T, 700 T·Td, 500 Z, 850·250 바람)를 `verify/upper/`에 잘라 두고(14일), 존데 위치에서 이중선형 내삽. ECMWF 00/12 UTC 상층은 Meteogram 수집기가 어차피 통째로 받는 API허브 e010 gb1(등압면 gh·t·r·u·v 25층 포함, 12-18 확인)에서 12시간 리드마다 같이 잘라 `verify/upper/ecmwf/`에 쓴다(Meteogram index 사이클 항목의 `upper`, 사이클과 함께 만료). 사이클 후 24시간이 지나도 없으면 검증 배치가 오픈데이터 0.1° `-pl`로 채운다. KIM 상층은 API허브 영역 자르기 API `data=P`(사용자 12-18)이고, 변수는 기상청 KIM 표준화 변수목록대로 `hgt`(m)·`T`(K)·`u`·`v`·`rh`(%), 24층 1000~50 hPa(`probe-kma-kim-upper`로 응답 형식 확인).
 - 00/12 UTC만, 지상 6시간·상층 12시간 간격, 모델마다 자기 최대 리드까지, 단 240 h에서 자른다(12-18 사용자; ICON 180, UKMO 168). 채점은 초기일 뒤 12일까지 다시 한다(`SCORE_DAYS`). 강수는 6 h·24 h 누적, ETS·POD·FAR·FBI(0.1/1/5/10 mm).
 - 저장은 합계(n, Σe, Σe², Σ|e|, 분할표)만: `verify/daily/{초기일}.json.gz`(영구), `verify/summary.json`(120일 일별 Day 1~7 합계 + 최근 30일 리드별 합계). 페이지는 summary 하나만 읽는다.

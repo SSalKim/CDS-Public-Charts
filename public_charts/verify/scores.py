@@ -5,8 +5,9 @@ Rules (plan 12-17, user decisions 12-17/12-18; items marked * were proposed and 
   bilinear, so the verified value is the one the meteogram shows.
 - 2 m temperature gets the WMO standard lapse-rate correction, (model terrain - station elevation)
   x 0.0065 K/m; ``t2m_raw`` keeps the uncorrected error. Dewpoint, MSLP, wind, precipitation: none.
-- * Stations whose model terrain differs from the station by more than ``MAX_DZ_M`` (300 m) are left
-  out of that model's surface scores.
+- * Stations whose model terrain differs from the station by more than ``MAX_DZ_M`` are left
+  out of that model's surface scores. 600 m (12-22): with 300 m, one coarse model took 8 of 97 stations
+  (the east coast and Jeju) out of the common sample; the largest difference of any model is 524 m.
 - * 00/12 UTC cycles only, 6-hourly (surface) and 12-hourly (upper air) leads to each model's
   last lead (at most 240 h); ranking pools Day 1-7 (6-168 h).
 - Upper air: the model is bilinearly interpolated at the sonde's reported position at each level.
@@ -18,8 +19,8 @@ Precipitation contingency per threshold: [hits, false alarms, misses, correct ne
 
 Models are compared on the same cases only (12-22, user): a case (cycle, lead, station, variable)
 counts for the page when every model that forecasts that far (``MAX_LEAD``) has it. Until then the lead
-curves mixed samples: CMC held one cycle more (12-17 12 UTC), and each model left out other stations
-(``MAX_DZ_M``), so AIGFS was never scored at four hard coastal and mountain stations. ``sums`` keeps
+curves mixed samples: CMC held one cycle more (12-17 12 UTC), and the 300 m limit took other stations
+out of each model, so AIGFS was never scored at four hard coastal and mountain stations. ``sums`` keeps
 every case of every model; ``paired_sums`` and ``paired_contingency`` hold the common ones.
 """
 from datetime import datetime, timedelta, timezone
@@ -27,7 +28,7 @@ import math
 import statistics
 
 LAPSE_RATE = 0.0065
-MAX_DZ_M = 300.0
+MAX_DZ_M = 600.0
 GROSS_T_K = 15.0
 # Last verified lead of each model (240 h at most, user 12-18).
 MODEL_MAX_LEAD = {"ecmwf": 240, "aifs": 240, "gfs": 240, "aigfs": 240, "cmc": 240, "icon": 180, "ukmo": 168, "kim": 240}
