@@ -10,7 +10,7 @@ import numpy as np
 from public_charts import r2
 from public_charts import sources as base
 from public_charts.meteogram import collector, stations
-from public_charts.verify import job, obs, scores, upper
+from public_charts.verify import archive, job, obs, scores, upper
 
 UTC = timezone.utc
 
@@ -287,6 +287,63 @@ class ScoreTest(unittest.TestCase):
         sums.add("00", "cmc", "mslp", 168, 1.0)
         record = scores.daily_record("20261218", sums, ["gfs", "cmc"], generated_at="x")
         self.assertIn("mslp", scores.summarize_day(record, {"surface": ["gfs", "cmc"], "upper": []})["ranked"])
+
+
+class ArchiveTest(unittest.TestCase):
+    STATIONS = {"47108": {"stn": 108, "lat": 37.57, "lon": 126.97, "elevation_m": 86.0},
+                "47159": {"stn": 159, "lat": 35.1, "lon": 129.03, "elevation_m": 70.0}}
+
+    def test_every_station_value_can_be_read_back(self):
+        leads = list(range(0, 49, 3))
+        source = pack("gfs", "2026121800", leads, -1.234, 186.0)
+        source["stations"]["47108"]["td2m"][leads.index(12)] = None
+        record = json.loads(json.dumps(archive.build("20261218", {("gfs", "2026121800"): source}, self.STATIONS)))
+        self.assertEqual(record["cycles"]["00"]["gfs"]["terrain"], [186.0, None])
+        t2m = archive.values(record, "00", "gfs", "t2m", 0)
+        self.assertEqual(t2m, [-1.23] * 9)  # 0, 6 ... 48 h; nothing is stored past the model's last lead
+        self.assertEqual(archive.values(record, "00", "gfs", "td2m", 0)[2:4], [None, -6.0])
+        self.assertEqual(archive.values(record, "00", "gfs", "precip6", 0)[:2], [None, 1.0])  # two 3 h amounts
+        self.assertEqual(archive.values(record, "00", "gfs", "t2m", 1), [])  # a station without a forecast
+
+    def test_period_extremes_follow_the_guidance(self):
+        # 12 UTC = 21 KST: the first KST day has neither period; the second has both.
+        leads = list(range(0, 49, 3))
+        t2m = [float(lead) for lead in leads]
+        series = {"t2m": t2m, "tmin": [None] * len(leads), "tmax": [None] * len(leads)}
+        # Morning 03-09 KST is +6..+12 h, daytime 09-18 KST is +12..+21 h; the first hour is outside.
+        self.assertEqual(archive.period_extremes("2026121812", leads, [None] * len(leads), series)[:2],
+                         [(None, None), (9.0, 21.0)])
+        # The model's own window counts only when the whole of it lies in the period.
+        starts = [None] * len(leads)
+        for lead, start, low, high in ((9, 6, 4.0, 9.5), (12, 6, 1.0, 30.0), (15, 12, 11.0, 40.0), (24, 18, 0.0, 50.0)):
+            k = leads.index(lead)
+            starts[k], series["tmin"][k], series["tmax"][k] = start, low, high
+        self.assertEqual(archive.period_extremes("2026121812", leads, starts, series)[1], (1.0, 40.0))
+        # No value for a period the forecast does not reach the end of.
+        self.assertEqual(archive.period_extremes("2026121812", leads[:7], starts, {"t2m": t2m[:7]})[1], (9.0, None))
+
+    def test_the_job_keeps_the_forecasts_and_never_loses_a_cycle(self):
+        with tempfile.TemporaryDirectory() as root:
+            storage = collector.LocalStorage(root)
+            leads = list(range(0, 241, 6))
+            collector.put_json(storage, collector.STATIONS_KEY, {"stations": [{"id": "47108", **self.STATIONS["47108"]}]}, "x")
+            cycles = {}
+            for model in ("gfs", "cmc"):
+                key = f"meteogram/station/{model}/2026121800.aaaaaaaaaaaa.json"
+                collector.put_json(storage, key, pack(model, "2026121800", leads, 2.0, 86.0), "x")
+                cycles[model] = {"cycles": {"2026121800": {"stations": key}}}
+            collector.put_json(storage, collector.INDEX_KEY, {"models": cycles}, "x")
+            def run():
+                events = []
+                index = job.Verifier(storage, now=datetime(2026, 12, 19, 12, tzinfo=UTC), emit=events.append).run(steps=("score",))
+                return index["forecast"]["20261218"], [e for e in events if e["event"] == "verify_forecast"]
+            entry, events = run()
+            self.assertEqual((entry["cycles"], len(events)), (2, 1))
+            self.assertEqual(run(), (entry, []))  # same packs: not written again
+            storage.delete("meteogram/station/cmc/2026121800.aaaaaaaaaaaa.json")
+            self.assertEqual(run(), (entry, []))  # an unreadable pack does not shrink the file
+            stored = job.get_gz(storage, entry["key"])
+            self.assertEqual(sorted(stored["cycles"]["00"]), ["cmc", "gfs"])
 
 
 class FakeUpper:
