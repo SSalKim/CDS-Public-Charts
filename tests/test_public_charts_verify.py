@@ -10,7 +10,7 @@ import numpy as np
 from public_charts import r2
 from public_charts import sources as base
 from public_charts.meteogram import collector, stations
-from public_charts.verify import archive, job, obs, scores, upper
+from public_charts.verify import archive, job, obs, scores, station_scores, upper
 
 UTC = timezone.utc
 
@@ -375,6 +375,118 @@ class ArchiveTest(unittest.TestCase):
             self.assertEqual(run(), (entry, []))  # an unreadable pack does not shrink the file
             stored = job.get_gz(storage, entry["key"])
             self.assertEqual(sorted(stored["cycles"]["00"]), ["cmc", "gfs"])
+
+
+class StationScoresTest(unittest.TestCase):
+    """Two stations, every init date from 12-01: the observation is 0 degC and calm at every hour."""
+    STATIONS = {"47108": {"id": "47108", "stn": 108, "elevation_m": 86.0},
+                "47159": {"id": "47159", "stn": 159, "elevation_m": 70.0}}
+    FIRST = datetime(2026, 12, 1, tzinfo=UTC)
+
+    def records(self, count, error, missing=None):
+        """``error(model, day number)`` is that model's temperature on every lead of the day."""
+        leads = list(range(0, 241, 6))
+        result = []
+        for n in range(count):
+            day = (self.FIRST + timedelta(days=n)).strftime("%Y%m%d")
+            packs = {}
+            for model in scores.MODEL_MAX_LEAD:
+                if missing == (model, n):
+                    continue
+                reach = [lead for lead in leads if lead <= scores.MODEL_MAX_LEAD[model]]
+                for hour in scores.CYCLES:
+                    source = pack(model, day + hour, reach, error(model, n), 86.0, precip=2.0 if n % 2 else 0.0)
+                    source["stations"]["47159"] = pack(model, day + hour, reach, 1.0, 70.0, stn="47159")["stations"]["47159"]
+                    packs[model, day + hour] = source
+            result.append(archive.build(day, packs, self.STATIONS))
+        return result
+
+    def observed(self, days):
+        """Hourly values and daily statistics for ``days`` UTC days."""
+        result = station_scores.Observations([108, 159])
+        for n in range(days):
+            day = (self.FIRST + timedelta(days=n)).strftime("%Y%m%d")
+            row = {"108": [0.0, 0.0, 0.5], "159": [0.0, 0.0, 0.0]}
+            result.add_hours({"date": day, "columns": ["ta", "ws", "rn"], "hours": {f"{h:02}": row for h in range(24)}})
+            result.add_day({"date": day, "columns": list(obs.TA_STAT_COLUMNS),
+                            "stations": {"108": [0.0, "0700", 0.0, "1400"], "159": [0.0, "0700", 0.0, "1400"]}})
+        return result
+
+    def build(self, count, days, error, **options):
+        return station_scores.build(self.records(count, error, **options), self.observed(days),
+                                    list(self.STATIONS.values()), generated_at="x")
+
+    def test_no_order_before_enough_init_dates(self):
+        result = self.build(5, 9, lambda model, n: 1.0)
+        near = result["groups"]["d1_3"]
+        # +72 h of 12-05 12 UTC is 12-08 12 UTC, inside the observed days; +168 h is not for most dates.
+        self.assertEqual((near["days"], near["ready"], near["from"], near["to"]), (5, False, "20261201", "20261205"))
+        self.assertEqual(near["ready_on"], "20261218")  # the 14th date, 12-14 12 UTC + 72 h, and the next run
+        self.assertEqual(result["groups"]["d4_7"]["days"], 2)  # 12-01 and 12-02
+        self.assertEqual(result["stations"], {})
+
+    def test_models_that_cannot_be_told_apart_share_the_top(self):
+        # GFS 0.5 degC, ECMWF 0.55 (inside the floor), CMC 3; ICON alternates 0.2 and 1.4: worse on average
+        # but too variable to say so; the others are 2 degC off every day.
+        def error(model, n):
+            return {"gfs": 0.5, "ecmwf": -0.55, "cmc": -3.0}.get(model, (0.2 if n // 3 % 2 else 1.4) if model == "icon" else 2.0)
+        result = self.build(15, 20, error)
+        self.assertTrue(result["groups"]["d1_3"]["ready"])
+        entry = result["stations"]["47108"]["d1_3"]["t2m"]
+        self.assertEqual(entry["order"][:3], ["gfs", "ecmwf", "icon"])
+        self.assertEqual(entry["order"][-1], "cmc")
+        self.assertEqual(entry["near"][:3], [1, 1, 1])
+        self.assertEqual(sum(entry["near"]), 3)
+        self.assertEqual((entry["score"][1], entry["bias"][1]), (0.55, -0.55))
+        # A model that is equal everywhere is never put above another.
+        self.assertEqual(result["stations"]["47159"]["d1_3"]["t2m"]["near"], [1] * 8)
+        self.assertEqual(result["stations"]["47108"]["d1_3"]["extremes"]["order"][0], "gfs")
+
+    def test_a_date_counts_only_with_every_model_and_a_group_only_with_models_that_reach_it(self):
+        result = self.build(5, 20, lambda model, n: 1.0, missing=("icon", 2))
+        self.assertEqual(result["groups"]["d1_3"]["days"], 4)
+        self.assertEqual(result["groups"]["d8_10"]["days"], 5)  # ICON (180 h) is not in Day 8-10
+        self.assertEqual(set(result["groups"]["d8_10"]["models"]), set(scores.MODEL_MAX_LEAD) - {"icon", "ukmo"})
+
+    def test_temperatures_are_also_scored_with_the_elevation_correction(self):
+        # The grid is 200 m above 서울 (+1.3 degC) for GFS only, which is 1.3 degC too cold for it.
+        records = self.records(15, lambda model, n: -1.3 if model == "gfs" else 0.5)
+        for record in records:
+            for models in record["cycles"].values():
+                models["gfs"]["terrain"][0] = 286.0
+                models["cmc"]["terrain"][0] = None  # unknown: drawn, and scored, without a shift
+        observed, stations = self.observed(20), list(self.STATIONS.values())
+        entry = station_scores.build(records, observed, stations, generated_at="x")["stations"]["47108"]["d1_3"]
+        self.assertEqual((entry["t2m"]["order"][-1], entry["t2m"]["score"][-1]), ("gfs", 1.3))
+        for name in ("t2m_corrected", "extremes_corrected"):
+            self.assertEqual((entry[name]["order"][0], entry[name]["score"][0]), ("gfs", 0.0))
+            self.assertEqual(entry[name]["score"][entry[name]["order"].index("cmc")], 0.5)
+        self.assertNotIn("wind_corrected", entry)
+        # The same when the archive holds more stations than the guidance.
+        other = station_scores.build(records, station_scores.Observations([159]), stations[1:], generated_at="x")
+        self.assertEqual(other["groups"]["d1_3"]["days"], 0)
+        aligned = station_scores.align(records[0], stations[1:])
+        self.assertEqual(aligned["cycles"]["00"]["gfs"]["terrain"], [70.0])
+
+    def test_rain_needs_rain(self):
+        result = self.build(15, 20, lambda model, n: 1.0)
+        rain = result["stations"]["47108"]["d1_3"]["rain"]  # 0.5 mm every hour: 3 mm in every 6 h
+        self.assertEqual(rain["score"][0], round(7 / 15, 2))  # the forecasts have rain on every other date
+        self.assertEqual(result["stations"]["47159"]["d1_3"]["rain"], {"periods": 0})
+
+    def test_the_job_writes_the_file_for_the_guidance(self):
+        with tempfile.TemporaryDirectory() as root:
+            storage = collector.LocalStorage(root)
+            collector.put_json(storage, collector.STATIONS_KEY, {"stations": [
+                self.STATIONS["47108"], {**self.STATIONS["47159"], "panel": False}]}, "x")
+            record = self.records(1, lambda model, n: 1.0)[0]
+            job.put_gz(storage, job.forecast_key("20261201"), record)
+            index = {"format": 1, "forecast": {"20261201": {"key": job.forecast_key("20261201")}}}
+            collector.put_json(storage, job.INDEX_KEY, index, "x")
+            job.Verifier(storage, now=datetime(2026, 12, 10, tzinfo=UTC), emit=lambda event: None).run(steps=("summary",))
+            stored = json.loads(storage.get(job.STATIONS_KEY))
+            self.assertEqual(stored["groups"]["d1_3"]["days"], 0)  # no observations stored yet
+            self.assertEqual(stored["min_days"], station_scores.MIN_DAYS)
 
 
 class FakeUpper:

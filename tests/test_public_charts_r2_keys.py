@@ -293,6 +293,7 @@ class RegistryTests(unittest.TestCase):
             r2_keys.METEOGRAM_PACK("kim", "2026122100", "0123456789ab-01234567"),
         "verify/index.json": r2_keys.VERIFY_INDEX,
         "verify/summary.json": r2_keys.VERIFY_SUMMARY,
+        "verify/stations.json": r2_keys.VERIFY_STATIONS,
         "verify/obs/asos/20261221.json.gz": r2_keys.VERIFY_OBS("asos", "20261221"),
         "verify/obs/sonde/20261221.json.gz": r2_keys.VERIFY_OBS("sonde", "20261221"),
         "verify/obs/tastat/20261221.json.gz": r2_keys.VERIFY_OBS("tastat", "20261221"),

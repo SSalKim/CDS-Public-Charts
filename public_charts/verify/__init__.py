@@ -12,5 +12,6 @@ R2 layout (all under ``verify/``):
   forecast/{YYYYMMDD}.json.gz               every station's forecast values of one init date (permanent)
   upper/{model}/{cycle}.{rev}.bin.gz        upper-air box fields, 12-hourly leads (deleted after ~14 days)
   daily/{YYYYMMDD}.json.gz                  score sums of the 00/12 UTC cycles of one init date (permanent)
+  stations.json                             which models fitted each station lately (weekly guidance)
   summary.json                              what the page opens: per-day Day 1-7 sums, 30-day lead sums
 """
