@@ -10,7 +10,8 @@ is used as decoded, everything else is downloaded as before.
 A message is identified by its path below the mirror root, its byte range and the chart key it is
 decoded as, so both pipelines name it the same way whatever mirror served it. Only GRIB messages read
 through ``sources.decode_message`` take part (ECMWF/AIFS open data, GFS pgrb2 and sflux, AIGFS, CMC);
-ICON (remapped) and UKMO (NetCDF) are read their own way and are not staged.
+ICON (remapped, ``icon_record``/``icon_lookup``) and UKMO (NetCDF regions, ``ukmo_record``/``ukmo_lookup``)
+take part through their own hooks (12-21).
 
 In the meteogram process ``sources.DECODE_BOX`` cuts every decoded field to the same ``BOX``, so a
 staged field and a downloaded one always share their axes.
@@ -46,7 +47,17 @@ ROOTS = ("https://ecmwf-forecasts.s3.eu-central-1.amazonaws.com", "https://stora
          "https://data.ecmwf.int/forecasts", "https://noaa-gfs-bdp-pds.s3.amazonaws.com",
          "https://nomads.ncep.noaa.gov/pub/data/nccf/com/gfs/prod",
          "https://nomads.ncep.noaa.gov/pub/data/nccf/com/aigfs/prod",
-         "https://dd.weather.gc.ca", "https://hpfx.collab.science.gc.ca")
+         "https://dd.weather.gc.ca", "https://hpfx.collab.science.gc.ca", "https://opendata.dwd.de/weather/nwp",
+         "https://met-office-atmospheric-model-data.s3.eu-west-2.amazonaws.com")
+# ICON (12-21): the chart's remapped 0.125 deg field, cut to BOX. Both remaps use the same lattice and
+# the same four neighbours per point, so the cut equals the meteogram's own remap of its smaller box.
+ICON_KEY = "icon_remap"
+ICON_PARAMETERS = frozenset({"PMSL", "PS", "HSURF", "FR_LAND", "T_2M", "TD_2M", "RELHUM_2M", "U_10M", "V_10M",
+                             "TOT_PREC", "SNOW_GSP", "SNOW_CON", "TMAX_2M", "TMIN_2M"})
+ICON_PRESSURE = frozenset({"T", "U", "V", "FI", "RELHUM"})
+# UKMO (12-21): the chart's NetCDF region arrays (value[_level], flag_level), cut to BOX; the meteogram
+# reads them only through readers on BOX itself, so every UKMO field of a reader shares one grid.
+UKMO_KEY = "ukmo_region"
 
 
 def enabled(env=None):
@@ -55,7 +66,7 @@ def enabled(env=None):
 
 
 def wanted(key):
-    if key in SURFACE_KEYS:
+    if key in SURFACE_KEYS or key == ICON_KEY or key.startswith(UKMO_KEY + ":"):
         return True
     head, _, level = key.rpartition("_")
     return bool(head) and level.isdigit() and int(level) in LEVELS
@@ -82,6 +93,10 @@ def model_of(path):
         return "aifs"
     if "_MSC_GDPS_" in name:
         return "cmc"
+    if path.startswith("/v1/m/icon/"):
+        return "icon"
+    if path.startswith("/global-deterministic-10km/") or path.startswith("/global/"):
+        return "ukmo"
     return None
 
 
@@ -261,6 +276,35 @@ RECORDER = None
 READER = None
 
 
+def _inside(bounds, box=BOX):
+    south, north, west, east = bounds
+    return box[0] <= south and north <= box[1] and box[2] <= west and east <= box[3]
+
+
+def icon_wanted(parameter, level):
+    return parameter in ICON_PARAMETERS if level is None else parameter in ICON_PRESSURE and int(level) in LEVELS
+
+
+def icon_record(url, cycle, hour, parameter, level, decoded):
+    """Chart side: keep the BOX part of a remapped ICON field (only chart-domain remaps cover BOX)."""
+    if RECORDER is None or not icon_wanted(parameter, level):
+        return
+    RECORDER.add(url, None, cycle, hour, ICON_KEY, decoded)
+
+
+def icon_lookup(url, cycle, hour, parameter, level, bounds):
+    """Meteogram/verification side: the staged field cut to ``bounds``, or None."""
+    if READER is None or not icon_wanted(parameter, level) or not _inside(bounds):
+        return None
+    field = READER.lookup(url, None, cycle, hour, ICON_KEY)
+    if field is None:
+        return None
+    try:
+        return crop(field, bounds)
+    except ValueError:
+        return None
+
+
 def recorder_from_env(env=None):
     """The chart processes' recorder, when R2 is configured and staging is on (else None)."""
     global RECORDER
@@ -278,3 +322,43 @@ def recorder_from_env(env=None):
 def flush():
     if RECORDER is not None:
         RECORDER.flush()
+
+
+def ukmo_record(url, cycle, hour, arrays, meta):
+    """Chart side: keep the BOX part of a UKMO region read (every value and flag array of the file)."""
+    if RECORDER is None:
+        return
+    from .sources import Decoded
+    latitude, longitude = arrays["latitude"], arrays["longitude"]
+    info = {key: meta.get(key) for key in ("url", "variable", "attrs", "bounds_seconds")}
+    for name, values in arrays.items():
+        if name in ("latitude", "longitude"):
+            continue
+        RECORDER.add(url, None, cycle, hour, f"{UKMO_KEY}:{name}",
+                     Decoded(values, latitude, longitude, {"ukmo_meta": json.dumps(info)}))
+
+
+def ukmo_lookup(url, cycle, hour, token, levels, bounds):
+    """Meteogram side: (arrays, meta) as ``ukmo.NativeReader.download`` returns them, or None."""
+    if READER is None or tuple(bounds) != BOX:
+        return None
+    names = [f"value_{level}" for level in levels] + [f"flag_{level}" for level in levels] if levels else ["value"]
+    fields = [READER.lookup(url, None, cycle, hour, f"{UKMO_KEY}:{name}") for name in names]
+    if any(field is None for field in fields):
+        return None
+    try:
+        fields = [crop(field, BOX) for field in fields]
+    except ValueError:
+        return None
+    first = fields[0]
+    if any(not (np.array_equal(field.latitude, first.latitude) and np.array_equal(field.longitude, first.longitude))
+           for field in fields):
+        return None
+    arrays = {"latitude": np.asarray(first.latitude, dtype=np.float64),
+              "longitude": np.asarray(first.longitude, dtype=np.float64)}
+    for name, field in zip(names, fields):
+        arrays[name] = np.asarray(field.values, dtype=np.int8 if name.startswith("flag") else np.float64)
+    info = json.loads(first.metadata["ukmo_meta"])
+    meta = {**info, "cycle": cycle, "hour": hour, "token": token, "levels": list(levels), "bounds": list(BOX),
+            "longitude_version": 1, "staged": True}
+    return arrays, meta

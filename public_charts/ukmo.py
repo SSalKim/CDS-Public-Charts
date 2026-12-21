@@ -143,7 +143,13 @@ class NativeReader:
         if result is None and self.fallback is not None:
             result=self.cached(self.fallback/path.relative_to(self.root),hour,token,levels)
         if result is None:
-            result=self.download(hour,token,levels)
+            from . import grib_stage
+            url=source_url(self.cycle,hour,token)
+            result=None if self.wrap_longitude else grib_stage.ukmo_lookup(url,self.cycle,hour,token,levels,self.bounds)
+            if result is None:
+                result=self.download(hour,token,levels)
+                if not self.wrap_longitude:
+                    grib_stage.ukmo_record(url,self.cycle,hour,*result)
             arrays,meta=result
             path.parent.mkdir(parents=True,exist_ok=True)
             temporary=path.with_name(path.name+f".{uuid.uuid4().hex}.tmp")
