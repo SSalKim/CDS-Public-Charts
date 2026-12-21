@@ -21,8 +21,8 @@ file); the box answer carries no bounds, so the window is taken as the interval 
 lead. Untested through the API: an unknown variable leaves the lead without them.
 
 Pressure levels (12-21, user): the pressure group (``data=P``, one call per variable and level with
-``lvl_lst``, as the verification found 12-18) gives T 925/850/700, u/v 925/850 and hgt 500 every
-``UPPER_STEP`` hours (8 calls, ~33 kB each). At the 12-hourly verification leads of 00/12 UTC the calls
+``lvl_lst``, as the verification found 12-18) gives T 925/850/700, u/v 925/850 and hgt 500 at every
+lead (8 calls, ~33 kB each; 12-21, user: every lead). At the 12-hourly verification leads of 00/12 UTC the calls
 use the verification area instead and add rh 700 and u/v 250, so the verification job does not ask
 the API for the same levels again (``upper``).
 

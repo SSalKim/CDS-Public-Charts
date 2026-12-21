@@ -274,17 +274,15 @@ class PlanTest(unittest.TestCase):
             source.with_upper("2026121300", 6, lat, lon, {})
         # The collector reads ``source.upper`` as the verification dict: the method must not shadow it.
         self.assertFalse(hasattr(mg.MeteogramSource, "upper"))
-        source.model = "ukmo"  # every 3 h only (12-21): upper_fields() is not asked at +7 h
-        self.assertEqual(source.with_upper("2026121300", 7, lat, lon, {}), {})
+        source.model = "ukmo"
         with mock_env(METEOGRAM_UPPER_MODELS="gfs"):  # not collected: never asked
             self.assertEqual(source.with_upper("2026121300", 6, lat, lon, {}), {})
 
     def test_upper_steps_and_verification_leads(self):
         self.assertTrue(mg.upper_wanted("gfs", 7))
-        self.assertTrue(mg.upper_wanted("kim", 9))
-        self.assertFalse(mg.upper_wanted("kim", 10))
-        self.assertTrue(mg.upper_wanted("icon", 12))
-        self.assertFalse(mg.upper_wanted("cmc", 9))
+        # Every lead of every model (12-21, user: finest interval to the last lead).
+        for model, lead in (("kim", 9), ("kim", 10), ("icon", 1), ("cmc", 9), ("ukmo", 7)):
+            self.assertTrue(mg.upper_wanted(model, lead), (model, lead))
         self.assertTrue(mg.verify_lead("kim", "2026122100", 24))
         self.assertFalse(mg.verify_lead("kim", "2026122106", 24))
         self.assertFalse(mg.verify_lead("kim", "2026122100", 252))
@@ -455,11 +453,14 @@ class CollectorTest(unittest.TestCase):
             series = grid.GridSeries.decode(self.storage.get(entry["grid"]))
             self.assertTrue(series.upper_missing(3) and series.upper_missing(6))
             UpperFake.upper_ready = True
-            entry = run()
+            self.assertFalse(run()["complete"])  # tried in this pass already: next try after the spacing
+            entry = run(self.now + timedelta(minutes=collector.UPPER_REPAIR_SPACING_MINUTES))
             self.assertTrue(entry["complete"])
             series = grid.GridSeries.decode(self.storage.get(entry["grid"]))
             self.assertFalse(series.upper_missing(3) or series.upper_missing(6))
             self.assertEqual(float(series.data[grid.FIELD_NAMES.index("t850"), series.leads.index(6), 0, 0]), 6.0)
+            # A level that never comes is asked at most UPPER_REPAIR_TRIES times.
+            self.assertNotIn("upper_tries", series.meta)
             self.assertIn({"event": "meteogram_upper_repaired", "model": "gfs", "cycle": "2026121300", "leads": [3, 6]},
                           self.events)
             # A cycle too old to repair is finished as it is (self.now is 5 h after the cycle).
@@ -471,6 +472,16 @@ class CollectorTest(unittest.TestCase):
             self.assertFalse(entry["complete"])
             entry = run(self.now + timedelta(hours=collector.UPPER_REPAIR_HOURS - 4))
             self.assertTrue(entry["complete"])
+            # A level that never comes is asked UPPER_REPAIR_TRIES times, then the cycle is complete.
+            self.storage = collector.LocalStorage(tempfile.mkdtemp(dir=self.temp.name))
+            collector.put_json(self.storage, collector.STATIONS_KEY, {"stations": []}, collector.FRESH)
+            spacing = timedelta(minutes=collector.UPPER_REPAIR_SPACING_MINUTES)
+            for attempt in range(collector.UPPER_REPAIR_TRIES - 1):
+                self.assertFalse(run(self.now + attempt * spacing)["complete"], attempt)
+            self.assertFalse(run(self.now + (collector.UPPER_REPAIR_TRIES - 1) * spacing - timedelta(minutes=1))["complete"])
+            entry = run(self.now + (collector.UPPER_REPAIR_TRIES - 1) * spacing)  # the last try
+            self.assertTrue(entry["complete"])
+            self.assertEqual(entry["upper_tries"]["9"][0], collector.UPPER_REPAIR_TRIES)
 
     def test_station_list_uploaded_later_repacks_complete_cycles(self):
         self.storage.delete(collector.STATIONS_KEY)

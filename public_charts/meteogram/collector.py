@@ -38,6 +38,10 @@ LOOKBACK_HOURS = 30
 # sflux, 3-9 leads a cycle had no upper-air values), a few leads a pass, while the cycle is this young.
 UPPER_REPAIR_HOURS = 18
 UPPER_REPAIR_PER_PASS = 6
+# Tries per lead (kept in the grid header), so a level a source never publishes at some lead costs
+# a few requests, not one every pass for 18 hours.
+UPPER_REPAIR_TRIES = 3
+UPPER_REPAIR_SPACING_MINUTES = 15
 WORKERS = 4
 # Longest stretch one model/cycle may fill before the others get their turn (12-18: APIHUB ECMWF at
 # ~60 s per lead used the whole 20-minute budget and starved ICON/UKMO/AIGFS/KIM).
@@ -260,6 +264,9 @@ class Collector:
                 grid = self.new_grid(source, model, cycle, variant)
                 if grid is None:
                     return
+            if entry and entry.get("upper_tries"):
+                # The index is written every run, the grid only when it changes: tries live there.
+                grid.meta["upper_tries"] = dict(entry["upper_tries"])
             added = self.fill(source, grid)
             added += self.repair_upper(source, grid)
         except Exception as error:  # one model's failure must not stop the others
@@ -268,6 +275,13 @@ class Collector:
         finally:
             self.close(source)
         if not added:
+            tries = grid.meta.get("upper_tries")
+            if entry and (entry.get("upper_tries") or None) != (tries or None):
+                if tries:
+                    entry["upper_tries"] = dict(tries)
+                else:
+                    entry.pop("upper_tries", None)
+                self.dirty = True
             if entry and not entry.get("complete") and self.complete(grid, source):
                 # Nothing left to repair (the cycle aged out): stop visiting it.
                 entry["complete"] = True
@@ -281,7 +295,14 @@ class Collector:
             return []
         if self.now - parse_cycle(grid.cycle) > timedelta(hours=UPPER_REPAIR_HOURS):
             return []
-        return [lead for lead in grid.filled() if mg.upper_wanted(grid.model, lead) and grid.upper_missing(lead)]
+        tries = grid.meta.get("upper_tries") or {}
+        return [lead for lead in grid.filled() if mg.upper_wanted(grid.model, lead) and grid.upper_missing(lead)
+                and tries.get(str(lead), [0])[0] < UPPER_REPAIR_TRIES]
+
+    def repair_due(self, grid, lead):
+        """At most one try per UPPER_REPAIR_SPACING_MINUTES (a run makes many passes)."""
+        last = (grid.meta.get("upper_tries") or {}).get(str(lead))
+        return last is None or self.now - datetime.fromisoformat(last[1]) >= timedelta(minutes=UPPER_REPAIR_SPACING_MINUTES)
 
     def complete(self, grid, source=None):
         return len(grid.filled()) == len(grid.leads) and not (source is not None and self.upper_holes(grid, source))
@@ -289,9 +310,11 @@ class Collector:
     def repair_upper(self, source, grid):
         """Add pressure-level fields to leads filled without them; returns the leads completed."""
         repaired = []
-        for lead in self.upper_holes(grid, source)[:UPPER_REPAIR_PER_PASS]:
+        for lead in [lead for lead in self.upper_holes(grid, source) if self.repair_due(grid, lead)][:UPPER_REPAIR_PER_PASS]:
             if self.expired():
                 break
+            tries = grid.meta.setdefault("upper_tries", {})
+            tries[str(lead)] = [tries.get(str(lead), [0])[0] + 1, self.now.isoformat(timespec="seconds")]
             try:
                 fields = source.upper_only(grid.cycle, lead, grid.latitude, grid.longitude)
             except base.NotReady:
@@ -301,7 +324,10 @@ class Collector:
                 continue
             if fields:
                 grid.set_upper(lead, fields)
+                tries.pop(str(lead), None)
                 repaired.append(lead)
+        if not grid.meta.get("upper_tries", True):
+            grid.meta.pop("upper_tries")
         if repaired:
             self.emit({"event": "meteogram_upper_repaired", "model": grid.model, "cycle": grid.cycle, "leads": repaired})
         return repaired
@@ -459,7 +485,7 @@ class Collector:
                   "complete": self.complete(grid, source), "bytes": len(blob),
                   "grid_note": grid.meta.get("grid_note"), "stations_rev": self.stations_rev,
                   "updated_at": self.now.isoformat(timespec="seconds")}
-        for name in ("variant", "estimated"):
+        for name in ("variant", "estimated", "upper_tries"):
             if grid.meta.get(name):
                 record[name] = grid.meta[name]
         cycles[grid.cycle] = record
