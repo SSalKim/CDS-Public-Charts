@@ -773,17 +773,35 @@ def collect_rainfall(provider,cycle,hour,interval):
     return np.sum(pieces,axis=0).astype(np.float32),reference,components
 
 
+def korea_grid(model, cycle, root):
+    """"asia" when the Korea map of this cycle is drawn from APIHUB's 0.1 deg asia file, else None
+    (the Korea map is cut from the base grid, as every other model)."""
+    from . import apihub_ecmwf
+    return "asia" if apihub_ecmwf.use(model, cycle, Path(root)/"grib-cache") else None
+
+
 def collect(model, cycle, hour, root, *, include_precipitation=True, upper_level=None, deadline=None,
-            include_products=False):
-    """``include_products`` adds product_fields(model) (and, for AIGFS, the GFS land mask)."""
+            include_products=False, grid=None):
+    """``include_products`` adds product_fields(model) (and, for AIGFS, the GFS land mask).
+
+    ``grid="asia"`` reads an APIHUB ECMWF cycle's 0.1 deg asia file (cut to apihub_ecmwf.KOREA) instead
+    of the 0.25 deg nhem base: the Korea map's own fields (user decision 12-18, Korea at 0.1 deg). It is
+    only valid where ``korea_grid(model, cycle, root)`` is "asia" and keeps its own cache file."""
     if model=="ukmo":
         from .ukmo import collect_ukmo
         return collect_ukmo(cycle,hour,root,deadline=deadline,upper_level=upper_level,include_products=include_products)
     from .apihub_ecmwf import tag
     source_tag = tag(model, cycle, Path(root)/"grib-cache")
+    if grid not in (None, "asia"):
+        raise ValueError("Unsupported collect grid")
+    if grid and korea_grid(model, cycle, root) != grid:
+        raise ValueError("The asia grid is read only for APIHUB ECMWF cycles")
+    suffix = f"-{grid}" if grid else ""
+    if grid:
+        source_tag = f"{source_tag}-{grid}"
     directory = Path(root) / "fields" / cycle / model / f"{hour:03}"
     directory.mkdir(parents=True, exist_ok=True)
-    path, meta_path = directory/"fields.npz", directory/"metadata.json"
+    path, meta_path = directory/f"fields{suffix}.npz", directory/f"metadata{suffix}.json"
     arrays,meta={},{}
     rain = accumulation_hours(model,hour) if include_precipitation else None
     sflux_rain = model=="gfs" and rain is not None
@@ -807,12 +825,12 @@ def collect(model, cycle, hour, root, *, include_precipitation=True, upper_level
         else:
             meta={}
     client = HttpCache(Path(root)/"grib-cache",deadline=deadline)
-    provider = Provider(model, client)
+    provider = Provider(model, client, apihub=grid or "nhem")
     wanted=(required_fields(upper_level=upper_level)|extra)-arrays.keys()
     started = time.perf_counter()
     fields = provider.fetch(cycle, hour, wanted) if wanted else {}
     if "terrain_height" not in arrays:
-        terrain_provider=Provider("gfs" if model=="aigfs" else model,client)
+        terrain_provider=Provider("gfs" if model=="aigfs" else model,client,apihub=grid or "nhem")
         fields.update(terrain_provider.fetch(cycle,0,{"terrain_height"}))
     if "land_mask" in expected and "land_mask" not in arrays:
         # AIGFS's sea correction of its carried-down humidity uses the GFS land mask, as in winter.
@@ -844,7 +862,7 @@ def collect(model, cycle, hour, root, *, include_precipitation=True, upper_level
     previous_sources=meta.get("sources",[])
     meta = {"collector_version": collector_version, "model": model, "cycle": cycle, "hour": hour,
             "source_tag": source_tag,
-            "precipitation_hours": rain, "grid_degrees": MODELS[model]["grid"],
+            "precipitation_hours": rain, "grid_degrees": .1 if grid else MODELS[model]["grid"],
             "precipitation_grid":rain_grid,
             "terrain_qc":{"terrain_source_model":"gfs" if model=="aigfs" else model,
                           "uses_reference_terrain":model=="aigfs","has_forecast_surface_pressure":model!="aigfs"},
@@ -852,7 +870,8 @@ def collect(model, cycle, hour, root, *, include_precipitation=True, upper_level
             "sources": previous_sources+client.records, "statistics": {"requests": client.requests, "bytes": client.bytes,
                                                       "cache_hits": client.hits,"field_cache_hits":client.field_cache_hits,
                                                       "seconds": round(time.perf_counter()-started, 2)}}
-    temporary = path.with_suffix(".tmp")
+    # A prepare worker and a render worker of one lead may store the same file at once: own temporary names.
+    temporary = path.with_suffix(f".{uuid.uuid4().hex}.tmp")
     with temporary.open("wb") as handle:
         npz.save(handle, **arrays)
     temporary.replace(path)
