@@ -472,11 +472,16 @@ def smooth_valid(value, sigma, valid_mask=None):
     return np.divide(values,weights,out=np.zeros_like(values),where=weights>1e-8)
 
 
-def extrema_candidates(value, latitude, longitude, radius_km, prominence, high, valid_mask=None, smooth_km=None):
+def extrema_candidates(value, latitude, longitude, radius_km, prominence, high, valid_mask=None, smooth_km=None,
+                       cache=None):
     """Find distinct closed extrema, rejecting flat and weak undulations.
 
     smooth_km sets the pre-smoothing in kilometres so every model is judged at the same
     effective resolution; without it the legacy 0.8-cell smoothing is used.
+
+    cache: a dict kept by the caller while ``value`` and ``valid_mask`` stay alive; the two
+    Gaussian smoothings (which do not depend on high or prominence) are computed once per
+    value, mask, smoothing and radius (12-21: a chart asked for the same ones 4-8 times).
     """
     lat_step = float(np.median(np.abs(np.diff(latitude))))
     lon_step = float(np.median(np.abs(np.diff(longitude))))
@@ -487,10 +492,20 @@ def extrema_candidates(value, latitude, longitude, radius_km, prominence, high, 
     if valid_mask is not None and not np.any(valid_mask):
         return []
     sigma = .8 if smooth_km is None else (smooth_km / (111 * lat_step), smooth_km / (111 * .8 * lon_step))
-    smooth = smooth_valid(np.asarray(value, dtype=float),sigma,valid_mask)
+    key = None if cache is None else (id(value), id(valid_mask), sigma)
+    smooth = None if key is None else cache.get(key)
+    if smooth is None:
+        smooth = smooth_valid(np.asarray(value, dtype=float),sigma,valid_mask)
+        if key is not None:
+            cache[key] = smooth
     allowed = valid_mask
     search = smooth if allowed is None else np.where(allowed,smooth,-np.inf if high else np.inf)
-    background = smooth_valid(smooth,(max(2,ry/2),max(2,rx/2)),allowed)
+    background_key = None if key is None else (*key, ry, rx)
+    background = None if background_key is None else cache.get(background_key)
+    if background is None:
+        background = smooth_valid(smooth,(max(2,ry/2),max(2,rx/2)),allowed)
+        if background_key is not None:
+            cache[background_key] = background
     strength = (smooth - background) * (1 if high else -1)
     tolerance = 64*np.finfo(float).eps*max(1, float(np.nanmax(np.abs(value))))
     # Every circular extreme is also extreme in this inscribed, separable rectangle.
@@ -1040,12 +1055,17 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
             rule = kma_center_rule(domain, "temperature_strict" if strict and kind == "temperature" else kind)
             radii = (rule["radius"], rule["radius"]*2) if domain == "asia" and kind in ("pressure", "height") else (rule["radius"],)
             quality_kind = "pressure" if kind == "pressure" else (level or int(product[-3:])) if kind == "height" and not product.startswith("thk") else None
+            # The fields stay alive for this call, so their ids name them in the smoothing cache.
+            smoothed = {}
+            published_hpa = (arrays["pressure_msl_published"]/100 if kind == "pressure"
+                             and "pressure_msl_published" in arrays else None)
 
             def usable(high, prominence):
                 found = {}
                 for radius in radii:
                     for item in extrema_candidates(value, arrays["latitude"], arrays["longitude"], radius,
-                                                   prominence, high, valid_mask, smooth_km=rule["smooth_km"]):
+                                                   prominence, high, valid_mask, smooth_km=rule["smooth_km"],
+                                                   cache=smoothed):
                         if (item[1], item[2]) not in found or item[0] > found[(item[1], item[2])][0]:
                             found[(item[1], item[2])] = item
                 if kind == "pressure" and "pressure_msl_published" in arrays and "terrain_height" in arrays:
@@ -1053,10 +1073,11 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
                     # Caspian low beside the Caucasus). Below the smoothing threshold the published and
                     # drawn values are identical, so lowland centres found there are added too.
                     from .quality import TERRAIN_SMOOTH_LOW
-                    published = arrays["pressure_msl_published"]/100
+                    published = published_hpa
                     for radius in radii:
                         for item in extrema_candidates(published, arrays["latitude"], arrays["longitude"], radius,
-                                                       prominence, high, valid_mask, smooth_km=rule["smooth_km"]):
+                                                       prominence, high, valid_mask, smooth_km=rule["smooth_km"],
+                                                       cache=smoothed):
                             if arrays["terrain_height"][item[1], item[2]] < TERRAIN_SMOOTH_LOW and (
                                     (item[1], item[2]) not in found or item[0] > found[(item[1], item[2])][0]):
                                 found[(item[1], item[2])] = item
