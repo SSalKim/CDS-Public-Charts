@@ -41,13 +41,21 @@ class Kind:
             raise ValueError(f"Fields do not match the template {template}")
         self.regex = "".join(f"(?:{fields[part].regex})" if n % 2 else re.escape(part)
                              for n, part in enumerate(parts))
+        # Chart publication builds ~45,000 keys per snapshot, so the call itself does little.
+        self._match = re.compile(self.regex).fullmatch
+        self._format = "".join("{}" if n % 2 else part for n, part in enumerate(parts)).format
+        self._to_text = {n: fields[name].to_text for n, name in enumerate(self.names) if fields[name].to_text is not str}
 
     def __call__(self, *values, **named):
-        given = dict(zip(self.names, values, strict=False), **named)
-        if len(values) + len(named) != len(self.names) or set(given) != set(self.names):
-            raise TypeError(f"{self.template} takes {', '.join(self.names)}")
-        key = self.template.format(**{name: self.fields[name].to_text(value) for name, value in given.items()})
-        if not re.fullmatch(self.regex, key):
+        if named or len(values) != len(self.names):
+            given = dict(zip(self.names, values), **named)
+            if len(values) + len(named) != len(self.names) or set(given) != set(self.names):
+                raise TypeError(f"{self.template} takes {', '.join(self.names)}")
+            values = [given[name] for name in self.names]
+        if self._to_text:
+            values = [self._to_text[n](value) if n in self._to_text else value for n, value in enumerate(values)]
+        key = self._format(*values)
+        if not self._match(key):
             raise R2Error(f"Unexpected R2 object key: {key[:160]}", operation="key")
         return key
 
