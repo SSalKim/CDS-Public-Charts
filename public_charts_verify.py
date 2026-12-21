@@ -27,7 +27,7 @@ def emit(event):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("command", choices=("run", "probe-kma-obs", "probe-kma-kim-upper"))
+    parser.add_argument("command", choices=("run", "probe-kma-obs", "probe-kma-obs-v2", "probe-kma-kim-upper"))
     parser.add_argument("--steps", default="upper,obs,score,summary")
     parser.add_argument("--models", default=",".join(upper.MODELS), help="upper-air models to cut")
     parser.add_argument("--minutes", type=float, default=25.0)
@@ -40,7 +40,7 @@ def main(argv=None):
         if not key:
             raise SystemExit("KMA_APIHUB_AUTH_KEY is not set")
         with requests.Session() as session:
-            run = probe.probe if args.command == "probe-kma-obs" else probe.probe_kim_upper
+            run = {"probe-kma-obs": probe.probe, "probe-kma-obs-v2": probe.probe_obs_v2}.get(args.command, probe.probe_kim_upper)
             run(session, key, emit=lambda line: print(line, flush=True))
         return 0
     models = [model.strip() for model in args.models.split(",") if model.strip()]

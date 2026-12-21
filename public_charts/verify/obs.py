@@ -23,6 +23,10 @@ import requests
 from .. import apihub_aux
 
 ASOS_URL = "https://apihub-pub.kma.go.kr/api/typ01/url/kma_sfctm2.php"
+# Period query (12-21, user): tm1..tm2 with stn empty returns every station for every hour at once.
+ASOS_PERIOD_URL = "https://apihub-pub.kma.go.kr/api/typ01/url/kma_sfctm3.php"
+# Daily temperature statistics (12-21, user): observed morning minimum / daytime maximum.
+STS_TA_URL = "https://apihub-pub.kma.go.kr/api/typ01/url/sts_ta.php"
 SONDE_URL = "https://apihub-pub.kma.go.kr/api/typ01/url/upp_raw_down.php"
 KST = timedelta(hours=9)
 ATTEMPTS = 3

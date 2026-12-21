@@ -106,3 +106,27 @@ def probe_kim_upper(session, auth_key, *, emit=print, now=None):
             body = call({**base, "vars": name, "hf": "12", "lvl_lst": "850"}, f"{kind}:{name}@850")
             if body and body.startswith(b"\x89HDF"):
                 break
+
+
+def probe_obs_v2(session, auth_key, *, emit=print, now=None):
+    """probe-kma-obs-v2 (12-21, user): the period ASOS endpoint ``kma_sfctm3`` (stn empty = all stations)
+    and the daily temperature statistics ``sts_ta`` (observed morning minimum / daytime maximum).
+    Prints the help header and a few rows of each; the key is masked."""
+    now = now or datetime.now(timezone.utc)
+    end = (now + obs.KST - timedelta(hours=1)).replace(minute=0, second=0, microsecond=0)
+    start = end - timedelta(hours=3)
+    for label, url, params in (
+            ("sfctm3", obs.ASOS_PERIOD_URL, {"tm1": start.strftime("%Y%m%d%H%M"), "tm2": end.strftime("%Y%m%d%H%M"),
+                                             "stn": "", "help": "1"}),
+            ("sts_ta", obs.STS_TA_URL, {"tm1": (end - timedelta(days=3)).strftime("%Y%m%d"),
+                                        "tm2": end.strftime("%Y%m%d"), "stn_id": "0", "help": "1", "disp": "1"}),
+            ("sts_ta_disp0", obs.STS_TA_URL, {"tm1": (end - timedelta(days=1)).strftime("%Y%m%d"),
+                                              "tm2": end.strftime("%Y%m%d"), "stn_id": "0", "help": "1", "disp": "0"})):
+        try:
+            text = obs.fetch_text(session, url, params, auth_key, label=label) or ""
+        except obs.ObsError as error:
+            emit(json.dumps({"event": "probe_obs_v2_failed", "kind": label, "error": str(error)}))
+            continue
+        lines = text.splitlines()
+        emit(json.dumps({"event": "probe_obs_text", "kind": label, "lines": len(lines), "chars": len(text),
+                         "head": lines[:60], "last_rows": lines[-3:]}, ensure_ascii=False))
