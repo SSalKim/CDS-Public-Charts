@@ -6,11 +6,13 @@ collector and the chart pipeline no longer download the same ~68 MB file:
 
 * ``mg-{lead}``    the Meteogram decode (``ecmwf_kma.decode``) cut to ``CROP`` (meteogram and
                    sonde-verification boxes plus margin), float32.
-* ``asia-{lead}``  the chart decode (``apihub_ecmwf.decode(..., "asia")``) for the leads the Korea
-                   diagnostics read, read back by ``apihub_ecmwf.Files`` before it downloads.
+* ``asia-{lead}``  the chart decode (``apihub_ecmwf.decode(..., "asia")``) for every lead the Korea
+                   diagnostics read (``CHART_LEADS``), read back by ``apihub_ecmwf.Files`` before it
+                   downloads.
 * ``done.json``    which leads are staged, which the ingest gave up on, and a heartbeat. A consumer
                    that finds no object waits while the heartbeat is fresh and downloads itself
-                   otherwise, so a dead ingest costs nothing but the old duplicate download.
+                   otherwise, so a dead ingest costs nothing but the old duplicate download. The
+                   charts also stop waiting when no lead was staged for ``STALL_SECONDS``.
 """
 from datetime import datetime, timezone
 import io
@@ -23,10 +25,16 @@ import requests
 PREFIX = "stage/ecmwf/"
 # South, north, west, east (deg): the sonde verification box (31.5-40.5N, 122.5-134E) with margin.
 CROP = (31.0, 41.0, 122.0, 134.5)
-# Leads whose chart decode (asia 0.1 deg Korea diagnostics) is staged: the drawn leads and the
-# earlier steps their window rainfall and snow chains read, all 6-hourly from 96 h.
-CHART_FIRST_LEAD = 96
+# Leads whose chart decode (asia 0.1 deg Korea diagnostics) is staged: every native accumulation step
+# (sources.native_steps: 3-hourly to 144 h, 6-hourly after), because the winter snow chain of a drawn
+# 252-360 h lead walks all of them from 0 h. With only the 6-hourly leads from 96 h staged, the chart
+# runner downloaded ~40 asia files (0-141 h, ~2.6 GB) one at a time before the first 252 h chart
+# (12-20 00Z: 07:31-08:00 UTC, first chart 17:01 KST, later than the open data).
+CHART_LEADS = frozenset(range(0, 145, 3)) | frozenset(range(150, 361, 6))
 FRESH_SECONDS = 360
+# A chart consumer stops waiting for a lead when the ingest has staged nothing for this long although
+# its heartbeat is fresh (stuck on connection timeouts: 12-21 00Z it heartbeat for 55 min without a lead).
+STALL_SECONDS = 300
 IMMUTABLE = "public, max-age=31536000, immutable"
 FRESH = "no-cache"
 MAX_BYTES = 48 * 1024 * 1024
@@ -41,7 +49,7 @@ def done_key(cycle):
 
 
 def chart_lead(lead):
-    return lead >= CHART_FIRST_LEAD and lead % 6 == 0
+    return lead in CHART_LEADS
 
 
 def _plain(value):
@@ -88,18 +96,26 @@ def unpack(blob, cycle, lead):
                              item["m"]) for key, item in header["fields"].items()}
 
 
-def state_body(cycle, leads, failed, complete, now=None):
+def state_body(cycle, leads, failed, complete, now=None, progress=None):
+    """``progress``: when the ingest last staged a lead of this cycle (None before the first)."""
     now = now or datetime.now(timezone.utc)
-    return json.dumps({"cycle": cycle, "leads": sorted(leads), "failed": sorted(failed), "complete": bool(complete),
-                       "updated": now.isoformat(timespec="seconds")}, separators=(",", ":")).encode("utf-8")
+    record = {"cycle": cycle, "leads": sorted(leads), "failed": sorted(failed), "complete": bool(complete),
+              "updated": now.isoformat(timespec="seconds")}
+    if progress is not None:
+        record["progress"] = progress.isoformat(timespec="seconds")
+    return json.dumps(record, separators=(",", ":")).encode("utf-8")
 
 
 class StageReader:
     """Reads staged leads through ``get(key) -> bytes | None``. A missing lead while the ingest is
-    alive raises ``NotReady`` (wait for it); a dead, finished or giving-up ingest returns None."""
+    alive raises ``NotReady`` (wait for it); a dead, finished or giving-up ingest returns None.
 
-    def __init__(self, get, *, clock=time.time, state_ttl=15.0):
-        self.get, self.clock, self.state_ttl = get, clock, state_ttl
+    ``stall_seconds`` (the charts): also stop waiting when the ingest is alive but has staged nothing
+    for that long, so a stuck ingest never holds the charts; the Meteogram keeps waiting (None), so it
+    adds no direct APIHUB downloads next to the charts'."""
+
+    def __init__(self, get, *, clock=time.time, state_ttl=15.0, stall_seconds=None):
+        self.get, self.clock, self.state_ttl, self.stall_seconds = get, clock, state_ttl, stall_seconds
         self._state = {}
 
     def state(self, cycle):
@@ -122,7 +138,15 @@ class StageReader:
             updated = datetime.fromisoformat(state["updated"]).timestamp()
         except (KeyError, ValueError):
             return False
-        return 0 <= self.clock() - updated <= FRESH_SECONDS
+        if not 0 <= self.clock() - updated <= FRESH_SECONDS:
+            return False
+        if self.stall_seconds is not None and state.get("progress"):
+            try:
+                progress = datetime.fromisoformat(state["progress"]).timestamp()
+            except ValueError:
+                return False
+            return self.clock() - progress <= self.stall_seconds
+        return True
 
     def fields(self, kind, cycle, lead):
         try:

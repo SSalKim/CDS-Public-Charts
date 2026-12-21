@@ -23,6 +23,10 @@ FAST_PROBE_AFTER = {**{(model, hour): timedelta(hours=h, minutes=m) for model, (
                        for hour in (0, 6, 12, 18)},
                     **{("ecmwf", hour): timedelta(hours=7, minutes=20) for hour in (0, 12)},
                     **{("ecmwf", hour): timedelta(hours=6, minutes=15) for hour in (6, 18)}}
+# ECMWF 00/12 UTC from KMA APIHUB (apihub_ecmwf.use): its 0.25 deg nhem files reach 252 h about 7 h
+# after the cycle (12-18: h252 16:00 KST, h360 16:36 KST), half an hour before the open data, so the
+# 1-minute probing starts at 6:45 instead of 7:20 (12-20 00Z: first seen only at 07:30 UTC).
+APIHUB_FAST_PROBE_AFTER = timedelta(hours=6, minutes=45)
 ZERO_ACRAIN_CUTOVER = "2026111612"
 MODEL_START_CYCLE = {"ecmwf": "2026111606", "icon": "2026111612", "ukmo": "2026111800"}
 TITLES = {"aifs": "ECMWF AIFS-Single (N320)", "gfs": "NCEP GFS (C768 L127)",
@@ -280,6 +284,10 @@ def source_probe_wait(model, cycle, now):
         raise ValueError("Timezone-aware time required")
     start = parse_cycle(cycle)
     offset = FAST_PROBE_AFTER.get((model, start.hour))
+    if model == "ecmwf" and start.hour in (0, 12):
+        from . import apihub_ecmwf
+        if apihub_ecmwf.use(model, cycle):
+            offset = APIHUB_FAST_PROBE_AFTER
     remaining = 0 if offset is None else (start + offset - now).total_seconds()
     return min(SLOW_PROBE_SECONDS, max(0, remaining))
 

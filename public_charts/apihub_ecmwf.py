@@ -224,7 +224,8 @@ class Files:
             from . import r2
             reader = getattr(self.client, "_stage_reader", None)
             if reader is None:
-                reader = self.client._stage_reader = ecmwf_stage.StageReader(ecmwf_stage.public_get(r2.PUBLIC_BASE))
+                reader = self.client._stage_reader = ecmwf_stage.StageReader(
+                    ecmwf_stage.public_get(r2.PUBLIC_BASE), stall_seconds=ecmwf_stage.STALL_SECONDS)
             fields = reader.fields("asia", cycle, hour)
         except Exception as error:
             from .sources import NotReady

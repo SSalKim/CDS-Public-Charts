@@ -2,7 +2,7 @@ import io
 import json
 import os
 from contextlib import redirect_stdout
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import tempfile
 import unittest
@@ -180,6 +180,21 @@ class ApihubEcmwfTest(unittest.TestCase):
         self.assertEqual(urls[1][1], "ecmwf")
         with mock.patch.dict(os.environ, {"ECMWF_APIHUB": ""}):
             self.assertEqual(monitor.probe_sources({"model": "ecmwf", "cycle": CYCLE, "hour": 252})[0][1], "ecmwf")
+
+    def test_apihub_cycles_are_probed_every_minute_from_6_45(self):
+        from public_charts import policy
+        start = datetime.strptime(CYCLE, "%Y%m%d%H").replace(tzinfo=timezone.utc)
+        self.assertEqual(policy.source_probe_wait("ecmwf", CYCLE, start + timedelta(hours=6, minutes=45)), 0)
+        self.assertEqual(policy.source_probe_wait("ecmwf", CYCLE, start + timedelta(hours=6, minutes=40)), 300)
+        with mock.patch.dict(os.environ, {"ECMWF_APIHUB": ""}):
+            self.assertEqual(policy.source_probe_wait("ecmwf", CYCLE, start + timedelta(hours=6, minutes=45)), 600)
+
+    def test_monitor_gives_the_apihub_probe_a_long_connect_timeout(self):
+        from public_charts import monitor
+        with mock.patch.object(apihub, "probe", return_value=True) as probe:
+            result = monitor.probe_source({"model": "ecmwf", "cycle": CYCLE, "hour": 252})
+        self.assertTrue(result["available"])
+        self.assertEqual(probe.call_args.kwargs["timeout"][0], monitor.APIHUB_CONNECT_SECONDS)
 
     def test_prune_keeps_kma_checkpoints_like_ecmwf(self):
         import public_charts_runtime as runtime
