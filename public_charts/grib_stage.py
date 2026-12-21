@@ -29,7 +29,8 @@ import time
 
 import numpy as np
 
-PREFIX = "stage/grib/"
+from . import r2_keys
+
 # Verification sonde box (verify.upper.BOX 31.5-40.5N, 122.5-134E) plus half a degree.
 BOX = (31.0, 41.0, 122.0, 134.5)
 FRESH = "no-cache"
@@ -106,7 +107,7 @@ def entry_id(path, byte_range, key):
 
 
 def object_key(model, cycle, hour):
-    return f"{PREFIX}{model}/{cycle}/f{int(hour):03}.npz"
+    return r2_keys.STAGE_GRIB(model, cycle, hour)
 
 
 def crop(decoded, box=BOX):

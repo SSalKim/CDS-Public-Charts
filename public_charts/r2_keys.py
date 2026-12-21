@@ -1,0 +1,115 @@
+"""Every object name this project stores on R2, in one place.
+
+An object kind is declared here once. The declaration is both the function that builds its keys and
+the rule the R2 client (``r2.R2Client``) accepts, so a key cannot be built without being allowed.
+Before 12-22 the allow-list was one regular expression in ``r2.py`` while the names were put together
+in eight modules; four features were stored nowhere because the list was forgotten (#111, #124, #134,
+#146), and only production showed it: dry runs and test stores accepted any name.
+
+To store something new, add a line below and use it:
+
+    THING = Kind("thing/{model}/{cycle}.json", model=MODEL, cycle=CYCLE)
+    client.put(r2_keys.THING("gfs", "2026122200"), body, cache_control=...)
+
+``tests/test_public_charts_r2_keys.py`` reads the production code and fails when an R2 write takes its
+key from anywhere else. The viewer (SSalKim/CDS) and the Worker read these names: do not rename them.
+"""
+import re
+
+from . import r2_refusals
+
+
+class R2Error(RuntimeError):
+    def __init__(self, message, *, operation=None, http_status=None):
+        super().__init__(message)
+        self.details = {key: value for key, value in
+                        {"operation": operation, "http_status": http_status}.items() if value is not None}
+
+
+class Field:
+    """One variable part of a key: the text it may be, and how a value becomes that text."""
+
+    def __init__(self, regex, to_text=str):
+        self.regex, self.to_text = regex, to_text
+
+
+class Kind:
+    """A family of keys. Call it with the template's fields, in template order or by name."""
+
+    def __init__(self, template, **fields):
+        parts = re.split(r"\{(\w+)\}", template)   # literal, field, literal, ...
+        self.template, self.fields, self.names = template, fields, parts[1::2]
+        if set(self.names) != set(fields):
+            raise ValueError(f"Fields do not match the template {template}")
+        self.regex = "".join(f"(?:{fields[part].regex})" if n % 2 else re.escape(part)
+                             for n, part in enumerate(parts))
+        # Chart publication builds ~45,000 keys per snapshot, so the call itself does little.
+        self._match = re.compile(self.regex).fullmatch
+        self._format = "".join("{}" if n % 2 else part for n, part in enumerate(parts)).format
+        self._to_text = {n: fields[name].to_text for n, name in enumerate(self.names) if fields[name].to_text is not str}
+
+    def __call__(self, *values, **named):
+        if named or len(values) != len(self.names):
+            given = dict(zip(self.names, values), **named)
+            if len(values) + len(named) != len(self.names) or set(given) != set(self.names):
+                raise TypeError(f"{self.template} takes {', '.join(self.names)}")
+            values = [given[name] for name in self.names]
+        if self._to_text:
+            values = [self._to_text[n](value) if n in self._to_text else value for n, value in enumerate(values)]
+        key = self._format(*values)
+        if not self._match(key):
+            error = R2Error(f"Unexpected R2 object key: {key[:160]}", operation="key")
+            r2_refusals.note(key, error)   # never reaches the client, so it is noted here
+            raise error
+        return key
+
+
+MODEL = Field(r"[a-z]+")
+CYCLE = Field(r"\d{10}")                                        # YYYYMMDDHH
+DAY = Field(r"\d{8}")
+LEAD = Field(r"\d{3}", lambda hour: f"{int(hour):03}")
+REV = Field(r"[a-f0-9]{12}")
+
+# Charts (r2.py). The state/ objects live in the private bucket.
+MANIFEST_INDEX = "manifest/index.json"
+MANIFEST_RUN = Kind("manifest/runs/{model}/{cycle}.{rev}.json", model=MODEL, cycle=CYCLE, rev=Field(r"[a-f0-9]{16}"))
+CHART_IMAGE = Kind("charts/{model}/{cycle}/{name}", model=MODEL, cycle=CYCLE, name=Field(r"[a-z0-9_]+\.webp"))
+STATE = Kind("state/{name}.gz", name=Field(r"state\.json|manifest\.json"))
+
+# Small status files the viewer and the Worker poll.
+STATUS_RELEASES = "status/releases.json"
+STATUS_COORDINATOR = "status/coordinator.json"
+STATUS_SCHEDULE = "status/schedule.json"
+
+# Weekly guidance (meteogram/). A station pack's revision also names the station list it was built from.
+METEOGRAM_INDEX = "meteogram/index.json"
+METEOGRAM_STATIONS = "meteogram/stations.json"
+METEOGRAM_DEM = Kind("meteogram/dem.{rev}.bin", rev=REV)
+METEOGRAM_GRID = Kind("meteogram/grid/{model}/{cycle}.{rev}.bin", model=MODEL, cycle=CYCLE, rev=REV)
+METEOGRAM_PACK = Kind("meteogram/station/{model}/{cycle}.{rev}.json", model=MODEL, cycle=CYCLE,
+                      rev=Field(r"[a-f0-9]{12}(?:-[a-f0-9]{8})?"))
+
+# Verification (verify/).
+VERIFY_INDEX = "verify/index.json"
+VERIFY_SUMMARY = "verify/summary.json"
+VERIFY_OBS = Kind("verify/obs/{kind}/{day}.json.gz", kind=Field(r"asos|sonde|tastat"), day=DAY)
+VERIFY_DAILY = Kind("verify/daily/{day}.json.gz", day=DAY)
+VERIFY_UPPER = Kind("verify/upper/{model}/{cycle}.{rev}.bin.gz", model=MODEL, cycle=CYCLE, rev=REV)
+
+# Decoded source fields one job hands to the next (deleted after a day or two).
+STAGE_ECMWF_LEAD = Kind("stage/ecmwf/{cycle}/{kind}-{lead}.npz", cycle=CYCLE, kind=Field(r"mg|asia"), lead=LEAD)
+STAGE_ECMWF_DONE = Kind("stage/ecmwf/{cycle}/done.json", cycle=CYCLE)
+STAGE_GRIB = Kind("stage/grib/{model}/{cycle}/f{lead}.npz", model=MODEL, cycle=CYCLE, lead=LEAD)
+
+# Everything declared above, by name. Keep this below the last declaration.
+KINDS = {name: value for name, value in list(globals().items())
+         if name.isupper() and (isinstance(value, Kind) or isinstance(value, str) and "/" in value)}
+PATTERN = re.compile("|".join((kind.regex if isinstance(kind, Kind) else re.escape(kind)) + r"\Z"
+                              for kind in KINDS.values()))
+
+
+def check(key, operation=None):
+    """``key`` itself when it is a declared name, else the error a refused R2 request raises."""
+    if not PATTERN.fullmatch(key):
+        raise R2Error(f"Unexpected R2 object key: {str(key)[:160]}", operation=operation)
+    return key

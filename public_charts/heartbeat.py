@@ -12,7 +12,9 @@ import json
 import threading
 import time
 
-KEY = "status/coordinator.json"
+from .r2_keys import STATUS_COORDINATOR
+
+KEY = STATUS_COORDINATOR
 CACHE_CONTROL = "no-store"
 SCHEMA = 1
 INTERVAL_SECONDS = 120
@@ -23,12 +25,13 @@ def utcnow():
 
 
 class CoordinatorHeartbeat:
-    def __init__(self, client, run_id, attempt, *, wall=utcnow, interval=INTERVAL_SECONDS, emit=None):
+    def __init__(self, client, run_id, attempt, *, wall=utcnow, interval=INTERVAL_SECONDS, emit=None, extra=None):
         if not str(run_id).isdigit() or not str(attempt).isdigit():
             raise ValueError("Heartbeat needs a numeric GitHub run id and attempt")
         self.client, self.run_id, self.attempt = client, int(run_id), int(attempt)
         self.wall, self.interval = wall, interval
         self.emit = emit or (lambda item: print(json.dumps(item), flush=True))
+        self.extra = extra   # fields of the stall alert (watch_targets.fields)
         self.loop_at = wall()
         self.failures = 0
         self.stop = threading.Event()
@@ -36,15 +39,23 @@ class CoordinatorHeartbeat:
 
     @classmethod
     def from_env(cls, env, **kwargs):
-        from . import r2
+        from . import r2, watch_targets
+        kwargs.setdefault("extra", watch_targets.fields)
         return cls(r2.client_from_env(env), env["GITHUB_RUN_ID"], env.get("GITHUB_RUN_ATTEMPT", "1"), **kwargs)
 
     def beat(self):
         """Called by the main loop on every pass; only records the time."""
         self.loop_at = self.wall()
 
+    def _extra(self):
+        try:
+            return self.extra() if self.extra else {}
+        except Exception as error:  # the scheduler still needs the times
+            self.emit({"event": "coordinator_heartbeat_extra_failed", "error": type(error).__name__})
+            return {}
+
     def write(self):
-        body = json.dumps({"schema": SCHEMA, "run_id": self.run_id, "attempt": self.attempt,
+        body = json.dumps({**self._extra(), "schema": SCHEMA, "run_id": self.run_id, "attempt": self.attempt,
                            "loop_at": self.loop_at.isoformat(), "written_at": self.wall().isoformat()},
                           separators=(",", ":")).encode()
         try:
