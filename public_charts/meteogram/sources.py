@@ -111,7 +111,7 @@ def verify_lead(model, cycle, lead):
 # (grib_stage). At a chart lead of a recent cycle the collector waits up to STAGE_WAIT_SECONDS for the
 # charts' stage before downloading itself, but only while the charts are keeping up (the previous chart
 # lead is staged, or it is the first one); after one wait runs out it stops waiting for that cycle.
-STAGED_MODELS = ("gfs", "aigfs", "aifs", "cmc")
+STAGED_MODELS = ("gfs", "aigfs", "aifs", "cmc", "icon", "ukmo")
 STAGE_WAIT_SECONDS = 360
 STAGE_WAIT_CYCLE_HOURS = 12
 _stage_waits, _stage_gave_up, _stage_guard = {}, set(), threading.Lock()
@@ -663,7 +663,11 @@ class MeteogramSource:
             from ..ukmo import NativeReader
             # Whole ~7-8 MB files: ~1 s each and parallel across leads, against ~3 s of ranged reads
             # that h5py's global lock serialises (12-19).
-            self.reader = NativeReader(self.client.root / "ukmo-native", cycle, whole_file=True)
+            from .. import grib_stage
+            # On the stage's box while the charts' UKMO regions are read (12-21), so staged and downloaded
+            # fields of this reader share one grid.
+            kwargs = {"bounds": grib_stage.BOX} if grib_stage.READER is not None else {}
+            self.reader = NativeReader(self.client.root / "ukmo-native", cycle, whole_file=True, **kwargs)
         arrays, _ = self.reader.field(hour, token, unit=unit, duration=duration)
         return base.Decoded(arrays["value"], arrays["latitude"], arrays["longitude"], {})
 

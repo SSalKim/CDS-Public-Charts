@@ -65,6 +65,49 @@ class StageTest(unittest.TestCase):
             self.assertEqual((reader.hits, reader.misses), (1, 2))
             self.assertEqual([event["event"] for event in events], ["grib_stage_put", "grib_stage_put"])
 
+    def test_icon_and_ukmo_regions_round_trip(self):
+        from public_charts import icon, ukmo
+        with tempfile.TemporaryDirectory() as root:
+            storage = collector.LocalStorage(root)
+            grib_stage.RECORDER = grib_stage.Recorder(storage, emit=lambda event: None)
+            # ICON: the chart's remap on the chart lattice, read back on the meteogram's own box.
+            lat, lon = np.arange(-5.0, 85.01, 0.125), np.arange(20.0, 220.01, 0.125)
+            remapped = base.Decoded((np.add.outer(lat, lon) % 50).astype(np.float32), lat, lon,
+                                    {"units": "K", "endStep": 6, "stepType": "instant"})
+            url = icon.source_url("2026122100", 6, "T", 850)
+            grib_stage.icon_record(url, "2026122100", 6, "T", 850, remapped)
+            grib_stage.icon_record(icon.source_url("2026122100", 6, "T", 300), "2026122100", 6, "T", 300, remapped)
+            # UKMO: a region read with two pressure levels.
+            ulat, ulon = np.arange(29.0, 45.0, 0.09), np.arange(115.0, 138.0, 0.14)
+            arrays = {"latitude": ulat, "longitude": ulon,
+                      "value_850": np.add.outer(ulat, ulon), "flag_850": np.ones((len(ulat), len(ulon)), np.int8),
+                      "value_700": np.add.outer(ulat, ulon) - 10, "flag_700": np.zeros((len(ulat), len(ulon)), np.int8)}
+            uurl = ukmo.source_url("2026122100", 6, "temperature_on_pressure_levels")
+            grib_stage.ukmo_record(uurl, "2026122100", 6, arrays,
+                                   {"url": uurl, "variable": "air_temperature", "attrs": {"units": "K"}, "bounds_seconds": None})
+            grib_stage.RECORDER.flush()
+            grib_stage.RECORDER.wait()
+            grib_stage.RECORDER = None
+            grib_stage.READER = grib_stage.Reader(storage.get)
+            bounds = mg.ICON_BOUNDS
+            hit = grib_stage.icon_lookup(url, "2026122100", 6, "T", 850, bounds)
+            own = np.arange(bounds[0], bounds[1] + 0.0625, 0.125), np.arange(bounds[2], bounds[3] + 0.0625, 0.125)
+            np.testing.assert_array_equal(hit.latitude, own[0])
+            np.testing.assert_array_equal(hit.longitude, own[1])
+            np.testing.assert_array_equal(hit.values, (np.add.outer(*own) % 50).astype(np.float32))
+            self.assertIsNone(grib_stage.icon_lookup(url, "2026122100", 6, "T", 300, bounds))  # not staged
+            self.assertIsNone(grib_stage.icon_lookup(url, "2026122100", 6, "T", 850, icon.BOUNDS))  # beyond BOX
+            reader = ukmo.NativeReader(root + "/native", "2026122100", bounds=grib_stage.BOX)
+            with mock.patch.object(ukmo.NativeReader, "download", side_effect=AssertionError("downloaded")):
+                got, meta = reader.field(6, "temperature_on_pressure_levels", (850, 700), unit="K")
+            self.assertTrue(meta["staged"])
+            self.assertEqual((got["latitude"][0] >= 31.0, got["latitude"][-1] <= 41.0), (True, True))
+            np.testing.assert_allclose(got["value_700"], np.add.outer(got["latitude"], got["longitude"]) - 10, atol=1e-4)
+            self.assertEqual(got["flag_850"].dtype, np.int8)
+            # A level the charts did not read is downloaded; a reader on another box never reads the stage.
+            self.assertIsNone(grib_stage.ukmo_lookup(uurl, "2026122100", 6, "x", (500,), grib_stage.BOX))
+            self.assertIsNone(grib_stage.ukmo_lookup(uurl, "2026122100", 6, "x", (850,), ukmo.BOUNDS))
+
     def test_decode_message_uses_the_stage_and_records(self):
         staged = grib_stage.crop(field(270.0))
 
@@ -113,7 +156,7 @@ class StageTest(unittest.TestCase):
         wait(12)  # previous chart lead (+9 h) not staged: the charts are behind, download
         with self.assertRaises(base.NotReady):
             wait(9)  # +6 h staged, +9 h not yet: wait
-        wait(9, model="icon")  # ICON is not staged
+        wait(9, model="kim")  # KIM is not staged
         wait(9, cycle="2026122012")  # too old a cycle
         clock[0] = mg.STAGE_WAIT_SECONDS + 1
         wait(9)  # waited long enough: download, and stop waiting for this cycle

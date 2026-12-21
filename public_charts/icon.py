@@ -237,6 +237,17 @@ class IconProvider:
         return fields
 
     def field(self, cycle, hour, parameter, level=None):
+        from . import grib_stage
+        constant = parameter in CONSTANT
+        url = source_url(cycle, hour, parameter, level, constant=constant)
+        staged = grib_stage.icon_lookup(url, cycle, hour, parameter, level, self.bounds)
+        if staged is not None:
+            return staged
+        result = self._field(cycle, hour, parameter, level)
+        grib_stage.icon_record(url, cycle, hour, parameter, level, result)
+        return result
+
+    def _field(self, cycle, hour, parameter, level=None):
         from . import field_cache
         signature = {"version":1,"grid_version":GRID_VERSION,"cycle":cycle,"hour":hour,
                      "parameter":parameter,"level":level,"bounds":list(self.bounds),"spacing":.125}
