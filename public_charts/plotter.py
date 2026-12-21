@@ -108,6 +108,14 @@ def draw_time_footer(figure,pos,init,hour,size,*,public,korea):
     return blocks
 
 
+@lru_cache(maxsize=512)
+def _glyph_outline(text,size,family,weight):
+    """TextPath and its ink box, built once per string: the footer and titles repeat the same few
+    strings on every chart, and the ink box of curved glyphs took ~0.2 s a chart (12-21)."""
+    glyphs=TextPath((0,0),text,size=size,prop=FontProperties(family=family,weight=weight))
+    return glyphs,glyphs.get_extents().frozen()
+
+
 def kma_text(figure,canvas,text,style,family,*,baseline,color,gid,x=None,right=None,center=None,origin=None,
              limit=None,weight="normal"):
     """Glyph outlines at KMA's canvas-pixel position: x is the ink's left edge, right its right edge,
@@ -115,8 +123,7 @@ def kma_text(figure,canvas,text,style,family,*,baseline,color,gid,x=None,right=N
 
     The glyphs are condensed by style["xscale"] (further, if the ink would be wider than limit pixels),
     never shrunk in height. Returns the ink's (left, right) edges and the horizontal scale used."""
-    glyphs=TextPath((0,0),text,size=style["size"],prop=FontProperties(family=family,weight=weight))
-    bounds=glyphs.get_extents()
+    glyphs,bounds=_glyph_outline(text,style["size"],family,weight)
     xscale=style["xscale"]
     if limit is not None and bounds.width*xscale>limit:
         xscale=limit/bounds.width
