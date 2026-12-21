@@ -20,6 +20,12 @@ holds them as the max/min since the previous output (``time_bnds`` 133-134 h che
 file); the box answer carries no bounds, so the window is taken as the interval since the previous
 lead. Untested through the API: an unknown variable leaves the lead without them.
 
+Pressure levels (12-21, user): the pressure group (``data=P``, one call per variable and level with
+``lvl_lst``, as the verification found 12-18) gives T 925/850/700, u/v 925/850 and hgt 500 every
+``UPPER_STEP`` hours (8 calls, ~33 kB each). At the 12-hourly verification leads of 00/12 UTC the calls
+use the verification area instead and add rh 700 and u/v 250, so the verification job does not ask
+the API for the same levels again (``upper``).
+
 The key never reaches a log: no raise_for_status, errors are re-raised without the URL.
 """
 import io
@@ -125,6 +131,9 @@ class KimApiSource:
     def __init__(self, api):
         self.api = api
         self._totals, self._locks, self._guard = {}, {}, threading.Lock()
+        self._names = {}
+        # Radiosonde verification boxes {(cycle, lead): (lat, lon, pack fields)} for the collector.
+        self.upper = {}
 
     def _boxed(self, cycle, lead, names):
         from .sources import _box
@@ -170,4 +179,54 @@ class KimApiSource:
             if extremes is not None:
                 fields.update(extremes)
                 start = previous
-        return physical(fields, start)
+        result = physical(fields, start)
+        from .sources import optional_upper, upper_wanted
+        if upper_wanted("kim", lead):
+            upper = optional_upper(lambda: self.levels(cycle, lead), "kim", cycle, lead)
+            if upper is not None:
+                result.update(upper)
+        return result
+
+    def level(self, cycle, lead, kind, level, area):
+        """Decoded of one pressure-group variable at one level; the name is the first the API knows."""
+        from ..verify.upper import KIM_NAMES, read_levels
+        names = [self._names[kind]] if kind in self._names else list(KIM_NAMES[kind])
+        for name in names:
+            try:
+                lat, lon, values = self.api.get(cycle, lead, name, data="P", area=area, extra={"lvl_lst": str(level)},
+                                                reader=lambda body, var: read_levels(body, var, (level,)))
+            except KimUnknownVariable:
+                continue
+            self._names[kind] = name
+            return base.Decoded(values[level], lat, lon, {})
+        raise ValueError(f"KIM pressure group has none of {KIM_NAMES[kind]}")
+
+    def levels(self, cycle, lead):
+        """Meteogram pressure-level fields on the box (degC, m/s, gpm); at a verification lead also
+        the verification pack in ``upper``."""
+        from ..verify import upper as verify
+        from .sources import _box, verify_lead
+        check = verify_lead("kim", cycle, lead)
+        area = verify.KIM_AREA if check else AREA
+        wanted = [("t", 925), ("t", 850), ("t", 700), ("u", 925), ("v", 925), ("u", 850), ("v", 850), ("gh", 500)]
+        if check:
+            wanted += [("rh", 700), ("u", 250), ("v", 250)]
+        decoded = {f"{kind}{level}": self.level(cycle, lead, kind, level, area) for kind, level in wanted}
+        if check:
+            try:
+                self.upper[cycle, lead] = verify.kim_pack({key: decoded[key] for key in
+                                                           ("t850", "t700", "rh700", "gh500", "u850", "v850", "u250", "v250")})
+            except ValueError:
+                pass
+        names = {"t925": "t925", "t850": "t850", "t700": "t700", "u925": "u925", "v925": "v925", "u850": "u850",
+                 "v850": "v850", "gh500": "z500"}
+        _, _, boxed = _box({key: decoded[key] for key in names})
+        result = {}
+        for key, name in names.items():
+            values = boxed[key]
+            if name.startswith("t") and np.nanmean(values) > 150:
+                values = values - 273.15
+            if name == "z500" and np.nanmean(values) > 20000:
+                values = values / base.GRAVITY
+            result[name] = values  # 925 hPa may be missing below ground: those points stay empty
+        return result

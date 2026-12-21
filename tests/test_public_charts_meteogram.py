@@ -247,7 +247,7 @@ class PlanTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             mg.upper_onto(fields, np.array([29.0, 31.0]), target_lon)
         with mock_env(METEOGRAM_UPPER_MODELS="gfs, cmc,kim"):
-            self.assertEqual(mg.upper_models(), ("gfs", "cmc"))
+            self.assertEqual(mg.upper_models(), ("gfs", "cmc", "kim"))
         for empty in (None, ""):
             with mock_env(METEOGRAM_UPPER_MODELS=empty):
                 self.assertEqual(mg.upper_models(), mg.DEFAULT_UPPER_MODELS)
@@ -273,8 +273,26 @@ class PlanTest(unittest.TestCase):
             source.with_upper("2026121300", 6, lat, lon, {})
         # The collector reads ``source.upper`` as the verification dict: the method must not shadow it.
         self.assertFalse(hasattr(mg.MeteogramSource, "upper"))
-        source.model = "ukmo"  # not collected: upper_fields() is never asked
-        self.assertEqual(source.with_upper("2026121300", 6, lat, lon, {}), {})
+        source.model = "ukmo"  # every 3 h only (12-21): upper_fields() is not asked at +7 h
+        self.assertEqual(source.with_upper("2026121300", 7, lat, lon, {}), {})
+        with mock_env(METEOGRAM_UPPER_MODELS="gfs"):  # not collected: never asked
+            self.assertEqual(source.with_upper("2026121300", 6, lat, lon, {}), {})
+
+    def test_upper_steps_and_verification_leads(self):
+        self.assertTrue(mg.upper_wanted("gfs", 7))
+        self.assertTrue(mg.upper_wanted("kim", 9))
+        self.assertFalse(mg.upper_wanted("kim", 10))
+        self.assertTrue(mg.upper_wanted("icon", 12))
+        self.assertFalse(mg.upper_wanted("cmc", 9))
+        self.assertTrue(mg.verify_lead("kim", "2026122100", 24))
+        self.assertFalse(mg.verify_lead("kim", "2026122106", 24))
+        self.assertFalse(mg.verify_lead("kim", "2026122100", 252))
+        self.assertFalse(mg.verify_lead("icon", "2026122112", 192))
+        self.assertFalse(mg.verify_lead("gfs", "2026122100", 0))
+        # Every verification lead is also a pressure-level lead of the meteogram.
+        from public_charts.verify import upper as verify_upper
+        for model in mg.DEFAULT_UPPER_MODELS:
+            self.assertTrue(all(mg.upper_wanted(model, lead) for lead in verify_upper.leads(model)), model)
 
     def test_extreme_window_choice(self):
         # ECMWF at +66 h: 3 h (63-66) and 6 h (60-66); the window from the previous lead wins, else the shortest.

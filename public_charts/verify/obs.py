@@ -23,16 +23,26 @@ import requests
 from .. import apihub_aux
 
 ASOS_URL = "https://apihub-pub.kma.go.kr/api/typ01/url/kma_sfctm2.php"
+# Period query (12-21, user): tm1..tm2 with stn empty returns every station for every hour at once.
+ASOS_PERIOD_URL = "https://apihub-pub.kma.go.kr/api/typ01/url/kma_sfctm3.php"
+# Daily temperature statistics (12-21, user): observed morning minimum / daytime maximum.
+STS_TA_URL = "https://apihub-pub.kma.go.kr/api/typ01/url/sts_ta.php"
 SONDE_URL = "https://apihub-pub.kma.go.kr/api/typ01/url/upp_raw_down.php"
 KST = timedelta(hours=9)
 ATTEMPTS = 3
 MAX_BYTES = 16 * 1024 * 1024
-# kma_sfctm2 documented order: YYMMDDHHMI STN WD WS GST_WD GST_WS GST_TM PA PS PT PR TA TD HM PV RN ...
-ASOS_COLUMNS = {"tm": 0, "stn": 1, "wd": 2, "ws": 3, "pa": 7, "ps": 8, "ta": 11, "td": 12, "hm": 13, "rn": 15}
-ASOS_FIELDS = ("ta", "td", "ps", "ws", "wd", "rn")
+# kma_sfctm2/3 documented order: YYMMDDHHMI STN WD WS GST_WD GST_WS GST_TM PA PS PT PR TA TD HM PV RN
+# RN_DAY RN_JUN RN_INT SD_HR3 SD_DAY SD_TOT ...; a "# YYMMDDHHMI STN ..." header row, when the answer has
+# one, wins (``asos_columns``).
+ASOS_COLUMNS = {"tm": 0, "stn": 1, "wd": 2, "ws": 3, "pa": 7, "ps": 8, "ta": 11, "td": 12, "hm": 13, "rn": 15,
+                "sd3": 19, "sdt": 21}
+ASOS_NAMES = {"wd": "WD", "ws": "WS", "pa": "PA", "ps": "PS", "ta": "TA", "td": "TD", "hm": "HM", "rn": "RN",
+              "sd3": "SD_HR3", "sdt": "SD_TOT"}
+# sd3: 3-hour fresh snow (cm, at 3-hourly KST hours), sdt: snow depth (cm); 12-21, weekly guidance OBS snow.
+ASOS_FIELDS = ("ta", "td", "ps", "ws", "wd", "rn", "sd3", "sdt")
 # Physical limits; outside them the value is dropped (missing flags are -9, -99, -999 ...).
 LIMITS = {"ta": (-50.0, 50.0), "td": (-60.0, 40.0), "ps": (900.0, 1080.0), "ws": (0.0, 75.0),
-          "wd": (0.0, 360.0), "rn": (0.0, 300.0)}
+          "wd": (0.0, 360.0), "rn": (0.0, 300.0), "sd3": (0.0, 200.0), "sdt": (0.0, 500.0)}
 STANDARD_LEVELS = (850, 700, 500, 250)
 SONDE_FIELDS = ("t", "td", "z", "u", "v", "lat", "lon")
 # Column name spellings accepted in the sonde header (upper-cased).
@@ -161,6 +171,22 @@ def wind_unit(text):
     return 1.0
 
 
+def asos_columns(text):
+    """Column positions from the answer's "# YYMMDDHHMI STN ..." header row, else the documented order."""
+    for line in text.splitlines():
+        words = line.strip().lstrip("#").split()
+        if len(words) > 10 and words[0] in ("YYMMDDHHMI", "TM") and words[1] == "STN":
+            found = {"tm": 0, "stn": 1}
+            for key, name in ASOS_NAMES.items():
+                if name in words:
+                    found[key] = words.index(name)
+            if {"ta", "td", "ps", "ws", "wd", "rn"} <= found.keys():
+                # The live header repeats short names ("RN RN RN RN SD SD SD", probe 12-21): names it does not
+                # spell out keep the documented position.
+                return {**ASOS_COLUMNS, **found}
+    return dict(ASOS_COLUMNS)
+
+
 def parse_asos(text):
     """{(utc datetime, stn): {ta, td, ps, ws, wd, rn}} from a kma_sfctm2 answer.
 
@@ -170,13 +196,15 @@ def parse_asos(text):
     temperature in the same row, otherwise as missing.
     """
     degrees = wind_unit(text)
+    columns = asos_columns(text)
     result = {}
     for line in text.splitlines():
-        parts = line.split()
-        if len(parts) <= ASOS_COLUMNS["rn"] or not re.fullmatch(r"\d{12}", parts[0]) or not parts[1].isdigit():
+        parts = line.replace(",", " ").split()
+        if len(parts) <= columns["rn"] or not re.fullmatch(r"\d{12}", parts[0]) or not parts[1].isdigit():
             continue
         valid = datetime.strptime(parts[0], "%Y%m%d%H%M").replace(tzinfo=timezone.utc) - KST
-        row = {name: _number(parts[ASOS_COLUMNS[name]]) for name in ("ta", "td", "ps", "ws", "wd", "rn")}
+        row = {name: _number(parts[columns[name]]) if name in columns and columns[name] < len(parts) else None
+               for name in ASOS_FIELDS}
         if row["wd"] is not None and row["wd"] >= 0:
             row["wd"] = (row["wd"] * degrees) % 360.0
         for name in ("ta", "td", "ps", "ws", "wd"):
@@ -185,6 +213,11 @@ def parse_asos(text):
         if rain is not None and rain < 0:
             rain = 0.0 if row["ta"] is not None else None
         row["rn"] = _limited("rn", rain)
+        # SD_HR3 is reported at 03, 06, ... 24 KST; -9 there with a temperature means no new snow.
+        if row["sd3"] is not None and row["sd3"] < 0:
+            row["sd3"] = 0.0 if row["ta"] is not None and (valid + KST).hour % 3 == 0 else None
+        for name in ("sd3", "sdt"):  # other negatives (not observed) -> None
+            row[name] = _limited(name, row[name])
         if row["td"] is not None and row["ta"] is not None and row["td"] > row["ta"] + 0.5:
             row["td"] = None
         result[valid, int(parts[1])] = row
@@ -197,8 +230,33 @@ def parse_asos(text):
 ASOS_GIVE_UP_AFTER = 3
 
 
+def asos_period(session, auth_key, day, *, emit=None, sleep=time.sleep):
+    """One UTC day of hourly ASOS obs in one kma_sfctm3 call (12-21, user: stn empty = every station,
+    tm1..tm2 in KST). Returns the day record, or None when the call fails or holds no row (the caller
+    then asks kma_sfctm2 hour by hour as before)."""
+    start = datetime.strptime(day, "%Y%m%d").replace(tzinfo=timezone.utc)
+    params = {"tm1": kst_tm(start), "tm2": kst_tm(start + timedelta(hours=23)), "stn": "", "help": "0"}
+    try:
+        text = fetch_text(session, ASOS_PERIOD_URL, params, auth_key, sleep=sleep, emit=emit, label="asos_period")
+    except ObsError:
+        return None
+    rows = {}
+    for (when, stn), row in parse_asos(text or "").items():
+        if start <= when < start + timedelta(days=1):
+            rows.setdefault(f"{(when - start).seconds // 3600:02}", {})[str(stn)] = [row[name] for name in ASOS_FIELDS]
+    if not rows:
+        return None
+    hours = {hour: dict(sorted(stations.items(), key=lambda item: int(item[0]))) for hour, stations in sorted(rows.items())}
+    return {"format": 1, "date": day, "columns": list(ASOS_FIELDS), "hours": hours, "failed_hours": [],
+            "source": "kma_sfctm3"}
+
+
 def asos_day(session, auth_key, day, *, emit=None, sleep=time.sleep):
-    """One UTC day of hourly ASOS obs: {"format", "date", "columns", "hours": {"HH": {stn: [...]}}}."""
+    """One UTC day of hourly ASOS obs: {"format", "date", "columns", "hours": {"HH": {stn: [...]}}}.
+    One period call (``asos_period``) first; hour by hour (kma_sfctm2) only when that fails."""
+    record = asos_period(session, auth_key, day, emit=emit, sleep=sleep)
+    if record is not None:
+        return record
     start = datetime.strptime(day, "%Y%m%d").replace(tzinfo=timezone.utc)
     hours, failed, streak = {}, [], 0
     for hour in range(24):
@@ -220,6 +278,55 @@ def asos_day(session, auth_key, day, *, emit=None, sleep=time.sleep):
         if rows:
             hours[f"{hour:02}"] = {str(stn): [row[name] for name in ASOS_FIELDS] for stn, row in sorted(rows.items())}
     return {"format": 1, "date": day, "columns": list(ASOS_FIELDS), "hours": hours, "failed_hours": failed}
+
+
+# --- daily temperature statistics (sts_ta, 12-21 user) ----------------------------------------
+# Observed morning minimum (03:01-09:00 KST) and daytime maximum (09:01-18:00 KST) for the weekly
+# guidance OBS triangles; the API states the same windows as the viewer's model triangles. Probe
+# 12-21: disp=0 is CSV with a "# YMD STN_ID ... =" header row, rows only for days that have ended (KST).
+TA_STAT_COLUMNS = ("mrng_tmn", "mrng_time", "dytm_tmx", "dytm_time")
+TA_STAT_NAMES = {"mrng_tmn": "MRNG_TMN", "mrng_time": "MRNG_TMN_OCUR_TMA", "dytm_tmx": "DYTM_TMX",
+                 "dytm_time": "DYTM_TMX_OCUR_TMA"}
+
+
+def parse_ta_stats(text):
+    """{KST date "YYYYMMDD": {stn: [morning min, its time "HHMM", daytime max, its time]}} (missing -> None)."""
+    columns = None
+    result = {}
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("#"):
+            words = stripped.lstrip("#").replace(",", " ").replace("=", " ").split()
+            if words[:2] == ["YMD", "STN_ID"]:
+                columns = {name: words.index(label) for name, label in TA_STAT_NAMES.items() if label in words}
+            continue
+        if columns is None or len(columns) < len(TA_STAT_NAMES):
+            continue
+        parts = stripped.rstrip("=").replace(",", " ").split()
+        if len(parts) <= max(columns.values()) or not re.fullmatch(r"\d{8}", parts[0]) or not parts[1].isdigit():
+            continue
+        values = []
+        for name in TA_STAT_COLUMNS:
+            token = parts[columns[name]]
+            if name.endswith("time"):
+                values.append(token if re.fullmatch(r"\d{4}", token) else None)
+            else:
+                values.append(_limited("ta", _number(token)))
+        if values[0] is None:
+            values[1] = None
+        if values[2] is None:
+            values[3] = None
+        if values[0] is None and values[2] is None:
+            continue
+        result.setdefault(parts[0], {})[str(int(parts[1]))] = values
+    return result
+
+
+def ta_stats(session, auth_key, first, last, *, emit=None, sleep=time.sleep):
+    """KST days ``first``..``last`` ("YYYYMMDD") of sts_ta in one call -> parse_ta_stats result."""
+    text = fetch_text(session, STS_TA_URL, {"tm1": first, "tm2": last, "stn_id": "0", "help": "0", "disp": "0"},
+                      auth_key, sleep=sleep, emit=emit, label="sts_ta")
+    return parse_ta_stats(text or "")
 
 
 def asos_lookup(day_files):

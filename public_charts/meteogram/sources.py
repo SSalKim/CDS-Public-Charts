@@ -33,9 +33,14 @@ without them is still complete; only a transient failure (``SourceDeferred``) re
 Pressure-level fields (user 12-19: 925/850/700 hPa temperature, 925/850 hPa wind, 500 hPa height)
 are optional in the same way and bilinearly interpolated onto the surface box grid where the source
 grid differs (GFS pgrb2 0.25 deg onto sflux). They are collected for ``UPPER_MODELS`` (variable
-``METEOGRAM_UPPER_MODELS``); the default holds the models whose files are read by byte range or are
-downloaded whole anyway (ECMWF 00/12 APIHUB gb1). CMC and ICON need one global file per field and
-level, UKMO and KIM one request per field and level, so they wait until the cost is measured.
+``METEOGRAM_UPPER_MODELS``; 12-21, user: every model). CMC and ICON need one global file per field and
+level, UKMO and KIM one request per field and level, so those four take them every ``UPPER_STEP``
+hours only (the viewer joins the points across the leads in between).
+
+One download, three pages (12-21, user): at the 12-hourly leads of 00/12 UTC cycles the source also
+cuts the radiosonde verification box (``verify.upper``) from the same files, kept in ``upper``
+{(cycle, lead): (lat, lon, pack fields)} for the collector, so the verification job does not fetch
+the same pressure levels again (it fills only cycles the meteogram has not covered a day later).
 """
 import json
 import os
@@ -81,9 +86,23 @@ ICON_BOUNDS = (32.75, 39.0, 124.25, 132.25)
 UPPER_KEYS = {"temperature_925": "t925", "wind_u_925": "u925", "wind_v_925": "v925",
               "temperature_850": "t850", "wind_u_850": "u850", "wind_v_850": "v850",
               "temperature_700": "t700", "geopotential_500": "z500"}
-DEFAULT_UPPER_MODELS = ("ecmwf", "gfs", "aifs", "aigfs")
-# Models whose collector code can read pressure levels (UKMO and KIM not yet).
-UPPER_CAPABLE = ("ecmwf", "gfs", "aifs", "aigfs", "cmc", "icon")
+DEFAULT_UPPER_MODELS = ("ecmwf", "gfs", "aifs", "aigfs", "cmc", "icon", "ukmo", "kim")
+# Models whose collector code can read pressure levels.
+UPPER_CAPABLE = DEFAULT_UPPER_MODELS
+# Hours between pressure-level leads where each field and level is its own file or request (12-21):
+# CMC and ICON one global file per field and level (~8 files a lead), UKMO four ranged NetCDF reads,
+# KIM eight box-API calls. The surface stays at every lead. Every 12-hourly verification lead is kept.
+UPPER_STEP = {"cmc": 6, "icon": 6, "ukmo": 3, "kim": 3}
+
+
+def upper_wanted(model, lead):
+    return model in upper_models() and lead % UPPER_STEP.get(model, 1) == 0
+
+
+def verify_lead(model, cycle, lead):
+    """True where the radiosonde verification wants this lead (00/12 UTC cycles, 12-hourly leads)."""
+    from ..verify.upper import MAX_LEAD
+    return int(cycle[8:]) in (0, 12) and lead > 0 and lead % 12 == 0 and lead <= MAX_LEAD.get(model, 0)
 
 
 def upper_models():
@@ -365,6 +384,8 @@ class MeteogramSource:
         else:
             self.provider = base.Provider(model, client)
         self._reference = None
+        # Radiosonde verification boxes cut from the same downloads (see the module docstring).
+        self.upper = {}
 
     def static(self, cycle):
         """(lat, lon, terrain_m, land_fraction, land_source) on the box grid."""
@@ -445,16 +466,37 @@ class MeteogramSource:
 
     # --- pressure levels (optional) ------------------------------------------------------------
     def with_upper(self, cycle, lead, latitude, longitude, result):
-        if self.model in upper_models():
+        if upper_wanted(self.model, lead):
             upper = optional_upper(lambda: upper_onto(self.upper_fields(cycle, lead), latitude, longitude),
                                    self.model, cycle, lead)
             if upper is not None:
                 result.update(upper)
+                if verify_lead(self.model, cycle, lead):
+                    self.verify_upper(cycle, lead)
         return result
+
+    def verify_upper(self, cycle, lead):
+        """Cut the radiosonde verification box from the files just read (shared HTTP cache: only the
+        fields the meteogram does not use, 700 hPa humidity and 250 hPa wind, are new transfers)."""
+        from ..verify import upper as verify
+        try:
+            if self.model == "ukmo":
+                self.upper[cycle, lead] = self.ukmo_verify(cycle, lead)
+                return
+            if not hasattr(self, "_verify_source"):
+                self._verify_source = verify.UpperSource(self.model, self.client)
+            self.upper[cycle, lead] = self._verify_source.lead(cycle, lead)
+        except base.SourceDeferred:
+            raise
+        except (base.NotReady, ValueError, KeyError) as error:
+            print(json.dumps({"event": "meteogram_verify_upper_skipped", "model": self.model, "cycle": cycle,
+                              "lead": lead, "error": type(error).__name__, "detail": str(error)[:160]}), flush=True)
 
     def upper_fields(self, cycle, lead):
         """Decoded pressure-level fields (``UPPER_KEYS``) on the source's own grid."""
         wanted = set(UPPER_KEYS)
+        if self.model == "ukmo":
+            return self.ukmo_upper(cycle, lead)
         if self.model == "gfs":
             return self.pgrb2(cycle, lead, wanted)
         if self.model == "ecmwf":
@@ -603,8 +645,8 @@ class MeteogramSource:
             if extremes is not None:
                 fields[EXTREME_KEYS["max"]], fields[EXTREME_KEYS["min"]] = extremes
                 start = previous
-        _, _, boxed = _box(fields)
-        return physical(boxed, start)
+        lat, lon, boxed = _box(fields)
+        return self.with_upper(cycle, lead, lat, lon, physical(boxed, start))
 
     def ukmo_extremes(self, cycle, lead, previous):
         """Max of the 1/3/6 h max files (min of the min files) whose windows tile (previous, lead]."""
@@ -618,6 +660,54 @@ class MeteogramSource:
                 value = field.values if value is None else reduce(value, field.values)
             result.append(base.Decoded(value, field.latitude, field.longitude, {}))
         return tuple(result)
+
+    def ukmo_levels(self, cycle):
+        """Ranged reader on the verification box (it holds the meteogram box), one per cycle."""
+        if getattr(self, "_level_reader", None) is None or self._level_reader.cycle != cycle:
+            from ..ukmo import NativeReader
+            from ..verify.upper import BOX as SONDE_BOX
+            self._level_reader = NativeReader(self.client.root / "ukmo-levels", cycle,
+                                              bounds=(SONDE_BOX["south"] - 0.5, SONDE_BOX["north"] + 0.5,
+                                                      SONDE_BOX["west"] - 0.5, SONDE_BOX["east"] + 0.5))
+        return self._level_reader
+
+    def ukmo_upper(self, cycle, lead):
+        """Pressure-level fields (``UPPER_KEYS``, K / m s-1 / m2 s-2) from the UKMO pressure-level files."""
+        reader = self.ukmo_levels(cycle)
+        verify = verify_lead("ukmo", cycle, lead)
+        read = lambda token, levels, unit: reader.field(lead, token, levels, unit=unit)[0]
+        temperature = read("temperature_on_pressure_levels", (925, 850, 700), "K")
+        heights = read("geopotential_height_on_pressure_levels", (500,), "m")
+        wind_levels = (925, 850, 250) if verify else (925, 850)
+        speed = read("wind_speed_on_pressure_levels", wind_levels, "m s-1")
+        direction = read("wind_direction_on_pressure_levels", wind_levels, "degrees")
+        lat, lon = np.asarray(heights["latitude"]), np.asarray(heights["longitude"])
+        decoded = lambda values: base.Decoded(np.asarray(values, dtype=np.float64), lat, lon, {})
+        fields = {f"temperature_{level}": decoded(temperature[f"value_{level}"]) for level in (925, 850, 700)}
+        fields["geopotential_500"] = decoded(heights["value_500"] * base.GRAVITY)
+        for level in wind_levels:
+            rad = np.deg2rad(direction[f"value_{level}"])
+            fields[f"wind_u_{level}"] = decoded(-speed[f"value_{level}"] * np.sin(rad))
+            fields[f"wind_v_{level}"] = decoded(-speed[f"value_{level}"] * np.cos(rad))
+        self._ukmo_levels = (cycle, lead, fields)
+        return {key: fields[key] for key in UPPER_KEYS}
+
+    def ukmo_verify(self, cycle, lead):
+        """Verification pack fields from the pressure levels ``ukmo_upper`` just read, plus 700 hPa RH."""
+        from ..verify import upper as verify
+        held = getattr(self, "_ukmo_levels", None)
+        if not held or held[:2] != (cycle, lead):
+            self.ukmo_upper(cycle, lead)
+        fields = dict(self._ukmo_levels[2])
+        humidity = self.ukmo_levels(cycle).field(lead, "relative_humidity_on_pressure_levels", (700,), unit="1")[0]
+        t700 = fields["temperature_700"].values
+        es = 611.2 * np.exp(17.67 * (t700 - 273.15) / (t700 - 29.65))
+        e = np.clip(np.asarray(humidity["value_700"], dtype=np.float64), 0.001, 1.0) * es
+        reference = fields["temperature_700"]
+        fields["specific_humidity_700"] = base.Decoded(0.622 * e / (70000.0 - 0.378 * e), reference.latitude,
+                                                       reference.longitude, {})
+        lat, lon, values = verify.boxed({key: fields[key] for key in verify.SOURCE_KEYS})
+        return lat, lon, verify.physical(values)
 
     # --- shared --------------------------------------------------------------------------------
     def pgrb2(self, cycle, hour, wanted):
