@@ -136,6 +136,9 @@ class MonitorTests(unittest.TestCase):
         self.assertEqual(monitor.due[("gfs","2026111712",3)],1120)
         monitor.accept(target(hour=3),{"available":None,"error":"ReadTimeout"})
         self.assertEqual(monitor.due[("gfs","2026111712",3)],1060)
+        monitor.accept(dict(target(hour=3),model="icon"),self.observation())
+        monitor.accept(dict(target(hour=6),model="icon"),{"available":False})
+        self.assertEqual(monitor.due[("icon","2026111712",6)],1060)  # DWD keeps one-minute probes
         monitor.accept(target("aifs"),{"available":False})
         self.assertEqual(monitor.due[("aifs","2026111712",0)],1600)
 

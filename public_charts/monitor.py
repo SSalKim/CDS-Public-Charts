@@ -23,6 +23,9 @@ INTERVAL_SECONDS = 60
 # (GFS, AIGFS, ICON, CMC), the largest wait before a chart starts for those models.
 FLOWING_INTERVAL_SECONDS = 20
 MAX_CHECKS_PER_MINUTE = 150
+# Hosts that keep one-minute probes: DWD stopped accepting the chart runner's connections during
+# the first 20 s cycle (12-21 12Z ICON, every field ConnectTimeout while other runners got through).
+SLOW_PROBE_MODELS = frozenset({"icon"})
 PROBE_WORKERS = 4
 LOOKAHEAD = 4
 APIHUB_CONNECT_SECONDS = 10
@@ -195,7 +198,8 @@ class SourceMonitor:
             self.flowing.add(key[:2])
         elif key[:2] not in self.flowing:
             retry=max(retry,policy.source_probe_wait(target["model"],target["cycle"],self.wall()))
-        elif status is False and not result.get("rate_limited") and not _apihub(target):
+        elif (status is False and not result.get("rate_limited") and not _apihub(target)
+              and target["model"] not in SLOW_PROBE_MODELS):
             retry=min(retry,FLOWING_INTERVAL_SECONDS)
         self.due[key]=max(now,self.check_started.get(key,now)+retry)
         if status is not False:
