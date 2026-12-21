@@ -110,7 +110,10 @@ class Verifier:
         # dry run (12-18) spent the whole budget on upper packs and never scored.
         if "obs" in steps and not self.expired():
             self.fetch_obs(index)
-            self.fetch_ta_stats(index)
+            try:
+                self.fetch_ta_stats(index)
+            except Exception as error:  # the daily statistics must never cost the hourly ASOS index
+                self.failed("obs", error, kind="tastat")
         if "upper" in steps:
             deadline = self.deadline
             if deadline is not None:
