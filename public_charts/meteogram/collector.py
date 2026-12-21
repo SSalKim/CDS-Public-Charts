@@ -34,6 +34,10 @@ KEEP_DAYS = 14
 STAGE_KEEP_HOURS = 36
 STAGE_CLEAN_WINDOW_HOURS = 36
 LOOKBACK_HOURS = 30
+# A lead filled before its pressure-level file arrived is completed later (12-21: GFS pgrb2 lagged
+# sflux, 3-9 leads a cycle had no upper-air values), a few leads a pass, while the cycle is this young.
+UPPER_REPAIR_HOURS = 18
+UPPER_REPAIR_PER_PASS = 6
 WORKERS = 4
 # Longest stretch one model/cycle may fill before the others get their turn (12-18: APIHUB ECMWF at
 # ~60 s per lead used the whole 20-minute budget and starved ICON/UKMO/AIGFS/KIM).
@@ -257,14 +261,50 @@ class Collector:
                 if grid is None:
                     return
             added = self.fill(source, grid)
+            added += self.repair_upper(source, grid)
         except Exception as error:  # one model's failure must not stop the others
             self.failed(model, cycle, error)
             return
         finally:
             self.close(source)
         if not added:
+            if entry and not entry.get("complete") and self.complete(grid, source):
+                # Nothing left to repair (the cycle aged out): stop visiting it.
+                entry["complete"] = True
+                self.dirty = True
             return
-        self.publish(cycles, entry, grid, upper=self.upper_pack(entry, grid, source))
+        self.publish(cycles, entry, grid, upper=self.upper_pack(entry, grid, source), source=source)
+
+    def upper_holes(self, grid, source):
+        """Filled leads that still lack their pressure-level fields and may still get them."""
+        if not hasattr(source, "upper_only"):
+            return []
+        if self.now - parse_cycle(grid.cycle) > timedelta(hours=UPPER_REPAIR_HOURS):
+            return []
+        return [lead for lead in grid.filled() if mg.upper_wanted(grid.model, lead) and grid.upper_missing(lead)]
+
+    def complete(self, grid, source=None):
+        return len(grid.filled()) == len(grid.leads) and not (source is not None and self.upper_holes(grid, source))
+
+    def repair_upper(self, source, grid):
+        """Add pressure-level fields to leads filled without them; returns the leads completed."""
+        repaired = []
+        for lead in self.upper_holes(grid, source)[:UPPER_REPAIR_PER_PASS]:
+            if self.expired():
+                break
+            try:
+                fields = source.upper_only(grid.cycle, lead, grid.latitude, grid.longitude)
+            except base.NotReady:
+                continue
+            except Exception as error:  # keep the leads already added; retry next run
+                self.failed(grid.model, grid.cycle, error, lead=lead)
+                continue
+            if fields:
+                grid.set_upper(lead, fields)
+                repaired.append(lead)
+        if repaired:
+            self.emit({"event": "meteogram_upper_repaired", "model": grid.model, "cycle": grid.cycle, "leads": repaired})
+        return repaired
 
     def upper_pack(self, entry, grid, source):
         """Upper-air verification pack from the fields the source kept while downloading (ECMWF
@@ -403,7 +443,7 @@ class Collector:
             self.emit({"event": "meteogram_leads", "model": grid.model, "cycle": grid.cycle, "added": added})
         return added
 
-    def publish(self, cycles, entry, grid, upper=None):
+    def publish(self, cycles, entry, grid, upper=None, source=None):
         blob = grid.encode()
         rev = hashlib.sha256(blob).hexdigest()[:12]
         keys = {"grid": grid_key(grid.model, grid.cycle, rev),
@@ -416,7 +456,7 @@ class Collector:
         filled = grid.filled()
         record = {"rev": rev, **keys, "leads": len(grid.leads), "filled": len(filled),
                   "last_lead": max(filled) if filled else None,
-                  "complete": len(filled) == len(grid.leads), "bytes": len(blob),
+                  "complete": self.complete(grid, source), "bytes": len(blob),
                   "grid_note": grid.meta.get("grid_note"), "stations_rev": self.stations_rev,
                   "updated_at": self.now.isoformat(timespec="seconds")}
         for name in ("variant", "estimated"):

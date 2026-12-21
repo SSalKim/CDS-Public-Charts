@@ -50,6 +50,7 @@ FIELDS = (
 FIELD_NAMES = tuple(field["name"] for field in FIELDS)
 REQUIRED = tuple(index for index, field in enumerate(FIELDS) if not field.get("optional"))
 REQUIRED_NAMES = tuple(FIELDS[index]["name"] for index in REQUIRED)
+UPPER_NAMES = ("t925", "u925", "v925", "t850", "u850", "v850", "t700", "z500")
 UPPER_FIELD_NAMES = ("t925", "u925", "v925", "t850", "u850", "v850", "t700", "z500")
 # Files hold the required fields in this order, then only the optional fields that have any data
 # (files written before 12-18 hold only the first six). Readers map the rest by name.
@@ -174,6 +175,22 @@ class GridSeries:
                 raise ValueError(f"{name} does not match the grid")
             self.data[f, k] = values
         self.extreme_start[k] = int(start) if has_extremes else None
+
+    def upper_missing(self, lead):
+        """True when the lead holds none of the optional pressure-level fields."""
+        k = self.leads.index(lead)
+        upper = [f for f, field in enumerate(FIELDS) if field["name"] in UPPER_NAMES]
+        return not np.isfinite(self.data[upper, k]).any()
+
+    def set_upper(self, lead, fields):
+        """Add pressure-level fields to a lead that is already filled."""
+        k = self.leads.index(lead)
+        for f, field in enumerate(FIELDS):
+            if field["name"] in UPPER_NAMES and field["name"] in fields:
+                values = np.asarray(fields[field["name"]], dtype=np.float64)
+                if values.shape != self.data.shape[2:]:
+                    raise ValueError(f"{field['name']} does not match the grid")
+                self.data[f, k] = values
 
     def series(self, j, i):
         return {name: self.data[f, :, j, i] for f, name in enumerate(FIELD_NAMES)}

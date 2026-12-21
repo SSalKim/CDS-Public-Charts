@@ -184,9 +184,9 @@ def optional_upper(fetch, model=None, cycle=None, lead=None):
     except base.SourceDeferred:
         raise
     except (base.NotReady, ValueError, KeyError) as error:
-        if not isinstance(error, base.NotReady):
-            print(json.dumps({"event": "meteogram_upper_skipped", "model": model, "cycle": cycle, "lead": lead,
-                              "error": type(error).__name__, "detail": str(error)[:160]}), flush=True)
+        print(json.dumps({"event": "meteogram_upper_waiting" if isinstance(error, base.NotReady)
+                          else "meteogram_upper_skipped", "model": model, "cycle": cycle, "lead": lead,
+                          "error": type(error).__name__, "detail": str(error)[:160]}), flush=True)
         return None
 
 
@@ -512,6 +512,12 @@ class MeteogramSource:
                 if verify_lead(self.model, cycle, lead):
                     self.verify_upper(cycle, lead)
         return result
+
+    def upper_only(self, cycle, lead, latitude, longitude):
+        """The pressure-level fields of a lead already filled without them (the surface files came
+        first; 12-21: GFS pgrb2 lagged sflux, so 3-9 leads a cycle had no upper-air values). {} while
+        they are still missing."""
+        return self.with_upper(cycle, lead, latitude, longitude, {})
 
     def verify_upper(self, cycle, lead):
         """Cut the radiosonde verification box from the files just read (shared HTTP cache: only the
