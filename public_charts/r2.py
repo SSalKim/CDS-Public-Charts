@@ -20,7 +20,7 @@ from urllib.parse import quote
 
 import requests
 
-from . import policy
+from . import policy, r2_refusals
 
 SCHEMA = 2
 INDEX_KEY = "manifest/index.json"
@@ -160,7 +160,14 @@ class R2Client:
                 self.sleep(2 ** attempt)
         raise last
 
-    def put(self, key, body, *, cache_control, content_type="application/json", max_bytes=MAX_OBJECT_BYTES):
+    def put(self, key, body, **options):
+        try:
+            self._put(key, body, **options)
+        except R2Error as error:
+            r2_refusals.note(key, error)   # reaches the user through the stall alert
+            raise
+
+    def _put(self, key, body, *, cache_control, content_type="application/json", max_bytes=MAX_OBJECT_BYTES):
         if len(body) > max_bytes:
             raise R2Error("R2 object exceeds its byte limit", operation="put")
         if len(body) > MULTIPART_THRESHOLD:
@@ -202,7 +209,13 @@ class R2Client:
         self._request("DELETE", key)
 
     def get(self, key, *, max_bytes=MAX_OBJECT_BYTES):
-        response = self._request("GET", key)
+        try:
+            response = self._request("GET", key)
+        except R2Error as error:
+            # Jobs that merge into an object read it first: a key outside the rules is refused here.
+            if r2_refusals.reason(error) == "rule":
+                r2_refusals.note(key, error)
+            raise
         if response.status_code == 404:
             return None
         if len(response.content) > max_bytes:

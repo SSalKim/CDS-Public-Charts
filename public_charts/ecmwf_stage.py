@@ -22,6 +22,8 @@ import time
 import numpy as np
 import requests
 
+from . import r2_refusals
+
 PREFIX = "stage/ecmwf/"
 # South, north, west, east (deg): the sonde verification box (31.5-40.5N, 122.5-134E) with margin.
 CROP = (31.0, 41.0, 122.0, 134.5)
@@ -103,7 +105,7 @@ def state_body(cycle, leads, failed, complete, now=None, progress=None):
               "updated": now.isoformat(timespec="seconds")}
     if progress is not None:
         record["progress"] = progress.isoformat(timespec="seconds")
-    return json.dumps(record, separators=(",", ":")).encode("utf-8")
+    return json.dumps(r2_refusals.mark(record), separators=(",", ":")).encode("utf-8")
 
 
 class StageReader:

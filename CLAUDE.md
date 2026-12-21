@@ -8,6 +8,7 @@
 - **뷰어**: SSalKim/CDS. Pages는 `pages.yml`/`pages_deploy.py`로 배포되며, `?v=`는 배포 때 해시로 바뀐다.
 - **도메인**: 뷰어는 `cds3.uzo1o1.party`, R2 이미지는 `cds.uzo1o1.party`(버킷 cds-public-charts). cds4와 github.io는 12월 중순까지 레거시로 유지한다.
 - **스케줄러**: Cloudflare Worker(`cloudflare/worker.js`)가 1분마다 생산 런을 dispatch한다. **GitHub push로는 배포되지 않는다.** 사용자가 대시보드에 코드를 붙여 넣어 배포한다.
+- **멈춤 알림(12-22, 사용자)**: 별도 Worker `cloudflare/watch.js`가 10분마다 R2 공개 상태 파일만 읽어 일기도 생산 멈춤·모델별 지연·ECMWF 수신 멈춤·관측 멈춤·R2 저장 거절을 사용자 디스코드로 한 번씩만 알린다(풀리면 조용히 한 번). 모델별 기준 시각은 `public_charts/watch_targets.py`에 있고 생산 심장박동(`status/coordinator.json`의 `due`)으로 전달되므로, 바꿀 때 Worker를 다시 배포하지 않는다. 저장 거절은 `r2_refusals.py`가 모아 각 작업의 상태 파일 `refused`에 싣는다. 새 모델을 넣으면 `LIMITS`에도 넣는다. 설치는 `cloudflare/README.md`.
 - **Meteogram**: `meteogram.yml`(GitHub 호스팅, 수동 dispatch, `dry_run` 기본 true, 명령 collect/stations/dem/probe-kma-ecmwf/probe-kma-kim)이 R2 `meteogram/`에 쓴다. 생산 런과 분리되어 있다. 결정 사항은 8장.
 - **검증**: `verify.yml`(GitHub 호스팅, 하루 4번 cron `35 2,8,14,20 * * *` 실제 실행 + 매시 관측만(`obs`, Meteogram OBS용) + 수동 dispatch는 `dry_run` 기본 true, 명령 run/obs/probe-kma-obs/probe-kma-kim-upper)이 R2 `verify/`에 쓴다. 지상 예보는 Meteogram 지점 묶음을 그대로 쓴다. 뷰어는 CDS `verify.html`. 결정 사항은 9장.
   - 매시 관측은 GitHub cron `10 * * * *`만으로는 자주 빠져서(12-19 밤 8번 중 2번만 실행, OBS가 10KST에 멈춤) Worker가 meteogram 트리거의 14분 틱에 `verify.yml`을 `command: obs`로 dispatch한다(대상 `verify-obs`, 미완료 verify 런이 있으면 건너뜀, Cron Trigger 추가 없음). GitHub cron은 예비로 남긴다.
@@ -87,6 +88,7 @@
 기준: 실제 런, 비밀값, 브라우저 확인이 필요하면 **로컬**, 코드와 테스트로 끝나면 **클라우드**. 항목이 끝나면 그 PR에서 이 목록을 고친다.
 
 ### 로컬 Code 세션
+0. **멈춤 알림 설치**: PR 머지 뒤 `cloudflare/README.md`의 Stall alert 순서대로 Worker `watch.js`, KV `WATCH_KV`, 시크릿 `DISCORD_WEBHOOK_URL`, Cron `*/10 * * * *`를 넣는다(사용자). 첫 틱에 "연결됐어요"가 오는지 본다.
 1. **Worker `20261219-obs-queue-v7` 배포**(verify obs + Meteogram 큐 대기 합본): verify.yml에 `obs` 명령이 있는 main이 머지된 **뒤에** 붙여 넣는다(그 전에는 dispatch가 422로 실패). 배포 후 `GET /` 버전과 매시 14분대 `Verify obs` 런이 생기는지 본다.
 1. **Worker 배포 확인 (#74)**: Worker 주소의 `GET /` 응답에 `20261208-stale-queued-v3`가 나오는지 확인한다.
 2. **주간 검토 (12-08 주)**: 지난 며칠 런 로그로 듀얼 러너 필요성, 렌더 시간, 지연(원시자료 → 게시 목표 약 3분)을 사용자와 함께 검토한다. 메인 러너 포화(4 vCPU, GFS·AIGFS·CMC 동시 도착)가 주 병목이다.

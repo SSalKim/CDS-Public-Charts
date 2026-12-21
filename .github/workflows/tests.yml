@@ -32,4 +32,4 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
-      - run: node --test tests/test_worker.mjs
+      - run: node --test tests/test_worker.mjs tests/test_watch.mjs
