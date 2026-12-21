@@ -192,6 +192,14 @@ def korean_admin_boundaries():
     south=[shape(feature["geometry"]) for feature in collection["features"]]
     if collection.get("type")!="FeatureCollection" or len(south)<2 or any(geometry.is_empty for geometry in south):
         raise ValueError("MAP Korean province boundary snapshot is incomplete")
+    # KMA still draws the former Gwangju Metropolitan City (its five gu) inside the merged
+    # Jeonnam-Gwangju province, so its outer boundary is drawn as one more province line.
+    # It lies wholly inland, so it adds an interior line only and never touches the coast.
+    former=json.loads((source.parent/"gwangju_former_boundary.geojson").read_text(encoding="utf-8"))
+    former=[shape(feature["geometry"]) for feature in former.get("features",[])]
+    if len(former)!=1 or former[0].is_empty:
+        raise ValueError("MAP former Gwangju boundary snapshot is incomplete")
+    south.extend(former)
     groups={"KOR":south,"PRK":[]}
     reader=shapereader.Reader(path)
     try:
