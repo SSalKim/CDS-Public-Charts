@@ -333,16 +333,21 @@ class JobTest(unittest.TestCase):
             self.assertTrue(any(event["event"] == "verify_obs_skipped" for event in events))
 
     def test_read_through_storage_never_writes_remote(self):
+        key = job.SUMMARY_KEY
         with tempfile.TemporaryDirectory() as a, tempfile.TemporaryDirectory() as b:
             remote = collector.LocalStorage(b)
-            remote.put("x", b"remote", cache_control="", content_type="")
+            remote.put(key, b"remote", cache_control="", content_type="")
             storage = job.ReadThroughStorage(collector.LocalStorage(a), remote)
-            self.assertEqual(storage.get("x"), b"remote")
-            storage.put("x", b"local", cache_control="", content_type="")
-            self.assertEqual(storage.get("x"), b"local")
-            storage.delete("x")
-            self.assertIsNone(storage.get("x"))
-            self.assertEqual(remote.get("x"), b"remote")
+            self.assertEqual(storage.get(key), b"remote")
+            storage.put(key, b"local", cache_control="", content_type="")
+            self.assertEqual(storage.get(key), b"local")
+            storage.delete(key)
+            self.assertIsNone(storage.get(key))
+            self.assertEqual(remote.get(key), b"remote")
+
+    def test_a_dry_run_refuses_the_names_r2_refuses(self):
+        with tempfile.TemporaryDirectory() as root, self.assertRaises(r2.R2Error):
+            collector.LocalStorage(root).put("verify/new.json", b"{}", cache_control="", content_type="")
 
 
 class UpperSourceTest(unittest.TestCase):

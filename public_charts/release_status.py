@@ -18,9 +18,10 @@ import time
 
 import requests
 
+from . import r2_keys
 from .kma_gate import image_header_valid
 
-STATUS_KEY = "status/releases.json"
+STATUS_KEY = r2_keys.STATUS_RELEASES
 STATUS_CACHE = "public, max-age=30"
 SCHEMA = 1
 BASE = "https://data.kma.go.kr/CHT"

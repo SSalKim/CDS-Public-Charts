@@ -12,7 +12,9 @@ import json
 import threading
 import time
 
-KEY = "status/coordinator.json"
+from .r2_keys import STATUS_COORDINATOR
+
+KEY = STATUS_COORDINATOR
 CACHE_CONTROL = "no-store"
 SCHEMA = 1
 INTERVAL_SECONDS = 120
