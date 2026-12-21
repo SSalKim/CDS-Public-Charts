@@ -448,6 +448,26 @@ class StationScoresTest(unittest.TestCase):
         self.assertEqual(result["groups"]["d8_10"]["days"], 5)  # ICON (180 h) is not in Day 8-10
         self.assertEqual(set(result["groups"]["d8_10"]["models"]), set(scores.MODEL_MAX_LEAD) - {"icon", "ukmo"})
 
+    def test_temperatures_are_also_scored_with_the_elevation_correction(self):
+        # The grid is 200 m above 서울 (+1.3 degC) for GFS only, which is 1.3 degC too cold for it.
+        records = self.records(15, lambda model, n: -1.3 if model == "gfs" else 0.5)
+        for record in records:
+            for models in record["cycles"].values():
+                models["gfs"]["terrain"][0] = 286.0
+                models["cmc"]["terrain"][0] = None  # unknown: drawn, and scored, without a shift
+        observed, stations = self.observed(20), list(self.STATIONS.values())
+        entry = station_scores.build(records, observed, stations, generated_at="x")["stations"]["47108"]["d1_3"]
+        self.assertEqual((entry["t2m"]["order"][-1], entry["t2m"]["score"][-1]), ("gfs", 1.3))
+        for name in ("t2m_corrected", "extremes_corrected"):
+            self.assertEqual((entry[name]["order"][0], entry[name]["score"][0]), ("gfs", 0.0))
+            self.assertEqual(entry[name]["score"][entry[name]["order"].index("cmc")], 0.5)
+        self.assertNotIn("wind_corrected", entry)
+        # The same when the archive holds more stations than the guidance.
+        other = station_scores.build(records, station_scores.Observations([159]), stations[1:], generated_at="x")
+        self.assertEqual(other["groups"]["d1_3"]["days"], 0)
+        aligned = station_scores.align(records[0], stations[1:])
+        self.assertEqual(aligned["cycles"]["00"]["gfs"]["terrain"], [70.0])
+
     def test_rain_needs_rain(self):
         result = self.build(15, 20, lambda model, n: 1.0)
         rain = result["stations"]["47108"]["d1_3"]["rain"]  # 0.5 mm every hour: 3 mm in every 6 h

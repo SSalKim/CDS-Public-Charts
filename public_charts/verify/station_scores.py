@@ -1,7 +1,10 @@
 """Which models have fitted each station lately, for the weekly guidance (12-22, user).
 
 Built from the permanent station forecasts (``archive``) and observations over the last ``WINDOW_DAYS``
-init dates. The forecast is the value the guidance draws (same grid point, no elevation correction).
+init dates. The forecast is the value the guidance draws at the same grid point. Its elevation box (off
+by default) shifts the temperatures by (model terrain - station elevation) x 0.0065 K/m, so the two
+temperature elements are scored both ways: ``t2m``/``extremes`` as the grid gives them and
+``t2m_corrected``/``extremes_corrected`` with the shift (none where a height is unknown, as drawn).
 
 - Only cases (init time, lead, element) every model of the group has are used, as in ``scores``.
 - Leads are grouped as the guidance is read: Day 1-3, 4-7 and 8-10. A model that ends before a group
@@ -33,6 +36,8 @@ ELEMENTS = {"t2m": {"name": "기온", "unit": "°C", "floor": 0.1},
             "extremes": {"name": "아침최저·낮최고", "unit": "°C", "floor": 0.1},
             "wind": {"name": "10 m 풍속", "unit": "m/s", "floor": 0.1},
             "rain": {"name": "강수(6시간 1 mm)", "unit": "", "floor": 0.03, "higher": True}}
+CORRECTED = "_corrected"  # suffix of the elements scored with the elevation correction
+SCORED = {**{name: name for name in ELEMENTS}, **{name + CORRECTED: name for name in ("t2m", "extremes")}}
 # Student t, 97.5 %, by degrees of freedom.
 T975 = (12.71, 4.30, 3.18, 2.78, 2.57, 2.45, 2.36, 2.31, 2.26, 2.23)
 
@@ -91,8 +96,15 @@ def _array(record, hour, model, name, width):
     return result * archive.SCALES[name]
 
 
-def day_sums(record, low, high, observed):
-    """{element: [model, station, sums]} of one init date, or None while the date is not fully verified.
+def _shift(record, hour, models, elevations):
+    """[model, station] degC the elevation correction adds."""
+    terrain = np.array([[np.nan if value is None else value for value in record["cycles"][hour][model]["terrain"]]
+                        for model in models], dtype=float)
+    return np.nan_to_num((terrain - elevations) * scores.LAPSE_RATE)
+
+
+def day_sums(record, low, high, observed, elevations):
+    """{scored element: [model, station, sums]} of one init date, or None while it is not fully verified.
 
     Sums are [cases, sum |e|, sum e], for rain [hits, false alarms, misses, sum e]; ``rain_times`` holds
     the observed rain periods {station: {time}}."""
@@ -103,8 +115,7 @@ def day_sums(record, low, high, observed):
     if observed.last is None or observed.last < start + timedelta(hours=12 + high):
         return None
     stations = len(record["stations"])
-    result = {"t2m": np.zeros((len(models), stations, 3)), "wind": np.zeros((len(models), stations, 3)),
-              "extremes": np.zeros((len(models), stations, 3)), "rain": np.zeros((len(models), stations, 4))}
+    result = {name: np.zeros((len(models), stations, 4 if name == "rain" else 3)) for name in SCORED}
     rain_times = [set() for _ in range(stations)]
     leads = record["leads"]
 
@@ -116,13 +127,16 @@ def day_sums(record, low, high, observed):
 
     for hour in scores.CYCLES:
         init = start + timedelta(hours=int(hour))
+        shift = _shift(record, hour, models, elevations)
         field = {name: np.stack([_array(record, hour, model, name, len(leads)) for model in models])
                  for name in ("t2m", "u10", "v10", "precip6")}
         for k, lead in enumerate(leads):
             if not low <= lead <= high:
                 continue
             valid = init + timedelta(hours=lead)
-            add("t2m", field["t2m"][:, :, k] - observed.at(valid, 0))
+            error = field["t2m"][:, :, k] - observed.at(valid, 0)
+            add("t2m", error)
+            add("t2m" + CORRECTED, error + shift)
             add("wind", np.hypot(field["u10"][:, :, k], field["v10"][:, :, k]) - observed.at(valid, 1))
             forecast, amount = field["precip6"][:, :, k], observed.rain(valid)
             common = np.isfinite(forecast).all(axis=0) & np.isfinite(amount)
@@ -142,7 +156,9 @@ def day_sums(record, low, high, observed):
                 stats = observed.days.get((first + timedelta(days=day)).strftime("%Y%m%d"))
                 if stats is None:
                     return None  # its daily statistics are not in yet
-                add("extremes", values[:, :, day] - stats[column])
+                error = values[:, :, day] - stats[column]
+                add("extremes", error)
+                add("extremes" + CORRECTED, error + shift)
     return {"sums": result, "rain_times": rain_times}
 
 
@@ -184,9 +200,11 @@ def ready_date(eligible, high):
 
 
 def build(records, observed, stations, *, generated_at):
-    """``records``: archive records of the window, oldest first; ``stations``: [{id, stn}] in the order of
-    ``observed``. Stations the records do not hold are left out."""
+    """``records``: archive records of the window, oldest first; ``stations``: [{id, stn, elevation_m}] in the order
+    of ``observed``. Stations the records do not hold are left out."""
     models_of = {name: group_models(high) for name, _, high in GROUPS}
+    elevations = np.array([np.nan if station.get("elevation_m") is None else station["elevation_m"]
+                           for station in stations], dtype=float)
     out = {"format": FORMAT, "updated_at": generated_at, "window_days": WINDOW_DAYS, "min_days": MIN_DAYS,
            "min_rain_periods": MIN_RAIN_PERIODS, "rain_mm": RAIN_MM, "elements": ELEMENTS, "groups": {}, "stations": {}}
     for group, low, high in GROUPS:
@@ -195,7 +213,7 @@ def build(records, observed, stations, *, generated_at):
             if all(model in (record["cycles"].get(hour) or {}) for hour in scores.CYCLES for model in models):
                 eligible.append(record["date"])
             aligned = align(record, stations)
-            sums = day_sums(aligned, low, high, observed)
+            sums = day_sums(aligned, low, high, observed, elevations)
             if sums is not None:
                 days.append((record["date"], sums))
         ready = len(days) >= MIN_DAYS
@@ -206,8 +224,9 @@ def build(records, observed, stations, *, generated_at):
             continue
         origin = datetime.strptime(days[0][0], "%Y%m%d")
         block_of = [(datetime.strptime(day, "%Y%m%d") - origin).days // BLOCK_DAYS for day, _ in days]
-        for name, info in ELEMENTS.items():
-            every = np.stack([sums["sums"][name] for _, sums in days])
+        for scored, name in SCORED.items():
+            info = ELEMENTS[name]
+            every = np.stack([sums["sums"][scored] for _, sums in days])
             blocks = np.stack([every[[b == block for b in block_of]].sum(axis=0) for block in sorted(set(block_of))])
             total = blocks.sum(axis=0)
             for n, station in enumerate(stations):
@@ -215,19 +234,19 @@ def build(records, observed, stations, *, generated_at):
                 if name == "rain":
                     periods = len(set().union(*(sums["rain_times"][n] for _, sums in days)))
                     if periods < MIN_RAIN_PERIODS:
-                        entry[name] = {"periods": periods}
+                        entry[scored] = {"periods": periods}
                         continue
                 score, near = near_best(name, blocks[:, :, n], total[:, n])
                 if near is None:
                     continue
                 order = sorted(range(len(models)), key=lambda m: -score[m] if info.get("higher") else score[m])
-                entry[name] = {"order": [models[m] for m in order], "score": [round(float(score[m]), 2) for m in order],
-                               "near": [int(near[m]) for m in order]}
+                entry[scored] = {"order": [models[m] for m in order], "score": [round(float(score[m]), 2) for m in order],
+                                 "near": [int(near[m]) for m in order]}
                 if name == "rain":
-                    entry[name]["periods"] = periods
+                    entry[scored]["periods"] = periods
                 else:
                     cases = total[:, n, 0]
-                    entry[name]["bias"] = [round(float(total[m, n, 2] / cases[m]), 2) for m in order]
+                    entry[scored]["bias"] = [round(float(total[m, n, 2] / cases[m]), 2) for m in order]
     return out
 
 
@@ -239,6 +258,7 @@ def align(record, stations):
     pick = [at.get(station["id"]) for station in stations]
     def rows(values):
         return [[] if n is None else values[n] for n in pick]
-    cycles = {hour: {model: {name: rows(entry[name]) for name in archive.SCALES} for model, entry in models.items()}
+    cycles = {hour: {model: {"terrain": [None if n is None else entry["terrain"][n] for n in pick],
+                              **{name: rows(entry[name]) for name in archive.SCALES}} for model, entry in models.items()}
               for hour, models in record["cycles"].items()}
     return {**record, "stations": [station["id"] for station in stations], "cycles": cycles}
