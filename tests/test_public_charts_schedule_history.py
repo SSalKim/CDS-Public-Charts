@@ -2,7 +2,7 @@ from datetime import datetime, timedelta, timezone
 import json
 import unittest
 
-from public_charts import policy
+from public_charts import policy, r2
 from public_charts.release_status import ReleaseStatus
 from public_charts.schedule_history import DAYS, KEY, ScheduleHistory, windows
 
@@ -23,6 +23,10 @@ def at(text):
 
 
 class ScheduleHistoryTests(unittest.TestCase):
+    def test_the_r2_client_accepts_the_history_key(self):
+        # 12-22: the first live run failed every save with "Unexpected R2 object key".
+        self.assertTrue(r2.KEY_PATTERN.fullmatch(KEY))
+
     def test_windows_are_medians_rounded_up_to_five_minutes_in_utc(self):
         runs = {}
         for day, (first, last) in enumerate((("07:11", "08:06"), ("07:31", "08:19"), ("07:03", "07:52"))):
