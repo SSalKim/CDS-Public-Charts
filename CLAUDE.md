@@ -31,6 +31,7 @@
 - **테스트**: 테스트를 돌릴 venv에 `requirements-public-charts.txt`를 설치한 뒤 실행한다.
   - `PYTHONPATH=tests python -m unittest discover -s tests -p 'test_public_charts*.py'` (약 3분, 663개)
   - 워커 테스트: `node --test tests/test_worker.mjs`. node 22 이상이 필요하다.
+  - **CI**: 두 저장소의 `tests.yml`이 모든 PR에서 돈다(생산 `test`, 뷰어 `viewer`·`typhoon`). 필수 체크로 쓰는 이름이므로 잡 이름을 바꾸거나 path 필터를 넣지 않는다. 필터에 걸려 체크가 시작되지 않으면 PR이 계속 대기한다.
 
 ## 4. 진단 요령 (실제로 겪은 것)
 - **실행 중인 런의 실시간 로그**: jobs/{id}/logs API는 잡이 끝날 때까지 404다. 대신 브라우저 창(사용자 GitHub 로그인 상태)에서 잡 페이지 `check-step`의 `data-job-step-backscroll-url`을 쓴다.

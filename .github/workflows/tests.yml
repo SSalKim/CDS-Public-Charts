@@ -1,9 +1,10 @@
 name: Test public chart pipeline
+# `test` is meant to be a required check on main: keep the job name, and do not add a path filter here.
+# A required check that never starts leaves the pull request waiting forever.
 on:
-  push:
-    paths: ['public_charts/**', 'public_charts_*.py', 'tests/**', 'cloudflare/**', 'requirements-public-charts.txt', 'requirements-icon-charts.txt', '.github/workflows/tests.yml']
   pull_request:
-    paths: ['public_charts/**', 'public_charts_*.py', 'tests/**', 'cloudflare/**', 'requirements-public-charts.txt', 'requirements-icon-charts.txt', '.github/workflows/tests.yml']
+  push:
+    branches: [main]
   workflow_dispatch:
 permissions:
   contents: read
