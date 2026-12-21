@@ -472,6 +472,30 @@ class CollectorTest(unittest.TestCase):
             entry = run(self.now + timedelta(hours=collector.UPPER_REPAIR_HOURS - 4))
             self.assertTrue(entry["complete"])
 
+    def test_a_model_that_cannot_publish_does_not_stop_the_others(self):
+        # 12-21: KIM's grid passed the byte limit and the exception ended the whole run.
+        storage = self.storage
+
+        class Refusing(collector.LocalStorage):
+            def put(self, key, body, **kwargs):
+                if key.startswith("meteogram/grid/cmc/"):
+                    raise r2.R2Error("R2 object exceeds its byte limit", operation="put")
+                return storage.put(key, body, **kwargs)
+
+            def get(self, key):
+                return storage.get(key)
+
+            def delete(self, key):
+                return storage.delete(key)
+
+        job = collector.Collector(Refusing(self.temp.name), source_factory=lambda model: FakeSource(model, 9),
+                                  now=self.now, emit=self.events.append)
+        index = job.run(["cmc", "gfs"])
+        self.assertIn("2026121300", index["models"]["gfs"]["cycles"])
+        self.assertTrue(any(event.get("event") == "meteogram_failed" and event.get("model") == "cmc"
+                            for event in self.events))
+        self.assertGreater(collector.MAX_GRID_BYTES, 34 * 1024 * 1024)
+
     def test_station_list_uploaded_later_repacks_complete_cycles(self):
         self.storage.delete(collector.STATIONS_KEY)
         index, _, _ = self.run_once(360)
@@ -651,13 +675,10 @@ class CollectorTest(unittest.TestCase):
         self.storage.delete = lambda key: (order.append(("delete", key)), delete(key))[1]
         job = collector.Collector(self.storage, source_factory=lambda model: FakeSource(model, 30), now=self.now,
                                   emit=self.events.append)
-        publish = job.publish
-
-        def publish_then_fail(*args, **kwargs):
-            publish(*args, **kwargs)
-            if args[2].model == "aifs":
-                raise AttributeError("bug after the upload")
-        job.publish = publish_then_fail
+        # A failed publish is now recorded per model (12-21), so the pass fails after the uploads.
+        def fail(index):
+            raise AttributeError("bug after the upload")
+        job.retention = fail
         with self.assertRaises(AttributeError):
             job.run(["gfs", "aifs"])
         index = collector.load_json(self.storage, collector.INDEX_KEY)
