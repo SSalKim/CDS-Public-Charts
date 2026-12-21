@@ -21,7 +21,7 @@ import time
 
 import requests
 
-from public_charts import r2
+from public_charts import r2, r2_keys
 from public_charts.meteogram import collector, dem, ecmwf_probe, grid, kim_api_probe, kma_probe, stations
 from public_charts.meteogram.sources import MODELS
 
@@ -118,7 +118,7 @@ def run_dem(args, storage):
     with requests.Session() as session:
         blob, header = dem.build(dem.http_tile_reader(session))
     rev = hashlib.sha256(blob).hexdigest()[:12]
-    key = f"{collector.PREFIX}dem.{rev}.bin"
+    key = r2_keys.METEOGRAM_DEM(rev)
     storage.put(key, blob, cache_control=collector.IMMUTABLE, content_type="application/octet-stream",
                 max_bytes=dem.MAX_BYTES)
     index = collector.load_json(storage, collector.INDEX_KEY) or {"format": 1, "models": {}}

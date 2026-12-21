@@ -11,15 +11,17 @@ from pathlib import Path
 import shutil
 import time
 
-from .. import r2_refusals, sources as base
+from .. import r2_keys, r2_refusals, sources as base
 from ..meteogram import collector as mg
 from ..r2 import R2Error
 from ..meteogram.sources import FIRST_FILE_DELAY_HOURS, MODELS as SURFACE_MODELS
 from . import obs, scores, upper
 
-PREFIX = "verify/"
-INDEX_KEY = PREFIX + "index.json"
-SUMMARY_KEY = PREFIX + "summary.json"
+INDEX_KEY = r2_keys.VERIFY_INDEX
+SUMMARY_KEY = r2_keys.VERIFY_SUMMARY
+day_key = r2_keys.VERIFY_OBS       # (kind, day)
+daily_key = r2_keys.VERIFY_DAILY   # (day)
+upper_key = r2_keys.VERIFY_UPPER   # (model, cycle, rev)
 KEEP_UPPER_DAYS = 14
 UPPER_LOOKBACK_HOURS = 36
 OBS_RECENT_DAYS = 2
@@ -62,18 +64,6 @@ class ReadThroughStorage:
     def delete(self, key):
         self.deleted.add(key)
         self.local.delete(key)
-
-
-def day_key(kind, day):
-    return f"{PREFIX}obs/{kind}/{day}.json.gz"
-
-
-def daily_key(day):
-    return f"{PREFIX}daily/{day}.json.gz"
-
-
-def upper_key(model, cycle, rev):
-    return f"{PREFIX}upper/{model}/{cycle}.{rev}.bin.gz"
 
 
 def put_gz(storage, key, value, cache_control=FRESH):

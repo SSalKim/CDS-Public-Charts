@@ -22,9 +22,8 @@ import time
 import numpy as np
 import requests
 
-from . import r2_refusals
+from . import r2_keys, r2_refusals
 
-PREFIX = "stage/ecmwf/"
 # South, north, west, east (deg): the sonde verification box (31.5-40.5N, 122.5-134E) with margin.
 CROP = (31.0, 41.0, 122.0, 134.5)
 # Leads whose chart decode (asia 0.1 deg Korea diagnostics) is staged: every native accumulation step
@@ -43,11 +42,10 @@ MAX_BYTES = 48 * 1024 * 1024
 
 
 def lead_key(kind, cycle, lead):
-    return f"{PREFIX}{cycle}/{kind}-{lead:03}.npz"
+    return r2_keys.STAGE_ECMWF_LEAD(cycle, kind, lead)
 
 
-def done_key(cycle):
-    return f"{PREFIX}{cycle}/done.json"
+done_key = r2_keys.STAGE_ECMWF_DONE
 
 
 def chart_lead(lead):

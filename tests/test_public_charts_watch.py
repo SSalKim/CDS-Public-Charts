@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from public_charts import policy, r2, r2_refusals, watch_targets
+from public_charts import policy, r2, r2_keys, r2_refusals, watch_targets
 from public_charts.heartbeat import CoordinatorHeartbeat
 
 NOW = datetime(2026, 12, 22, 9, 30, tzinfo=timezone.utc)
@@ -40,6 +40,11 @@ class RefusalTests(RunnerFile):
             target.get("stage/unlisted/gfs/2026122200/f006.npz")
         self.assertEqual({(item["family"], item["reason"], item["count"]) for item in r2_refusals.summary()},
                          {("status/unlisted.json", "rule", 1), ("stage/unlisted", "rule", 1)})
+
+    def test_a_key_refused_while_it_is_built_is_noted_too(self):
+        with self.assertRaises(r2.R2Error):
+            r2_keys.VERIFY_OBS("unlisted", "20261222")
+        self.assertEqual([(item["family"], item["reason"]) for item in r2_refusals.summary()], [("verify/obs", "rule")])
 
     def test_a_refusing_bucket_counts_at_once_and_a_passing_fault_only_when_it_repeats(self):
         with self.assertRaises(r2.R2Error):

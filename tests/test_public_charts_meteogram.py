@@ -667,8 +667,13 @@ class CollectorTest(unittest.TestCase):
                 saved.append(json.loads(args[0])["models"]["gfs"]["cycles"]["2026121300"]["last_lead"])
             return put(key, *args, **kwargs)
         self.storage.put = spy
+
+        def emit(event):
+            self.events.append(event)
+            if event["event"] == "meteogram_failed":
+                clock[0] = 1e9  # only sleep moves this clock: a refused publish would refill the same leads forever
         job = collector.Collector(self.storage, source_factory=lambda model: Growing(model, 5), now=self.now,
-                                  emit=self.events.append, clock=lambda: clock[0], deadline=200.0,
+                                  emit=emit, clock=lambda: clock[0], deadline=200.0,
                                   poll_seconds=60, sleep=sleep)
         index = job.run(["gfs"])
         self.assertEqual(index["models"]["gfs"]["cycles"]["2026121300"]["last_lead"], 23)
