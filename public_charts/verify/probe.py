@@ -115,6 +115,26 @@ def probe_obs_v2(session, auth_key, *, emit=print, now=None):
     now = now or datetime.now(timezone.utc)
     end = (now + obs.KST - timedelta(hours=1)).replace(minute=0, second=0, microsecond=0)
     start = end - timedelta(hours=3)
+    import os
+    import time as clock
+    main = (os.environ.get("KMA_APIHUB_AUTH_KEY") or "").strip()
+    period = {"tm1": start.strftime("%Y%m%d%H%M"), "tm2": end.strftime("%Y%m%d%H%M"), "stn": "", "help": "1"}
+    for label, url, key, params in (("sfctm2_aux", obs.ASOS_URL, auth_key, {"tm": end.strftime("%Y%m%d%H%M"), "stn": "0", "help": "0"}),
+                                    ("sfctm3_aux", obs.ASOS_PERIOD_URL, auth_key, period),
+                                    ("sfctm3_aux_stn0", obs.ASOS_PERIOD_URL, auth_key, {**period, "stn": "0"}),
+                                    ("sfctm3_main", obs.ASOS_PERIOD_URL, main, period)):
+        if not key:
+            continue
+        began = clock.monotonic()
+        try:
+            text = obs.fetch_text(session, url, params, key, label=label) or ""
+            lines = text.splitlines()
+            emit(json.dumps({"event": "probe_obs_text", "kind": label, "seconds": round(clock.monotonic() - began, 1),
+                             "lines": len(lines), "chars": len(text), "head": lines[:40], "last_rows": lines[-3:]},
+                            ensure_ascii=False))
+        except obs.ObsError as error:
+            emit(json.dumps({"event": "probe_obs_v2_failed", "kind": label, "seconds": round(clock.monotonic() - began, 1),
+                             "error": str(error)}))
     for label, url, params in (
             ("sfctm3", obs.ASOS_PERIOD_URL, {"tm1": start.strftime("%Y%m%d%H%M"), "tm2": end.strftime("%Y%m%d%H%M"),
                                              "stn": "", "help": "1"}),
