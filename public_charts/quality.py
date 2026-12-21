@@ -1,8 +1,8 @@
 """Selective display filtering of complete closed contours, never terrain holes."""
 import numpy as np
-from scipy.ndimage import gaussian_filter
 
 from . import policy
+from .fast_paths import smooth as gaussian_filter
 
 GRAVITY = 9.80665
 QUALITY_VERSION = 3

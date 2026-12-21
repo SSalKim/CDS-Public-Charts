@@ -210,7 +210,8 @@ class SmoothingReuseTest(unittest.TestCase):
                         cached = extrema_candidates(value, latitude, longitude, radius, prominence, high, valid,
                                                     smooth_km=100, cache=cache)
                         self.assertEqual(fresh, cached)
-        self.assertEqual(len(cache), 2 + 4)  # one smoothing per mask, one background per mask and radius
+        # one smoothing per mask, one background per mask and radius, one search per those and direction
+        self.assertEqual(len(cache), 2 + 4 + 8)
 
     def test_display_fields_reuse_keeps_values(self):
         from public_charts import quality

@@ -42,27 +42,30 @@ def _seed_order(ny, nx):
     return order
 
 
-def _interp(a, xi, yi):
-    """Bilinear values of one or more stacked fields (..., ny, nx) at fractional grid points."""
-    ny, nx = a.shape[-2:]
-    x = xi.astype(int)
-    y = yi.astype(int)
-    xn = np.clip(x + 1, 0, nx - 1)
-    yn = np.clip(y + 1, 0, ny - 1)
-    xt, yt = xi - x, yi - y
-    a0 = a[..., y, x] * (1 - xt) + a[..., y, xn] * xt
-    a1 = a[..., yn, x] * (1 - xt) + a[..., yn, xn] * xt
-    return a0 * (1 - yt) + a1 * yt
+def _interp(nodes, ny, nx, xi, yi):
+    """Bilinear values at fractional grid points of the fields in nodes: (ny * nx, fields), so one
+    row holds every field of a grid point. Points must lie inside the grid. Returns (points, fields)."""
+    x = xi.astype(np.intp)
+    y = yi.astype(np.intp)
+    right = np.minimum(x + 1, nx - 1)
+    row, above = y * nx, np.minimum(y + 1, ny - 1) * nx
+    xt, yt = (xi - x)[:, None], (yi - y)[:, None]
+    xs, ys = 1 - xt, 1 - yt
+    a0 = nodes[row + x] * xs + nodes[row + right] * xt
+    a1 = nodes[above + x] * xs + nodes[above + right] * xt
+    return a0 * ys + a1 * yt
 
 
 def _integrate(x0, y0, fields, maxds, maxlength, sign):
-    """Integrate many trajectories in one direction; return point lists, lengths and mask steps.
+    """Integrate many trajectories, each in its own direction (sign: 1 or -1 per trajectory);
+    return point lists, lengths and mask steps.
 
     fields stacks (speed, u, v) so each probe interpolates the three at once. Points are recorded
     per step as arrays and split into trajectories at the end; the result is identical to
     appending them one by one.
     """
     ny, nx = fields.shape[1:]
+    nodes = np.ascontiguousarray(fields.reshape(len(fields), -1).T)
     count = len(x0)
     xi, yi = x0.astype(float).copy(), y0.astype(float).copy()
     ds = np.full(count, maxds)
@@ -77,30 +80,28 @@ def _integrate(x0, y0, fields, maxds, maxlength, sign):
     records = [(np.flatnonzero(start_inside), xi[start_inside], yi[start_inside], True, False)]
     active = np.flatnonzero(start_inside)
 
-    def velocity(x, y):
-        s, gu, gv = _interp(fields, x, y)
+    def velocity(x, y, direction):
+        s, gu, gv = _interp(nodes, ny, nx, x, y).T
         valid = np.isfinite(s) & (s != 0)
-        with np.errstate(divide="ignore", invalid="ignore"):
-            dt = 1.0 / s
-            return sign * gu * dt, sign * gv * dt, valid
+        dt = 1.0 / s
+        return direction * gu * dt, direction * gv * dt, valid
 
     while len(active):
-        x, y, step = xi[active], yi[active], ds[active]
-        k1x, k1y, ok1 = velocity(x, y)
+        x, y, step, direction = xi[active], yi[active], ds[active], sign[active]
+        k1x, k1y, ok1 = velocity(x, y, direction)
         tx, ty = x + step * k1x, y + step * k1y
         probe = ok1 & inside(tx, ty)
         out = ok1 & ~probe
         safe_x, safe_y = np.where(probe, tx, x), np.where(probe, ty, y)
-        k2x, k2y, ok2 = velocity(safe_x, safe_y)
+        k2x, k2y, ok2 = velocity(safe_x, safe_y, direction)
         if out.any():
             # matplotlib: an off-grid probe ends with an Euler step to the boundary.
             index = active[out]
             px, py = last_x[index], last_y[index]
-            cx, cy, okc = velocity(px, py)
+            cx, cy, okc = velocity(px, py, sign[index])
             index, px, py, cx, cy = index[okc], px[okc], py[okc], cx[okc], cy[okc]
-            with np.errstate(divide="ignore", invalid="ignore"):
-                dsx = np.where(cx == 0, np.inf, np.where(cx < 0, px / -cx, (nx - 1 - px) / cx))
-                dsy = np.where(cy == 0, np.inf, np.where(cy < 0, py / -cy, (ny - 1 - py) / cy))
+            dsx = np.where(cx == 0, np.inf, np.where(cx < 0, px / -cx, (nx - 1 - px) / cx))
+            dsy = np.where(cy == 0, np.inf, np.where(cy < 0, py / -cy, (ny - 1 - py) / cy))
             boundary = np.minimum(dsx, dsy)
             records.append((index, px + cx * boundary, py + cy * boundary, True, False))
             stotal[index] += boundary
@@ -121,8 +122,7 @@ def _integrate(x0, y0, fields, maxds, maxlength, sign):
         stotal[active[kept]] += step[kept]
         xi[active[landed]], yi[active[landed]] = nx_[landed], ny_[landed]
         stop |= over
-        with np.errstate(divide="ignore", invalid="ignore"):
-            resized = np.where(error == 0, maxds, np.minimum(maxds, .85 * step * np.sqrt(MAX_ERROR / error)))
+        resized = np.where(error == 0, maxds, np.minimum(maxds, .85 * step * np.sqrt(MAX_ERROR / error)))
         ds[active] = np.where(np.isfinite(resized), resized, maxds)
         active = active[~stop]
     owner = np.concatenate([r[0] for r in records])
@@ -184,8 +184,13 @@ def streamlines(x, y, u, v, *, density=1.0, minlength=.1, maxlength=4.0, step_sc
                  if not occupied[order[index][1], order[index][0]]]
         if not batch:
             continue
-        backward = _integrate(seeds[batch, 0], seeds[batch, 1], fields, maxds, half, -1)
-        forward = _integrate(seeds[batch, 0], seeds[batch, 1], fields, maxds, half, 1)
+        # Both directions in one step loop: a trajectory never depends on the others, and half as
+        # many numpy calls carry the same steps.
+        count = len(batch)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            both = _integrate(np.tile(seeds[batch, 0], 2), np.tile(seeds[batch, 1], 2), fields, maxds, half,
+                              np.repeat((-1., 1.), count))
+        backward, forward = (tuple(part[:count] for part in both), tuple(part[count:] for part in both))
         for local, index in enumerate(batch):
             xm, ym = order[index]
             if occupied[ym, xm]:

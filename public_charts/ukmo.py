@@ -1,6 +1,5 @@
 """Regional ASDI input and incremental, mass-bounded UKMO winter diagnostics."""
 from datetime import datetime,timedelta,timezone
-import gc
 import hashlib
 import io
 import json
@@ -541,7 +540,7 @@ class WinterDiagnostics(ExtraFields):
 
 
 def produce_ukmo(cycle,hour,root,existing,publish,*,force=False,checkpoint_root=None,progress=None):
-    from .producer import compose,encode,crop
+    from .producer import collect_garbage,compose,encode,crop
     from .plotter import render
     from .chart_style import PUBLIC_PROFILE
     from .sources import accumulation_hours
@@ -573,7 +572,7 @@ def produce_ukmo(cycle,hour,root,existing,publish,*,force=False,checkpoint_root=
                      diagnostic_snowfall=True,diagnostic_label="Diagnostic",return_frame=True,panel=panel)
         # Figures hold reference cycles; without this the earlier Asia charts stay resident and
         # a full lead peaked near 1.6 GiB instead of 1.2 GiB. The other models already do this.
-        gc.collect()
+        collect_garbage()
         timings["plot_seconds"]+=time.monotonic()-began
         if progress: progress("product_finished",{"product":product,"domain":domain,"seconds":time.monotonic()-began})
         return frame
