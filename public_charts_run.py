@@ -382,7 +382,7 @@ def run(args, store=None):
         try:
             from public_charts import r2 as r2_client
             from public_charts.schedule_history import ScheduleHistory
-            # Measured windows of the viewer's timetable (last 4 days), saved by the release thread.
+            # Measured windows of the viewer's timetable (last 2 days), saved by the release thread.
             schedule_history = ScheduleHistory(r2_client.client_from_env())
             release_status = ReleaseStatus.from_env(history=schedule_history).start()
         except (KeyError, ValueError) as error:

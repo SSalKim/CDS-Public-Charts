@@ -4,7 +4,7 @@ The viewer's timetable (CDS ``model-schedule.js``) said "last 4 days measured" b
 fixed numbers from 2026-11-20..23, so they no longer matched production (ECMWF 00/12Z 252-360 h,
 now made from KMA APIHUB, was shown at 16:40-16:45 KST; it published 17:01-17:19 KST on 12-20/21).
 
-This keeps ``status/schedule.json`` on R2: for every run of the last ``DAYS`` days, when the first
+This keeps ``status/schedule.json`` on R2: for every run of the last ``DAYS`` days (2, user 12-21), when the first
 and the last lead of each timetable stream appeared, and per stream the window the viewer draws:
 the median start and the median end over those runs, as UTC minutes of the day rounded up to
 ``STEP_MINUTES``. Streams are the viewer's rows:
@@ -25,7 +25,7 @@ import threading
 KEY = "status/schedule.json"
 CACHE = "public, max-age=60"
 SCHEMA = 1
-DAYS = 4
+DAYS = 2   # user 12-21: the last 2 days (was 4)
 STEP_MINUTES = 5
 DAY_MINUTES = 1440
 
