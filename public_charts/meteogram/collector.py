@@ -49,7 +49,10 @@ SLICE_SECONDS = 240
 # 12-19: a collect run stays for its whole budget and looks again for new leads this often when a
 # pass found nothing, instead of exiting and waiting up to 10 minutes for the next dispatch.
 POLL_SECONDS = 60
-MAX_GRID_BYTES = 32 * 1024 * 1024
+# KIM 00/12 UTC with pressure levels (12-21): 187 leads x 18 fields on the 1/12 deg box is ~34 MB, past
+# the old 32 MB. The file holds every lead and field slot whether filled or not, so denser pressure
+# levels do not grow it. The viewer reads one point by Range, so the size does not reach the reader.
+MAX_GRID_BYTES = 96 * 1024 * 1024
 ATTRIBUTION = {"ecmwf": "Data Sourced from ECMWF (CC BY 4.0)", "aifs": "Data Sourced from ECMWF (CC BY 4.0)",
                "gfs": "Data Sourced from NOAA NCEP", "cmc": "Data Sourced from ECCC MSC",
                "icon": "Data sourced from DWD (CC BY 4.0)", "ukmo": "Data sourced from UK Met Office",
@@ -287,7 +290,10 @@ class Collector:
                 entry["complete"] = True
                 self.dirty = True
             return
-        self.publish(cycles, entry, grid, upper=self.upper_pack(entry, grid, source), source=source)
+        try:
+            self.publish(cycles, entry, grid, upper=self.upper_pack(entry, grid, source), source=source)
+        except Exception as error:  # one model's failure must not stop the others (12-21: KIM grid size)
+            self.failed(model, cycle, error)
 
     def upper_holes(self, grid, source):
         """Filled leads that still lack their pressure-level fields and may still get them."""
