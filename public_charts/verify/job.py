@@ -15,12 +15,13 @@ from .. import r2_keys, r2_refusals, sources as base
 from ..meteogram import collector as mg
 from ..r2 import R2Error
 from ..meteogram.sources import FIRST_FILE_DELAY_HOURS, MODELS as SURFACE_MODELS
-from . import obs, scores, upper
+from . import archive, obs, scores, upper
 
 INDEX_KEY = r2_keys.VERIFY_INDEX
 SUMMARY_KEY = r2_keys.VERIFY_SUMMARY
 day_key = r2_keys.VERIFY_OBS       # (kind, day)
 daily_key = r2_keys.VERIFY_DAILY   # (day)
+forecast_key = r2_keys.VERIFY_FORECAST   # (day)
 upper_key = r2_keys.VERIFY_UPPER   # (model, cycle, rev)
 KEEP_UPPER_DAYS = 14
 UPPER_LOOKBACK_HOURS = 36
@@ -106,7 +107,7 @@ class Verifier:
 
     def _run(self, steps, upper_models):
         index = mg.load_json(self.storage, INDEX_KEY) or {"format": 1}
-        for name in ("upper", "obs", "daily"):
+        for name in ("upper", "obs", "daily", "forecast"):
             index.setdefault(name, {})
         # Obs first (a few calls) and upper cutting with UPPER_RESERVE_S left for scoring: the first
         # dry run (12-18) spent the whole budget on upper packs and never scored.
@@ -349,6 +350,19 @@ class Verifier:
                     packs[model, cycle] = max(candidates, key=lambda pack: len(pack.filled()))
         return packs
 
+    def archive(self, index, day, packs, stations):
+        """Keep the station forecasts (``archive``) before their packs expire; rewritten only when a pack
+        changed, and never with fewer cycles than the stored file (a pack that could not be read now)."""
+        cycles = self._meteogram_index().get("models", {})
+        keys = sorted(cycles[model]["cycles"][cycle]["stations"] for model, cycle in packs)
+        digest = hashlib.sha256("\n".join(keys).encode()).hexdigest()[:12]
+        done = index["forecast"].get(day) or {}
+        if not packs or done.get("packs") == digest or done.get("cycles", 0) > len(packs):
+            return
+        put_gz(self.storage, forecast_key(day), archive.build(day, packs, stations))
+        index["forecast"][day] = {"key": forecast_key(day), "packs": digest, "cycles": len(packs)}
+        self.emit({"event": "verify_forecast", "day": day, "cycles": len(packs)})
+
     def score(self, index):
         stations = self.stations()
         positions = {station["stn"]: (station["lat"], station["lon"]) for station in stations.values()}
@@ -367,6 +381,7 @@ class Verifier:
                 uppers = self.upper_packs(index, day)
                 if not packs and not uppers:
                     continue
+                self.archive(index, day, packs, stations)
                 sums = scores.Sums()
                 scores.surface_scores(sums, packs, stations, obs.asos_lookup(self.obs_files(index, "asos", obs_days)),
                                       max_dz=self.max_dz)
