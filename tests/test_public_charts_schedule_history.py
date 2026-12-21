@@ -1,0 +1,85 @@
+from datetime import datetime, timedelta, timezone
+import json
+import unittest
+
+from public_charts import policy
+from public_charts.release_status import ReleaseStatus
+from public_charts.schedule_history import DAYS, KEY, ScheduleHistory, windows
+
+
+class Store:
+    def __init__(self):
+        self.objects = {}
+
+    def get(self, key):
+        return self.objects.get(key)
+
+    def put(self, key, body, **kwargs):
+        self.objects[key] = body
+
+
+def at(text):
+    return datetime.fromisoformat(text).replace(tzinfo=timezone.utc)
+
+
+class ScheduleHistoryTests(unittest.TestCase):
+    def test_windows_are_medians_rounded_up_to_five_minutes_in_utc(self):
+        runs = {}
+        for day, (first, last) in enumerate((("07:11", "08:06"), ("07:31", "08:19"), ("07:03", "07:52"))):
+            cycle = f"202612{19 + day}00"
+            date = f"2026-12-{19 + day}"
+            runs[f"ecmwf/{cycle}/252~360/self"] = {"first": f"{date}T{first}:00+00:00",
+                                                   "last": f"{date}T{last}:00+00:00"}
+        # A 12Z run that ends after midnight keeps its order.
+        runs["gfs/2026122012/000~360/self"] = {"first": "2026-12-20T15:40:00+00:00",
+                                               "last": "2026-12-21T00:10:00+00:00"}
+        runs["gfs/2026122112/000~360/self"] = {"first": "2026-12-21T15:42:00+00:00"}   # unfinished: left out
+        result = windows(runs)
+        self.assertEqual(result["ecmwf|00|252~360|self"], {"start": "07:15", "end": "08:10", "samples": 3})
+        self.assertEqual(result["gfs|12|000~360|self"], {"start": "15:40", "end": "00:10", "samples": 1})
+
+    def test_self_charts_record_only_the_first_and_last_gph500_asia_lead(self):
+        history = ScheduleHistory(Store(), emit=lambda item: None)
+        moment = at("2026-12-21T08:03:10")
+        history.note_published("ecmwf", "2026122100", 264, "gph500", "asia", moment)
+        history.note_published("ecmwf", "2026122100", 252, "gph300", "asia", moment)
+        self.assertEqual(history.runs, {})
+        history.note_published("ecmwf", "2026122100", 252, "gph500", "asia", moment)
+        history.note_published("ukmo", "2026122100", 168, "gph500", "asia", moment + timedelta(minutes=5))
+        self.assertEqual(set(history.runs), {"ecmwf/2026122100/252~360/self", "ukmo/2026122100/156~168/self"})
+        self.assertEqual(history.runs["ukmo/2026122100/156~168/self"], {"last": (moment + timedelta(minutes=5)).isoformat()})
+
+    def test_overlapping_runs_merge_keeping_the_earliest_time_and_old_cycles_expire(self):
+        store = Store()
+        now = at("2026-12-22T00:00:00")
+        old = (now - timedelta(days=DAYS, hours=1)).strftime("%Y%m%d%H")
+        store.objects[KEY] = json.dumps({"schema": 1, "runs": {
+            "gfs/2026122100/000~360/self": {"first": "2026-12-21T03:40:00+00:00"},
+            f"gfs/{old}/000~360/self": {"first": "2026-12-17T03:40:00+00:00", "last": "2026-12-17T05:00:00+00:00"},
+        }}).encode()
+        one = ScheduleHistory(store, wall=lambda: now, emit=lambda item: None)
+        one.note("gfs", "2026122100", 0, 360, "self", "first", "2026-12-21T03:45:00+00:00")
+        one.note("gfs", "2026122100", 0, 360, "self", "last", "2026-12-21T05:05:00+00:00")
+        one.save()
+        stored = json.loads(store.objects[KEY])
+        self.assertEqual(stored["runs"], {"gfs/2026122100/000~360/self": {"first": "2026-12-21T03:40:00+00:00",
+                                                                           "last": "2026-12-21T05:05:00+00:00"}})
+        self.assertEqual(stored["windows"]["gfs|00|000~360|self"], {"start": "03:40", "end": "05:05", "samples": 1})
+        self.assertEqual(one.runs, {})       # complete runs are stored; nothing left to merge again
+
+    def test_release_status_feeds_kma_runs_into_the_history(self):
+        store = Store()
+        now = at("2026-12-21T09:00:00")
+        history = ScheduleHistory(store, wall=lambda: now, emit=lambda item: None)
+        status = ReleaseStatus(store, wall=lambda: now, emit=lambda item: None, history=history)
+        status.runs = {"ecmwf/2026122100": {"first": "2026-12-21T06:00:00+00:00",
+                                            "last": "2026-12-21T06:58:00+00:00", "leads": [0, 240]},
+                       "kim_gdps/2026122100": {"first": "2026-12-21T03:22:00+00:00", "leads": [0, 288]}}
+        status.write()
+        stored = json.loads(store.objects[KEY])
+        self.assertEqual(stored["windows"], {"ecmwf|00|000~240|kma": {"start": "06:00", "end": "07:00", "samples": 1}})
+        self.assertIn("kim_gdps/2026122100/000~288/kma", stored["runs"])
+
+
+if __name__ == "__main__":
+    unittest.main()

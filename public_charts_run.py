@@ -376,11 +376,17 @@ def run(args, store=None):
             print(json.dumps({"event": "r2_images", "mode": images}), flush=True)
     # KMA release times for the viewer's timetable, kept current in the background on R2.
     release_status = None
+    schedule_history = None
     if r2:
         from public_charts.release_status import ReleaseStatus
         try:
-            release_status = ReleaseStatus.from_env().start()
+            from public_charts import r2 as r2_client
+            from public_charts.schedule_history import ScheduleHistory
+            # Measured windows of the viewer's timetable (last 2 days), saved by the release thread.
+            schedule_history = ScheduleHistory(r2_client.client_from_env())
+            release_status = ReleaseStatus.from_env(history=schedule_history).start()
         except (KeyError, ValueError) as error:
+            schedule_history = None
             print(json.dumps({"event": "kma_release_status_disabled", "reason": type(error).__name__}), flush=True)
     # Main-loop liveness for the scheduler, which cancels a run whose runner went silent.
     heartbeat = None
@@ -462,6 +468,10 @@ def run(args, store=None):
             event = {"event": "image_published", **item["target"], "product": item["product"],
                      "domain": item["domain"], "published_at": now.isoformat(),
                      "upload_seconds": item.get("upload_seconds", 0)}
+            if schedule_history is not None:
+                target = item["target"]
+                schedule_history.note_published(target["model"], target["cycle"], target["hour"], item["product"],
+                                                item["domain"], now)
             for source, label in (("observed_at", "ready_to_publish_seconds"),
                                   ("created_at", "encoded_to_publish_seconds"),
                                   ("source_last_modified_at", "source_last_modified_age_seconds")):

@@ -90,8 +90,11 @@ def recent_runs(now, *, lookback_hours=LOOKBACK_HOURS, min_age_hours=MIN_AGE_HOU
 
 class ReleaseStatus:
     def __init__(self, client, *, probe=release_time, wall=utcnow, clock=time.monotonic, emit=None,
-                 interval=INTERVAL_SECONDS, refresh=REFRESH_SECONDS):
+                 interval=INTERVAL_SECONDS, refresh=REFRESH_SECONDS, history=None):
         self.client, self.probe, self.wall, self.clock = client, probe, wall, clock
+        # schedule_history.ScheduleHistory: the KMA runs' first/last times feed the measured
+        # timetable, saved with this file (same cadence, same thread).
+        self.history = history
         self.emit = emit or (lambda item: print(json.dumps(item), flush=True))
         self.interval, self.refresh = interval, refresh
         self.runs = {}
@@ -175,6 +178,18 @@ class ReleaseStatus:
         self.last_write = self.clock()
         self.emit({"event": "kma_release_status_published", "runs": len(self.runs),
                    "complete": sum(1 for entry in self.runs.values() if entry.get("last")), "bytes": len(body)})
+        if self.history is not None:
+            for key, entry in self.runs.items():
+                model, cycle = key.split("/")
+                first, last = entry.get("leads") or STREAMS[model][2][int(cycle[8:])]
+                for kind in ("first", "last"):
+                    if entry.get(kind):
+                        self.history.note(model, cycle, first, last, "kma", kind, entry[kind])
+            try:
+                self.history.save()
+            except Exception as error:   # the timetable falls back to its built-in windows
+                self.emit({"event": "schedule_history_failed", "error": type(error).__name__,
+                           "message": str(error)[:200]})
 
     def tick(self):
         changed = self.check()
