@@ -4,6 +4,7 @@ import os
 from contextlib import redirect_stdout
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+import shutil
 import tempfile
 import unittest
 from unittest import mock
@@ -60,6 +61,19 @@ class Response:
             raise self.body
         for start in range(0, len(self.body), size):
             yield self.body[start:start + size]
+
+
+class SlowResponse(Response):
+    """Sends ``body`` in 1 kB chunks while a fake clock runs 70 s per chunk."""
+
+    def __init__(self, body, clock):
+        super().__init__(200, body)
+        self.clock = clock
+
+    def iter_content(self, size):
+        for start in range(0, len(self.body), 1024):
+            self.clock[0] += 70.0
+            yield self.body[start:start + 1024]
 
 
 class Session:
@@ -180,6 +194,34 @@ class ApihubEcmwfTest(unittest.TestCase):
         self.assertEqual(urls[1][1], "ecmwf")
         with mock.patch.dict(os.environ, {"ECMWF_APIHUB": ""}):
             self.assertEqual(monitor.probe_sources({"model": "ecmwf", "cycle": CYCLE, "hour": 252})[0][1], "ecmwf")
+
+    def test_trickling_transfer_is_cut_and_asked_again_except_on_the_last_attempt(self):
+        clock = [0.0]
+        session = Session([SlowResponse(nhem_file(), clock), nhem_file()])
+        client = Client(self.root, session)
+        out = io.StringIO()
+        with mock.patch.object(apihub.time, "monotonic", lambda: clock[0]), redirect_stdout(out):
+            fields = apihub.fetch(client, CYCLE, 252, {"pressure_msl"}, "nhem")
+        self.assertIn("pressure_msl", fields)
+        self.assertEqual(len(session.calls), 2)
+        retries = [json.loads(line) for line in out.getvalue().splitlines() if "apihub_ecmwf_retry" in line]
+        self.assertEqual([retry["error"] for retry in retries], ["SlowTransfer"])
+        # The last attempt is never cut: a server slow for everyone still delivers.
+        shutil.rmtree(self.root / apihub.DIRECTORY, ignore_errors=True)
+        session = Session([SlowResponse(nhem_file(), clock)])
+        with mock.patch.object(apihub, "ATTEMPTS", 1), mock.patch.object(apihub.time, "monotonic", lambda: clock[0]), \
+                redirect_stdout(io.StringIO()):
+            self.assertIn("pressure_msl", apihub.fetch(Client(self.root, session), CYCLE, 252, {"pressure_msl"}, "nhem"))
+
+    def test_check_rate(self):
+        with mock.patch.object(apihub.time, "monotonic", lambda: 61.0):
+            apihub.check_rate(130 * 1024 * 1024, 0.0)                  # fast enough
+            apihub.check_rate(1024, 0.0, guard=False)                  # last attempt: never cut
+            with self.assertRaises(apihub.SlowTransfer):
+                apihub.check_rate(60 * 1024 * 1024, 0.0)               # under 2 MB/s after a minute
+            self.assertTrue(issubclass(apihub.SlowTransfer, requests.RequestException))
+        with mock.patch.object(apihub.time, "monotonic", lambda: 30.0):
+            apihub.check_rate(1024, 0.0)                               # too early to judge
 
     def test_apihub_cycles_are_probed_every_minute_from_6_45(self):
         from public_charts import policy

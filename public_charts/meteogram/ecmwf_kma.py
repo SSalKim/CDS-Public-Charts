@@ -23,6 +23,7 @@ from datetime import datetime, timedelta, timezone
 import os
 import tempfile
 import threading
+import time
 
 import numpy as np
 import requests
@@ -101,9 +102,11 @@ class KmaEcmwfFiles:
         return target
 
     def _download(self, params, target):
+        from ..apihub_ecmwf import READ_TIMEOUT, check_rate
         for attempt in range(ATTEMPTS):
             try:
-                response = self.session.get(BASE, params=params, timeout=(10, 300), stream=True)
+                started = time.monotonic()
+                response = self.session.get(BASE, params=params, timeout=(10, READ_TIMEOUT), stream=True)
                 with response:
                     status = response.status_code
                     if status in (429, 500, 502, 503, 504):
@@ -124,6 +127,8 @@ class KmaEcmwfFiles:
                             if size > MAX_BYTES:
                                 raise KmaEcmwfError("KMA ECMWF file larger than expected")
                             stream.write(chunk)
+                            # A trickling transfer is cut and asked again (apihub_ecmwf.SLOW_AFTER_SECONDS).
+                            check_rate(size, started, guard=attempt < ATTEMPTS - 1)
                 self.requests += 1
                 return size, head
             except requests.RequestException as error:
