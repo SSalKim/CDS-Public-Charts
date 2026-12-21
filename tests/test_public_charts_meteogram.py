@@ -5,7 +5,8 @@ import os
 import struct
 import tempfile
 import unittest
-from datetime import datetime, timezone
+from unittest import mock
+from datetime import datetime, timedelta, timezone
 
 import numpy as np
 
@@ -421,6 +422,55 @@ class CollectorTest(unittest.TestCase):
         self.run_once(360)
         # Complete cycles are skipped; only the index (and the still-open older cycle, none here) is written.
         self.assertEqual(self.storage.writes - writes, 1)
+
+    def test_leads_filled_before_their_upper_file_are_completed_later(self):
+        # 12-21: GFS sflux came before pgrb2, so some leads kept no upper-air values for good.
+        late = {3, 6}
+
+        class UpperFake(FakeSource):
+            upper_ready = False
+
+            def upper_values(self, lead):
+                lat, lon = axes()
+                return {name: np.full((len(lat), len(lon)), float(lead)) for name in grid.UPPER_NAMES}
+
+            def lead(self, cycle, lead):
+                fields = super().lead(cycle, lead)
+                if lead not in late:
+                    fields.update(self.upper_values(lead))
+                return fields
+
+            def upper_only(self, cycle, lead, latitude, longitude):
+                return self.upper_values(lead) if UpperFake.upper_ready else {}
+
+        def run(now=None):
+            job = collector.Collector(self.storage, source_factory=lambda model: UpperFake(model, 360),
+                                      now=now or self.now, emit=self.events.append)
+            return job.run(["gfs"])["models"]["gfs"]["cycles"]["2026121300"]
+
+        with mock.patch.dict(os.environ, {"METEOGRAM_UPPER_MODELS": ""}):
+            entry = run()
+            self.assertEqual(entry["filled"], entry["leads"])
+            self.assertFalse(entry["complete"])
+            series = grid.GridSeries.decode(self.storage.get(entry["grid"]))
+            self.assertTrue(series.upper_missing(3) and series.upper_missing(6))
+            UpperFake.upper_ready = True
+            entry = run()
+            self.assertTrue(entry["complete"])
+            series = grid.GridSeries.decode(self.storage.get(entry["grid"]))
+            self.assertFalse(series.upper_missing(3) or series.upper_missing(6))
+            self.assertEqual(float(series.data[grid.FIELD_NAMES.index("t850"), series.leads.index(6), 0, 0]), 6.0)
+            self.assertIn({"event": "meteogram_upper_repaired", "model": "gfs", "cycle": "2026121300", "leads": [3, 6]},
+                          self.events)
+            # A cycle too old to repair is finished as it is (self.now is 5 h after the cycle).
+            late.add(9)
+            UpperFake.upper_ready = False
+            self.storage = collector.LocalStorage(tempfile.mkdtemp(dir=self.temp.name))
+            collector.put_json(self.storage, collector.STATIONS_KEY, {"stations": []}, collector.FRESH)
+            entry = run(self.now + timedelta(hours=collector.UPPER_REPAIR_HOURS - 6))
+            self.assertFalse(entry["complete"])
+            entry = run(self.now + timedelta(hours=collector.UPPER_REPAIR_HOURS - 4))
+            self.assertTrue(entry["complete"])
 
     def test_station_list_uploaded_later_repacks_complete_cycles(self):
         self.storage.delete(collector.STATIONS_KEY)
