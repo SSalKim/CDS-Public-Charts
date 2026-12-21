@@ -19,7 +19,7 @@ import time
 
 import numpy as np
 
-from .. import apihub_aux, r2_keys, sources as base
+from .. import apihub_aux, r2_keys, r2_refusals, sources as base
 from .grid import BOX, FIELDS, GridSeries, TIE_TOLERANCE_M, select_point
 from .stations import inside
 from . import sources as mg
@@ -229,7 +229,7 @@ class Collector:
         """Write the index, then delete the objects it no longer names (never the other way round,
         so a reader never follows the index to a deleted grid)."""
         index.update(format=1, updated_at=self.now.isoformat(timespec="seconds"), box=BOX, stations=STATIONS_KEY)
-        put_json(self.storage, INDEX_KEY, index, FRESH)
+        put_json(self.storage, INDEX_KEY, r2_refusals.mark(index), FRESH)
         self.dirty = False
         garbage, self.garbage = self.garbage, []
         for key in garbage:

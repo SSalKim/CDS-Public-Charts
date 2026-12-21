@@ -332,6 +332,24 @@ class JobTest(unittest.TestCase):
             self.assertIn("t2m", summary["leads"]["sums"])
             self.assertTrue(any(event["event"] == "verify_obs_skipped" for event in events))
 
+    def test_a_refused_write_that_ends_the_run_still_reaches_the_stored_index(self):
+        from public_charts import r2, r2_refusals
+        with tempfile.TemporaryDirectory() as root, tempfile.TemporaryDirectory() as runner, \
+                mock.patch.dict("os.environ", {"RUNNER_TEMP": runner}):
+            storage = collector.LocalStorage(root)
+            collector.put_json(storage, job.INDEX_KEY, {"format": 1, "updated_at": "before"}, "no-cache")
+            verifier = job.Verifier(storage, now=datetime(2026, 12, 21, 13, 14, tzinfo=UTC), emit=lambda event: None)
+            def refuse(index):
+                error = r2.R2Error("Unexpected R2 object key", operation="put")
+                r2_refusals.note("verify/obs/tastat/20261220.json.gz", error)
+                raise error
+            verifier.fetch_obs = refuse
+            with self.assertRaises(r2.R2Error):
+                verifier.run(steps=("obs",))
+            stored = json.loads(storage.get(job.INDEX_KEY))
+            self.assertEqual(stored["updated_at"], "before")
+            self.assertEqual(stored["refused"][0]["family"], "verify/obs")
+
     def test_read_through_storage_never_writes_remote(self):
         key = job.SUMMARY_KEY
         with tempfile.TemporaryDirectory() as a, tempfile.TemporaryDirectory() as b:

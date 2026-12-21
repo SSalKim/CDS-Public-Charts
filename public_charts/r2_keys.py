@@ -16,6 +16,8 @@ key from anywhere else. The viewer (SSalKim/CDS) and the Worker read these names
 """
 import re
 
+from . import r2_refusals
+
 
 class R2Error(RuntimeError):
     def __init__(self, message, *, operation=None, http_status=None):
@@ -56,7 +58,9 @@ class Kind:
             values = [self._to_text[n](value) if n in self._to_text else value for n, value in enumerate(values)]
         key = self._format(*values)
         if not self._match(key):
-            raise R2Error(f"Unexpected R2 object key: {key[:160]}", operation="key")
+            error = R2Error(f"Unexpected R2 object key: {key[:160]}", operation="key")
+            r2_refusals.note(key, error)   # never reaches the client, so it is noted here
+            raise error
         return key
 
 
