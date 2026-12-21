@@ -289,17 +289,24 @@ class UpperSource:
         gh = self.kim_field(cycle, lead, "gh", (500,))[500]
         u = self.kim_field(cycle, lead, "u", (850, 250))
         v = self.kim_field(cycle, lead, "v", (850, 250))
-        fields = {"t850": t[850], "t700": t[700], "rh700": rh, "z500": gh, "u850": u[850], "v850": v[850],
-                  "u250": u[250], "v250": v[250]}
-        lat, lon, values = boxed(fields)
-        kelvin = lambda array: array - 273.15 if np.nanmean(array) > 150 else array
-        t700 = kelvin(values["t700"])
-        rh700 = values["rh700"] * (100.0 if np.nanmax(values["rh700"]) <= 1.5 else 1.0)
-        gamma = np.log(np.clip(rh700, 0.1, 100.0) / 100.0) + 17.67 * t700 / (t700 + 243.5)
-        z500 = values["z500"] / G if np.nanmean(values["z500"]) > 20000 else values["z500"]
-        return lat, lon, {"t850": kelvin(values["t850"]), "t700": t700, "td700": 243.5 * gamma / (17.67 - gamma),
-                          "z500": z500, "u850": values["u850"], "v850": values["v850"],
-                          "u250": values["u250"], "v250": values["v250"]}
+        return kim_pack({"t850": t[850], "t700": t[700], "rh700": rh, "gh500": gh, "u850": u[850], "v850": v[850],
+                         "u250": u[250], "v250": v[250]})
+
+
+def kim_pack(fields):
+    """{t850, t700, rh700, gh500, u850, v850, u250, v250: Decoded} from the KIM pressure group -> (lat, lon, pack fields).
+    Shared with the meteogram collector, which cuts the same calls at the verification leads (12-21)."""
+    fields = dict(fields)
+    fields["z500"] = fields.pop("gh500")
+    lat, lon, values = boxed(fields)
+    kelvin = lambda array: array - 273.15 if np.nanmean(array) > 150 else array
+    t700 = kelvin(values["t700"])
+    rh700 = values["rh700"] * (100.0 if np.nanmax(values["rh700"]) <= 1.5 else 1.0)
+    gamma = np.log(np.clip(rh700, 0.1, 100.0) / 100.0) + 17.67 * t700 / (t700 + 243.5)
+    z500 = values["z500"] / G if np.nanmean(values["z500"]) > 20000 else values["z500"]
+    return lat, lon, {"t850": kelvin(values["t850"]), "t700": t700, "td700": 243.5 * gamma / (17.67 - gamma),
+                      "z500": z500, "u850": values["u850"], "v850": values["v850"],
+                      "u250": values["u250"], "v250": values["v250"]}
 
 
 def read_levels(body, name, levels):

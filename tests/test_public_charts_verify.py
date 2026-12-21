@@ -2,6 +2,7 @@ import gzip
 import json
 import tempfile
 import unittest
+from unittest import mock
 from datetime import datetime, timedelta, timezone
 
 import numpy as np
@@ -57,7 +58,8 @@ class AsosTest(unittest.TestCase):
     def test_parse_converts_kst_units_missing_and_limits(self):
         rows = obs.parse_asos(ASOS_TEXT)
         when = datetime(2026, 12, 18, 3, tzinfo=UTC)
-        self.assertEqual(rows[when, 108], {"ta": 3.5, "td": -5.0, "ps": 1020.5, "ws": 2.0, "wd": 90.0, "rn": 0.0})
+        self.assertEqual(rows[when, 108], {"ta": 3.5, "td": -5.0, "ps": 1020.5, "ws": 2.0, "wd": 90.0, "rn": 0.0,
+                                          "sd3": None, "sdt": None})
         self.assertIsNone(rows[when, 159]["ta"])  # 80 C is outside the limits
         self.assertEqual(rows[when, 159]["wd"], 180.0)
         self.assertEqual(rows[when, 159]["rn"], 1.5)
@@ -74,12 +76,14 @@ class AsosTest(unittest.TestCase):
             calls = []
 
             def get(self, url, params, timeout):
-                self.calls.append(params["tm"])
+                self.calls.append(params.get("tm") or (params["tm1"], params["tm2"], params["stn"]))
                 return Response()
 
         events = []
         record = obs.asos_day(Session(), "SECRET", "20261218", emit=events.append, sleep=lambda _: None)
-        self.assertEqual(Session.calls[0], "202612180900")
+        # One kma_sfctm3 period call for the UTC day (KST 09:00 to 08:00 next day, every station).
+        self.assertEqual(Session.calls, [("202612180900", "202612190800", "")])
+        self.assertEqual(record["source"], "kma_sfctm3")
         self.assertEqual(list(record["hours"]), ["03"])
         self.assertNotIn("SECRET", json.dumps(events))
         lookup = obs.asos_lookup([record])
@@ -98,11 +102,38 @@ class AsosTest(unittest.TestCase):
 
         events = []
         record = obs.asos_day(Session(), "SECRET", "20261218", emit=events.append, sleep=lambda _: None)
-        self.assertEqual(Session.calls, obs.ASOS_GIVE_UP_AFTER * obs.ATTEMPTS)
+        # One period call (kma_sfctm3) first, then hour by hour until the give-up streak.
+        self.assertEqual(Session.calls, obs.ATTEMPTS + obs.ASOS_GIVE_UP_AFTER * obs.ATTEMPTS)
         self.assertEqual(record["failed_hours"], list(range(24)))
         self.assertEqual(record["hours"], {})
         self.assertIn("verify_obs_gave_up", [event["event"] for event in events])
         self.assertNotIn("SECRET", json.dumps(events))
+
+
+class PeriodAndStatsTest(unittest.TestCase):
+    def test_period_answer_with_header_row_and_snow(self):
+        text = """#START7777
+# YYMMDDHHMI STN  WD   WS GST  GST  GST     PA     PS PT    PR    TA    TD    HM    PV     RN     RN     RN     RN     SD     SD     SD WC WP WW
+202612180900 108 18  2.0   -9   -9.0  -9  1010.0 1020.5 -9 -9.0   3.5  -5.0  50.0   4.0  -9.0  -9.0  -9.0  -9.0   1.2  -9.0   3.0 -9 -9 -
+202612181000 108 18  2.0   -9   -9.0  -9  1010.0 1020.5 -9 -9.0   4.5  -5.0  50.0   4.0  -9.0  -9.0  -9.0  -9.0  -9.0  -9.0  -9.0 -9 -9 -
+#7777END
+"""
+        rows = obs.parse_asos(text)
+        first = rows[datetime(2026, 12, 18, 0, tzinfo=UTC), 108]
+        self.assertEqual((first["ta"], first["sd3"], first["sdt"]), (3.5, 1.2, 3.0))
+        self.assertIsNone(rows[datetime(2026, 12, 18, 1, tzinfo=UTC), 108]["sd3"])  # 10 KST: not a 3-hourly report
+
+    def test_sts_ta_csv(self):
+        text = """#  YMD               : 시각(년월일)
+#    YMD STN_ID        LAT        LON   ALTD TA_DAVG TMX_DD TMX_OCUR_TMA TMN_DD TMN_OCUR_TMA MRNG_TMN MRNG_TMN_OCUR_TMA DYTM_TMX DYTM_TMX_OCUR_TMA NGHT_TMN NGHT_TMN_OCUR_TMA=
+20261220,108,37.57142,126.96580,85.7,-1.8,3.7,1444,-6.1,0813,-6.1,0813,3.7,1444,-5.5,0458,=
+20261220,128,36.71667,127.50000,58.0,-0.6,-99.9,0000,-99.9,0000,-99.9,0000,-99.9,0000,-7.6,0708,=
+20261220,139,35.98330,129.41670,21.0,-99.9,-99.9,0000,-99.9,0000,-99.9,0000,2.0,1200,-99.9,0000,=
+"""
+        stats = obs.parse_ta_stats(text)
+        self.assertEqual(stats["20261220"]["108"], [-6.1, "0813", 3.7, "1444"])
+        self.assertNotIn("128", stats["20261220"])
+        self.assertEqual(stats["20261220"]["139"], [None, None, 2.0, "1200"])
 
 
 class SondeTest(unittest.TestCase):
@@ -284,7 +315,8 @@ class JobTest(unittest.TestCase):
             job.put_gz(storage, job.day_key("asos", "20261218"), obs_day)
             events = []
             verifier = job.Verifier(storage, now=now, emit=events.append, upper_factory=lambda model: FakeUpper())
-            index = mg_index = verifier.run(upper_models=("gfs",))
+            with mock.patch.object(job, "METEOGRAM_UPPER", ("ecmwf",)):  # gfs cut here, not by the meteogram
+                index = mg_index = verifier.run(upper_models=("gfs",))
             self.assertIn("2026121900", index["upper"]["gfs"])
             self.assertEqual(index["upper"]["gfs"]["2026121900"]["filled"], 2)
             self.assertFalse(index["upper"]["gfs"]["2026121900"]["complete"])

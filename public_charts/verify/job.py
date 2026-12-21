@@ -25,8 +25,12 @@ OBS_RECENT_DAYS = 2
 SCORE_DAYS = 12  # 240 h leads end on day 11
 SUMMARY_DAYS = 120
 LEAD_WINDOW_DAYS = 30
-METEOGRAM_UPPER = ("ecmwf",)
+# Models whose upper-air packs the meteogram collector cuts from its own downloads (12-21, user: no
+# page fetches the same data twice). This job fills a cycle itself only when the meteogram has not
+# covered it this many hours after the cycle (ICON and CMC files leave their servers within about a day).
+METEOGRAM_UPPER = ("ecmwf", "gfs", "aifs", "aigfs", "cmc", "icon", "ukmo", "kim")
 FALLBACK_HOURS = 24
+FALLBACK_HOURS_BY_MODEL = {"icon": 14, "cmc": 18}
 UPPER_RESERVE_S = 360
 FRESH = "no-cache"
 IMMUTABLE = mg.IMMUTABLE
@@ -106,6 +110,7 @@ class Verifier:
         # dry run (12-18) spent the whole budget on upper packs and never scored.
         if "obs" in steps and not self.expired():
             self.fetch_obs(index)
+            self.fetch_ta_stats(index)
         if "upper" in steps:
             deadline = self.deadline
             if deadline is not None:
@@ -147,7 +152,7 @@ class Verifier:
         return result
 
     def meteogram_upper(self, model, cycle):
-        """The upper-air pack the meteogram collector cut from the same downloads (ECMWF APIHUB gb1)."""
+        """The upper-air pack the meteogram collector cut from the same downloads."""
         meteogram = self._meteogram_index()
         return ((meteogram.get("models", {}).get(model) or {}).get("cycles", {}).get(cycle) or {}).get("upper")
 
@@ -164,10 +169,11 @@ class Verifier:
                 entry = index["upper"].setdefault(model, {}).get(cycle)
                 if entry and entry.get("complete"):
                     continue
-                # ECMWF 00/12 UTC comes with the meteogram's APIHUB downloads; open data 0.1 deg only
-                # fills a cycle the meteogram has not covered FALLBACK_HOURS after the cycle.
+                # Upper air comes with the meteogram's downloads (ECMWF 00/12 UTC APIHUB gb1 since 12-18,
+                # every model since 12-21); this job only fills a cycle the meteogram has not covered.
+                wait = FALLBACK_HOURS_BY_MODEL.get(model, FALLBACK_HOURS)
                 if model in METEOGRAM_UPPER and (self.meteogram_upper(model, cycle) or
-                                                 self.now - scores.parse_cycle(cycle) < timedelta(hours=FALLBACK_HOURS)):
+                                                 self.now - scores.parse_cycle(cycle) < timedelta(hours=wait)):
                     continue
                 self.upper_cycle(index, model, cycle, entry)
         limit = self.now - timedelta(days=KEEP_UPPER_DAYS)
@@ -264,6 +270,35 @@ class Verifier:
                                            "fetched_at": self.now.isoformat(timespec="seconds")}
                 self._json_cache.pop(day_key(kind, day), None)
                 self.summary["obs_days"].append({"kind": kind, "day": day, "hours": count})
+
+    def fetch_ta_stats(self, index):
+        """Observed morning minimum / daytime maximum (sts_ta, 12-21 user) for the weekly guidance: one call
+        for every recent KST day not yet settled; a day is settled 6 h after it ended (KST)."""
+        if not self.auth_key or self.session is None or self.expired():
+            return
+        now_kst = self.now + obs.KST
+        today = now_kst.replace(hour=0, minute=0, second=0, microsecond=0)
+        records = index["obs"].setdefault("tastat", {})
+        days = [(today - timedelta(days=back)).strftime("%Y%m%d") for back in range(OBS_RECENT_DAYS + 1, 0, -1)]
+        wanted = [day for day in days if not (records.get(day) or {}).get("complete")]
+        if not wanted:
+            return
+        try:
+            stats = obs.ta_stats(self.session, self.auth_key, wanted[0], wanted[-1], emit=self.emit)
+        except obs.ObsError as error:
+            self.failed("obs", error, kind="tastat", day=wanted[0])
+            return
+        for day in wanted:
+            stations = stats.get(day)
+            if not stations:
+                continue
+            ended = datetime.strptime(day, "%Y%m%d") + timedelta(days=1)
+            complete = now_kst.replace(tzinfo=None) >= ended + timedelta(hours=6)
+            put_gz(self.storage, day_key("tastat", day), {"format": 1, "date": day, "tz": "KST",
+                                                          "columns": list(obs.TA_STAT_COLUMNS), "stations": stations})
+            records[day] = {"key": day_key("tastat", day), "stations": len(stations), "complete": complete,
+                            "fetched_at": self.now.isoformat(timespec="seconds")}
+            self.summary["obs_days"].append({"kind": "tastat", "day": day, "stations": len(stations)})
 
     def obs_files(self, index, kind, days):
         records = []
