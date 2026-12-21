@@ -1,5 +1,6 @@
 """Shared KIM-style charts from native public model fields."""
 from datetime import timedelta
+from collections import OrderedDict
 from functools import lru_cache
 import json
 from pathlib import Path
@@ -9,6 +10,8 @@ import numpy as np
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+import matplotlib.text
+from matplotlib.backends.backend_agg import RendererAgg
 import matplotlib.patheffects as effects
 from scipy.interpolate import LinearNDInterpolator, RegularGridInterpolator
 from scipy.spatial import Delaunay, cKDTree
@@ -20,6 +23,7 @@ from matplotlib.textpath import TextPath, TextToPath, text_to_path
 from matplotlib.patches import PathPatch,FancyArrowPatch
 from matplotlib.transforms import Affine2D
 from matplotlib.collections import LineCollection
+from matplotlib.lines import Line2D
 from matplotlib.ticker import FixedLocator
 import cartopy
 import cartopy.crs as ccrs
@@ -30,7 +34,7 @@ from shapely.geometry import shape
 import metpy.calc as mpcalc
 from metpy.units import units
 from pyproj import CRS
-from scipy.ndimage import gaussian_filter, maximum_filter, minimum_filter, label, find_objects, binary_erosion
+from scipy.ndimage import maximum_filter, minimum_filter, label, find_objects, binary_erosion
 
 from .chart_style import (map_spec, heading_style, source_note_alpha, STYLE_VERSION, CENTER_MARKER_SIZE, CENTER_MARKER_WIDTH, UPPER_CENTER_COLORS, BARB_LENGTH,
                          ISOTACH_LEVELS, ISOTACH_COLORS, THETA_LEVELS, THETA_COLORS, barb_stride,
@@ -50,6 +54,7 @@ from .chart_style import (map_spec, heading_style, source_note_alpha, STYLE_VERS
 from .dates import parse_cycle
 from .policy import WINTER_REGION_CUTOVER, kma_style, model_smoothing
 from .streamlines import streamlines as fast_streamlines
+from .fast_paths import NearestContour, path_extents, smooth as gaussian_filter
 from .chart_titles import product_title
 
 import os
@@ -108,12 +113,35 @@ def draw_time_footer(figure,pos,init,hour,size,*,public,korea):
     return blocks
 
 
+@lru_cache(maxsize=8192)
+def _text_metrics(renderer_type,renderer_dpi,text,font,ismath,dpi):
+    return _TEXT_RENDERERS[renderer_type,renderer_dpi].get_text_width_height_descent(text,font,ismath)
+
+
+_TEXT_RENDERERS={}
+
+
+def _shared_text_metrics(renderer,text,fontprop,ismath,dpi):
+    """matplotlib caches text sizes per renderer, so every chart measured the same tick labels, contour
+    numbers and titles again. Agg renderers of one resolution all measure a text alike."""
+    if type(renderer) is not RendererAgg:
+        return _matplotlib_text_metrics(renderer,text,fontprop,ismath,dpi)
+    key=RendererAgg,renderer.dpi
+    if key not in _TEXT_RENDERERS:
+        _TEXT_RENDERERS[key]=RendererAgg(8,8,renderer.dpi)
+    return _text_metrics(*key,text,fontprop.copy(),ismath,dpi)
+
+
+_matplotlib_text_metrics=matplotlib.text._get_text_metrics_with_cache
+matplotlib.text._get_text_metrics_with_cache=_shared_text_metrics
+
+
 @lru_cache(maxsize=512)
 def _glyph_outline(text,size,family,weight):
     """TextPath and its ink box, built once per string: the footer and titles repeat the same few
     strings on every chart, and the ink box of curved glyphs took ~0.2 s a chart (12-21)."""
     glyphs=TextPath((0,0),text,size=size,prop=FontProperties(family=family,weight=weight))
-    return glyphs,glyphs.get_extents().frozen()
+    return glyphs,path_extents(glyphs).frozen()
 
 
 def kma_text(figure,canvas,text,style,family,*,baseline,color,gid,x=None,right=None,center=None,origin=None,
@@ -350,15 +378,16 @@ def even_stream_arrows(ax,screens,*,lattice,color,bundle_radius=5,bundle_lines=3
     geometry,chosen=even_head_positions(screens,(box.x0,box.y0,box.x1,box.y1),lattice=lattice,half=half,
                                         bundle_radius=bundle_radius,bundle_lines=bundle_lines,step=step)
     arrows=[]
+    to_data=ax.transData.inverted()
     for owner,arc in chosen:
         screen,lengths=geometry[owner]
-        positions=np.array([[np.interp(s,lengths,screen[:,axis]) for axis in (0,1)]
-                            for s in (arc-half,arc+half)])
-        tail,head=ax.transData.inverted().transform(positions)
+        positions=np.array([np.interp((arc-half,arc+half),lengths,screen[:,axis]) for axis in (0,1)]).T
+        tail,head=to_data.transform(positions)
         arrow=FancyArrowPatch(tail,head,transform=ax.transData,arrowstyle="->",mutation_scale=STREAM_ARROW_SCALE,
                              color=color,linewidth=STREAM_LINE_WIDTH+.05,fill=False,shrinkA=0,shrinkB=0,zorder=6,
                              clip_on=True,gid="stream-direction-arrow")
-        ax.add_patch(arrow)
+        # Not add_patch: the map's limits are fixed, and measuring each head for autoscaling took ~1 s a lead.
+        ax.add_artist(arrow)
         arrows.append(arrow)
     return arrows
 
@@ -495,8 +524,8 @@ def extrema_candidates(value, latitude, longitude, radius_km, prominence, high, 
     effective resolution; without it the legacy 0.8-cell smoothing is used.
 
     cache: a dict kept by the caller while ``value`` and ``valid_mask`` stay alive; the two
-    Gaussian smoothings (which do not depend on high or prominence) are computed once per
-    value, mask, smoothing and radius (12-21: a chart asked for the same ones 4-8 times).
+    Gaussian smoothings and the neighbourhood extremes (none depends on prominence) are computed
+    once per value, mask, smoothing and radius (12-21: a chart asked for the same ones 4-8 times).
     """
     lat_step = float(np.median(np.abs(np.diff(latitude))))
     lon_step = float(np.median(np.abs(np.diff(longitude))))
@@ -525,7 +554,12 @@ def extrema_candidates(value, latitude, longitude, radius_km, prominence, high, 
     tolerance = 64*np.finfo(float).eps*max(1, float(np.nanmax(np.abs(value))))
     # Every circular extreme is also extreme in this inscribed, separable rectangle.
     size = (2 * int(ry / np.sqrt(2)) + 1, 2 * int(rx / np.sqrt(2)) + 1)
-    neighborhood = (maximum_filter if high else minimum_filter)(search, size=size, mode="nearest")
+    neighborhood_key = None if key is None else (*key, size, bool(high))
+    neighborhood = None if neighborhood_key is None else cache.get(neighborhood_key)
+    if neighborhood is None:
+        neighborhood = (maximum_filter if high else minimum_filter)(search, size=size, mode="nearest")
+        if neighborhood_key is not None:
+            cache[neighborhood_key] = neighborhood
     peaks = (smooth == neighborhood) & (strength > max(prominence, tolerance)) & np.isfinite(value)
     if valid_mask is not None:
         peaks &= binary_erosion(valid_mask,iterations=3)
@@ -632,6 +666,76 @@ def prune_closed_paths(paths,levels,predicate,inverse):
     return result
 
 
+# Map projections and projected model grids, kept for the life of the render process: a lead draws ~25
+# charts on two maps and one or two grids, and each chart projected the whole grid again.
+_PROJECTIONS={}
+_GRIDS=OrderedDict()
+_GRIDS_KEPT=4
+
+
+def map_projection(spec):
+    key=(tuple(spec["center"]),tuple(spec["parallels"]),spec.get("radius"))
+    projection=_PROJECTIONS.get(key)
+    if projection is None:
+        globe=ccrs.Globe(ellipse=None,semimajor_axis=spec["radius"],semiminor_axis=spec["radius"]) if "radius" in spec else None
+        projection=ccrs.LambertConformal(central_longitude=spec["center"][0],central_latitude=spec["center"][1],
+                                         standard_parallels=spec["parallels"],globe=globe)
+        projection.project_geometry=remembered_geometry(projection.project_geometry)
+        _PROJECTIONS[key]=projection
+    return projection
+
+
+def remembered_geometry(project):
+    """project_geometry that keeps the last few hundred results: every chart projects the same
+    gridlines and map outline again."""
+    results=OrderedDict()
+    def remembered(geometry,src_crs=None):
+        key=(geometry.geom_type,geometry.wkb,src_crs)
+        if key not in results:
+            results[key]=project(geometry,src_crs)
+            while len(results)>400:
+                results.popitem(last=False)
+        results.move_to_end(key)
+        return results[key]
+    return remembered
+
+
+def projected_grid(projection,spec,border,latitude,longitude):
+    """A model grid on the map: coordinates, projected coordinates, the points on or near the map and
+    the row and column window holding them. Callers never change the arrays, which are shared."""
+    latitude,longitude=np.asarray(latitude),np.asarray(longitude)
+    key=(projection.proj4_init,tuple(spec["xlim"]),tuple(spec["ylim"]),border,latitude.dtype.str,longitude.dtype.str,
+         latitude.tobytes(),longitude.tobytes())
+    grid=_GRIDS.get(key)
+    if grid is None:
+        gx,gy=np.meshgrid(longitude,latitude)
+        coordinates=projection.transform_points(ccrs.PlateCarree(),gx,gy)
+        inside=((coordinates[:,:,0]>=spec["xlim"][0]-border*np.ptp(spec["xlim"])) &
+                (coordinates[:,:,0]<=spec["xlim"][1]+border*np.ptp(spec["xlim"])) &
+                (coordinates[:,:,1]>=spec["ylim"][0]-border*np.ptp(spec["ylim"])) &
+                (coordinates[:,:,1]<=spec["ylim"][1]+border*np.ptp(spec["ylim"])))
+        window=[]
+        for axis in (1,0):
+            # Two more cells on each side, so the window's edge is never next to a drawn cell.
+            shown=np.flatnonzero(inside.any(axis=axis))
+            window.append(slice(max(shown[0]-2,0),shown[-1]+3) if len(shown) else slice(None))
+        grid={"latitude":latitude,"longitude":longitude,"xx":gx,"yy":gy,
+              "projected":coordinates,"visible":inside,"window":tuple(window)}
+        _GRIDS[key]=grid
+        while len(_GRIDS)>_GRIDS_KEPT:
+            _GRIDS.popitem(last=False)
+    _GRIDS.move_to_end(key)
+    return grid
+
+
+def on_map(grid,value):
+    """x, y and value of a field for contouring, cut to the window around the map: contouring walks
+    every cell of the grid for every level, and half of the Asia grid lies outside the map."""
+    window=grid["window"]
+    points=grid["projected"][window]
+    return points[:,:,0],points[:,:,1],value[window]
+
+
 def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
            model_name="Public model", precipitation_hours=3,
            precipitation_field="total_precipitation_3h", source_note=None,
@@ -669,9 +773,7 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
         else:
             figure = plt.figure(figsize=spec["figsize"], dpi=160)
             map_axes = LEGACY_MAP_AXES.get(domain, spec["axes"]) if public else spec["axes"]
-        globe = ccrs.Globe(ellipse=None, semimajor_axis=spec["radius"], semiminor_axis=spec["radius"]) if "radius" in spec else None
-        projection = ccrs.LambertConformal(central_longitude=spec["center"][0], central_latitude=spec["center"][1],
-                                         standard_parallels=spec["parallels"], globe=globe)
+        projection = map_projection(spec)
         ax = figure.add_axes(map_axes, projection=projection)
         ax.set_xlim(*spec["xlim"])
         ax.set_ylim(*spec["ylim"])
@@ -724,14 +826,7 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
             sigma = .7 if korea else 1.1
         border = .04 if public and korea else .006
         def map_grid(latitude,longitude):
-            gx,gy=np.meshgrid(longitude,latitude)
-            coordinates=projection.transform_points(plate,gx,gy)
-            inside=((coordinates[:,:,0]>=spec["xlim"][0]-border*np.ptp(spec["xlim"])) &
-                    (coordinates[:,:,0]<=spec["xlim"][1]+border*np.ptp(spec["xlim"])) &
-                    (coordinates[:,:,1]>=spec["ylim"][0]-border*np.ptp(spec["ylim"])) &
-                    (coordinates[:,:,1]<=spec["ylim"][1]+border*np.ptp(spec["ylim"])))
-            return {"latitude":latitude,"longitude":longitude,"xx":gx,"yy":gy,
-                    "projected":coordinates,"visible":inside}
+            return projected_grid(projection,spec,border,latitude,longitude)
         base_grid=map_grid(arrays["latitude"],arrays["longitude"])
         projected,visible=base_grid["projected"],base_grid["visible"]
         rain_grid=(map_grid(arrays["precipitation_latitude"],arrays["precipitation_longitude"])
@@ -753,9 +848,8 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
             allowed=grid["visible"] if valid is None else grid["visible"]&valid
             cutoff=precipitation_threshold(cycle)
             value=np.ma.masked_where(~allowed,strict_display_values(rain,cutoff))
-            points=grid["projected"]
-            rain_cut=(points,value,cutoff)
-            region=ax.contourf(points[:,:,0],points[:,:,1],value,
+            rain_cut=(*on_map(grid,value),cutoff)
+            region=ax.contourf(*rain_cut[:3],
                                levels=[cutoff,max(float(np.max(rain))+1,1)],colors="none",
                                transform=projection,corner_mask=True)
             rain_path=MplPath.make_compound_path(*region.get_paths())
@@ -774,8 +868,7 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
             if not len(shaded.vertices):
                 return
             precipitation_region()
-            points,value,cutoff=rain_cut
-            line=ax.contour(points[:,:,0],points[:,:,1],value,levels=[cutoff],colors="#282828",
+            line=ax.contour(*rain_cut[:3],levels=[rain_cut[3]],colors="#282828",
                             linewidths=.35,transform=projection,zorder=3,corner_mask=True)
             line.set_gid("precipitation-cut-edge")
             # 선 반 폭만큼 넓힌 영역으로 자른다. 눈과 비의 경계가 겹치는 곳도 강수 테두리와 같은 굵기가 된다.
@@ -791,7 +884,7 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
         def contour(value, levels, color="black", width=.55, text_size=7.7, smooth=True, label_levels=None, label_color=None,valid_mask=None,quality_kind=None,sparse_zero=False,zorder=5,label_spacing=None,dense_labels=False):
             values = smooth_valid(value,sigma,valid_mask) if smooth else value
             allowed = visible if valid_mask is None else visible & valid_mask
-            obj = ax.contour(projected[:, :, 0], projected[:, :, 1], np.ma.masked_where(~allowed, values),
+            obj = ax.contour(*on_map(base_grid, np.ma.masked_where(~allowed, values)),
                              levels=levels, colors=color, linewidths=width, linestyles="solid", transform=projection, zorder=zorder,corner_mask=True)
             if contour_filter is not None and quality_kind is not None:
                 inverse=lambda points:plate.transform_points(projection,points[:,0],points[:,1])[:,:2]
@@ -822,6 +915,9 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
                 if not manual:
                     labels=[]
             if len(labels):
+                if dense_labels:
+                    # thin_labels places these itself, so let clabel only set the labels' style.
+                    obj.labels = lambda inline, inline_spacing: None
                 ax.clabel(obj, levels=labels, fmt="%.0f", fontsize=fs(text_size), inline=False, inline_spacing=2,
                           colors=label_color,manual=False)
                 if sparse_zero:
@@ -848,8 +944,9 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
             box=ax.get_window_extent()
             margin=12*scale
             lines=[]
+            allsegs,levels=obj.allsegs,list(obj.levels)  # allsegs is rebuilt on every access
             for level in sorted(set(obj.labelLevelList)):
-                for segment in obj.allsegs[list(obj.levels).index(level)]:
+                for segment in allsegs[levels.index(level)]:
                     if len(segment)<2:
                         continue
                     screen=ax.transData.transform(segment)
@@ -878,7 +975,14 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
             """Keep labels on long enough lines and apart from each other, then cut the line only
             under the labels that stay: labels are first placed without cutting, chosen, and re-added.
             dense: labels at dense_label_points instead of matplotlib's one per line."""
-            if not obj.labelTexts:
+            if dense:
+                # clabel's own rule: no labels at all if no line is long enough to hold one.
+                to_screen=obj.get_transform()
+                if not any(obj.print_label(to_screen.transform(line.vertices),width)
+                           for index,width in ((index,obj._get_nth_label_width(nth)) for nth,index in enumerate(obj.labelIndiceList))
+                           for line in obj._paths[index]._iter_connected_components()):
+                    return
+            elif not obj.labelTexts:
                 return
             points=(dense_label_points(obj,min_length) if dense else
                     [np.asarray(text.get_position()) for text in obj.labelTexts])
@@ -890,6 +994,7 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
             owner=np.concatenate([np.full(len(segment),number) for number,segment in enumerate(segments)])
             tree=cKDTree(np.concatenate(segments))
             kept=[]
+            nearest,label_widths=NearestContour(obj,obj.labelIndiceList),{}
             for point in points:
                 screen=ax.transData.transform(point)
                 if lengths[owner[tree.query(screen)[1]]]<min_length:
@@ -899,10 +1004,12 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
                 kept.append(screen)
                 # ContourSet.add_label_near (matplotlib 3.10) looks the level up by contour index
                 # instead of label index, so do its three steps here.
-                index,vertex,projected_point=obj._find_nearest_contour(screen,obj.labelIndiceList)
+                index,vertex,projected_point=nearest.find(screen)
                 nth=obj.labelIndiceList.index(index)
+                if nth not in label_widths:
+                    label_widths[nth]=obj._get_nth_label_width(nth)
                 rotation,path=obj._split_path_and_get_label_rotation(obj._paths[index],vertex,projected_point,
-                                                                     obj._get_nth_label_width(nth),2)
+                                                                     label_widths[nth],2)
                 obj.add_label(*projected_point,rotation,obj.labelLevelList[nth],obj.labelCValueList[nth])
                 obj._paths[index]=path
 
@@ -935,10 +1042,9 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
             cmap = ListedColormap(colors)
             cmap.set_over(over)
             # Contour in projected coordinates so distant polygons cannot wrap across the map.
-            coordinates=projected if grid is None else grid["projected"]
             allowed=visible if grid is None else grid["visible"]
             values = value if valid_mask is None and grid is None and colorbar_levels is None else np.ma.masked_where(~(allowed if valid_mask is None else allowed&valid_mask),value)
-            fill = ax.contourf(coordinates[:, :, 0], coordinates[:, :, 1], values, levels=levels, cmap=cmap,
+            fill = ax.contourf(*on_map(base_grid if grid is None else grid, values), levels=levels, cmap=cmap,
                                norm=BoundaryNorm(levels, cmap.N), extend="max", transform=projection, zorder=1,corner_mask=True)
             fill.set_gid("shaded-field")
             legend=fill if colorbar_levels is None else ScalarMappable(norm=BoundaryNorm(colorbar_levels,cmap.N),cmap=cmap)
@@ -999,7 +1105,7 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
             allowed=visible if valid_mask is None else visible&valid_mask
             # KMA's hatching is a thin 1 px line; matplotlib's default 1 pt hatch drew it twice as dark.
             with matplotlib.rc_context({"hatch.linewidth":HATCH_WIDTH if layout else 1.}):
-                artist=ax.contourf(projected[:,:,0],projected[:,:,1],np.ma.masked_where(~allowed,value),
+                artist=ax.contourf(*on_map(base_grid,np.ma.masked_where(~allowed,value)),
                                    levels=[low,high],colors="none",hatches=[pattern],transform=projection,zorder=3,
                                    corner_mask=True)
             if layout and hasattr(artist,"set_hatch_linewidth"):
@@ -1051,7 +1157,7 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
         def annotation_point(row, col,grid=None,edge=False):
             selected=base_grid if grid is None else grid
             lon, lat = selected["xx"][row, col], selected["yy"][row, col]
-            px, py = projection.transform_point(lon, lat, plate)
+            px, py = selected["projected"][row, col, :2]
             nx = (px-spec["xlim"][0]) / np.ptp(spec["xlim"])
             ny = (py-spec["ylim"][0]) / np.ptp(spec["ylim"])
             # KMA keeps a centre at (or just past) the frame and lets the frame cut its mark or value.
@@ -1061,10 +1167,11 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
             return lon, lat, px, py, sx, sy
 
         def pin(lon, lat, color, zorder=9):
-            ax.plot(lon, lat, marker="o", markersize=CENTER_MARKER_SIZE, markerfacecolor="none", color=color,
-                    markeredgewidth=CENTER_MARKER_WIDTH, transform=plate, zorder=zorder)
-            ax.plot(lon, lat, marker="x", markersize=CENTER_MARKER_SIZE*.7, color=color,
-                    markeredgewidth=CENTER_MARKER_WIDTH, transform=plate, zorder=zorder)
+            # add_artist, not plot: the map's limits are fixed, so no mark needs measuring for autoscaling.
+            for style in ({"marker":"o","markersize":CENTER_MARKER_SIZE,"markerfacecolor":"none"},
+                          {"marker":"x","markersize":CENTER_MARKER_SIZE*.7}):
+                ax.add_artist(Line2D([lon], [lat], color=color, markeredgewidth=CENTER_MARKER_WIDTH,
+                                     transform=plate._as_mpl_transform(ax), zorder=zorder, **style))
 
         def kma_centers(value, modes, kind, valid_mask=None, *, strict=False, level=None):
             rule = kma_center_rule(domain, "temperature_strict" if strict and kind == "temperature" else kind)
@@ -1215,7 +1322,10 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
                     ry = max(1, int(settings["relative_radius_km"] / (111 * lat_step)))
                     rx = max(1, int(settings["relative_radius_km"] / (111 * .8 * lon_step)))
                     fy, fx = np.ogrid[-ry:ry+1, -rx:rx+1]
-                    nearby = maximum_filter(field, footprint=(fy/ry)**2 + (fx/rx)**2 <= 1, mode="nearest")
+                    disc_rows, disc_columns = np.nonzero((fy/ry)**2 + (fx/rx)**2 <= 1)
+                    def nearby(row, col):
+                        return field[np.clip(row+disc_rows-ry, 0, field.shape[0]-1),
+                                     np.clip(col+disc_columns-rx, 0, field.shape[1]-1)].max()
                 else:
                     nx = (selected["projected"][:,:,0]-spec["xlim"][0]) / np.ptp(spec["xlim"])
                     ny = (selected["projected"][:,:,1]-spec["ylim"][0]) / np.ptp(spec["ylim"])
@@ -1226,7 +1336,7 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
             for _, row, col, actual, high in sorted(candidates, reverse=True):
                 if kind == "precipitation" and actual < floor:
                     continue
-                if kind == "precipitation" and nearby is not None and actual < settings["relative_minimum"] * nearby[row, col]:
+                if kind == "precipitation" and nearby is not None and actual < settings["relative_minimum"] * nearby(row, col):
                     continue
                 if kind in ("vorticity", "precipitable_water") and abs(actual) < settings["minimum"]:
                     continue
@@ -1295,9 +1405,8 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
                     rain_fill=filled(shade,rain_levels,palette,PUBLIC_SNOW_OVER if snow_panel else palette[-1],
                                      grid=rain_grid,valid_mask=precip_valid,colorbar_levels=legend_levels,colorbar_extendfrac=.045 if snow_panel else 0)
                     selected=base_grid if rain_grid is None else rain_grid
-                    coordinates=selected["projected"]
                     rain_values=np.ma.masked_where(~(selected["visible"] if precip_valid is None else selected["visible"]&precip_valid),precip)
-                    edge=ax.contour(coordinates[:,:,0],coordinates[:,:,1],rain_values,
+                    edge=ax.contour(*on_map(selected,rain_values),
                                     levels=precipitation_edge_levels(float(np.max(precip)),threshold),colors="#282828",
                                     linewidths=.35,transform=projection,zorder=3,corner_mask=True)
                     edge.set_gid("precipitation-edge")
@@ -1523,7 +1632,7 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
                 shade=filled(depression,levels,DEPRESSION_COLORS[domain],"white",
                              colorbar_levels=levels,tick_format="%.1f" if korea else "%g")
                 shade.set_gid("dewpoint-depression-shading")
-                edge=ax.contour(projected[:,:,0],projected[:,:,1],np.ma.masked_where(~visible,depression),levels=[levels[-1]],
+                edge=ax.contour(*on_map(base_grid,np.ma.masked_where(~visible,depression)),levels=[levels[-1]],
                                 colors=DEPRESSION_EDGE["color"],linewidths=DEPRESSION_EDGE["width"],transform=projection,
                                 zorder=3,corner_mask=True)
                 edge.set_gid("dewpoint-depression-edge")
