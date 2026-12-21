@@ -18,13 +18,26 @@ from .sources import (AIGFS_BASES, CANADA_BASES, ECMWF_BASES, GFS_BASES, NotRead
                       atomic_json, choose_ncep, ncep_index)
 
 INTERVAL_SECONDS = 60
-MAX_CHECKS_PER_MINUTE = 60
+# A cycle already flowing in this run (one of its leads seen) re-probes a missing lead this often.
+# 12-15..21 logs: detection took a median 34-67 s from the source's own timestamp with 60 s probes
+# (GFS, AIGFS, ICON, CMC), the largest wait before a chart starts for those models.
+FLOWING_INTERVAL_SECONDS = 20
+MAX_CHECKS_PER_MINUTE = 150
+PROBE_WORKERS = 4
 LOOKAHEAD = 4
 APIHUB_CONNECT_SECONDS = 10
 
 
 def identity(target):
     return target["model"],target["cycle"],target["hour"]
+
+
+def _apihub(target):
+    """APIHUB (ECMWF 00/12Z) keeps its own one-minute probes (12-21, #129)."""
+    if target["model"] != "ecmwf":
+        return False
+    from . import apihub_ecmwf
+    return apihub_ecmwf.use(target["model"],target["cycle"])
 
 
 def probe_sources(target):
@@ -145,7 +158,7 @@ def probe_source(target):
                 failures.append(type(error).__name__)
     # Monitor faults must never permanently stop the validated production path.
     return {"available":False if missing or rate_limited else None,"retry_after":retry_after,
-            "error":failures[-1] if failures else None}
+            "error":failures[-1] if failures else None,**({"rate_limited":True} if rate_limited else {})}
 
 
 class SourceMonitor:
@@ -182,6 +195,8 @@ class SourceMonitor:
             self.flowing.add(key[:2])
         elif key[:2] not in self.flowing:
             retry=max(retry,policy.source_probe_wait(target["model"],target["cycle"],self.wall()))
+        elif status is False and not result.get("rate_limited") and not _apihub(target):
+            retry=min(retry,FLOWING_INTERVAL_SECONDS)
         self.due[key]=max(now,self.check_started.get(key,now)+retry)
         if status is not False:
             self.queue.source_observed(target)
@@ -204,7 +219,7 @@ class SourceMonitor:
 
     def _run(self):
         recent,pending=deque(),{}
-        with ThreadPoolExecutor(max_workers=2,thread_name_prefix="chart-source-probe") as executor:
+        with ThreadPoolExecutor(max_workers=PROBE_WORKERS,thread_name_prefix="chart-source-probe") as executor:
             while not self.stop.is_set():
                 for future,target in list(pending.items()):
                     if not future.done():
@@ -220,7 +235,7 @@ class SourceMonitor:
                     recent.popleft()
                 active={identity(target) for target in pending.values()}
                 for target in self.queue.monitor_targets(LOOKAHEAD):
-                    if len(pending) >= 2 or len(recent) >= MAX_CHECKS_PER_MINUTE:
+                    if len(pending) >= PROBE_WORKERS or len(recent) >= MAX_CHECKS_PER_MINUTE:
                         break
                     key=identity(target)
                     if key in active or now < self.due.get(key,0):

@@ -124,12 +124,17 @@ class MonitorTests(unittest.TestCase):
         monitor.accept(target(),{"available":None,"error":"ReadTimeout"})
         self.assertEqual(monitor.due[("gfs","2026111712",0)],1060)
 
-    def test_an_early_release_switches_the_whole_cycle_to_minute_probes(self):
+    def test_an_early_release_switches_the_whole_cycle_to_fast_probes(self):
         from datetime import datetime,timezone
         monitor=SourceMonitor(self.queue,self.directory.name,emit=self.events.append,clock=lambda:1000,
                               wall=lambda:datetime(2026,11,17,15,0,tzinfo=timezone.utc))
         monitor.accept(target(),self.observation())
         monitor.accept(target(hour=3),{"available":False})
+        # A flowing cycle re-probes a missing lead every 20 s (12-21), a rate limit keeps its wait.
+        self.assertEqual(monitor.due[("gfs","2026111712",3)],1020)
+        monitor.accept(target(hour=3),{"available":False,"retry_after":120,"rate_limited":True})
+        self.assertEqual(monitor.due[("gfs","2026111712",3)],1120)
+        monitor.accept(target(hour=3),{"available":None,"error":"ReadTimeout"})
         self.assertEqual(monitor.due[("gfs","2026111712",3)],1060)
         monitor.accept(target("aifs"),{"available":False})
         self.assertEqual(monitor.due[("aifs","2026111712",0)],1600)

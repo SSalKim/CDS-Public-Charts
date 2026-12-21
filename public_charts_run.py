@@ -693,8 +693,8 @@ def run(args, store=None):
                       "time_budget_minutes": minutes, "laptop_guard": lease.root is not None,
                       "same_model_parallelism": True, "source_refresh_seconds": getattr(args,"refresh_seconds",60),
                       "coordinator": "github", "helper_enabled": bool(remote and not remote.disabled),
-                      "source_monitor_enabled":bool(source_monitor),"source_probe_interval_seconds":60,
-                      "source_probe_workers":2,"source_probe_lookahead":4,
+                      "source_monitor_enabled":bool(source_monitor),"source_probe_interval_seconds":60,"source_probe_flowing_seconds":20,
+                      "source_probe_workers":4,"source_probe_lookahead":4,
                       "automatic_cycle_check_delay_hours": policy.SOURCE_CHECK_DELAY.total_seconds()/3600,
                       "cycle_check_delay_hours_by_model": {model: policy.source_check_delay(model).total_seconds()/3600
                                                             for model in args.models},
