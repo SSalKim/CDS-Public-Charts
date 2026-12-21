@@ -46,12 +46,20 @@ def run_collect(args, storage):
     unknown = set(models) - set(MODELS)
     if unknown:
         raise SystemExit(f"Unsupported meteogram models: {sorted(unknown)}")
+    from public_charts import grib_stage, sources as chart_sources
+    if grib_stage.enabled():
+        # Charts -> meteogram (12-21): take the GRIB messages the chart runner already decoded from R2
+        # stage/grib/, and cut every decoded field to the staged box so both kinds share their axes.
+        chart_sources.DECODE_BOX = grib_stage.BOX
+        grib_stage.READER = grib_stage.Reader(storage.get)
     job = collector.Collector(storage, source_factory=collector.http_source_factory(args.work, storage),
                               deadline=time.monotonic() + args.minutes * 60, workers=args.workers,
                               keep_days=int(float_env("METEOGRAM_KEEP_DAYS", collector.KEEP_DAYS)),
                               tie_m=float_env("METEOGRAM_TIE_M", grid.TIE_TOLERANCE_M), emit=emit,
                               poll_seconds=None if args.no_poll else args.poll_seconds)
     job.run(models)
+    if grib_stage.READER is not None:
+        emit({"event": "meteogram_grib_stage", "hits": grib_stage.READER.hits, "misses": grib_stage.READER.misses})
     return 1 if job.summary["errors"] and not job.summary["published"] else 0
 
 

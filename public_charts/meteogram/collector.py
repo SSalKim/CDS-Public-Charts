@@ -30,6 +30,9 @@ STATIONS_KEY = PREFIX + "stations.json"
 IMMUTABLE = "public, max-age=31536000, immutable"
 FRESH = "no-cache"
 KEEP_DAYS = 14
+# Charts' staged GRIB fields (grib_stage) are kept this long after their cycle.
+STAGE_KEEP_HOURS = 36
+STAGE_CLEAN_WINDOW_HOURS = 36
 LOOKBACK_HOURS = 30
 WORKERS = 4
 # Longest stretch one model/cycle may fill before the others get their turn (12-18: APIHUB ECMWF at
@@ -188,6 +191,7 @@ class Collector:
                 if self.fixed_now is None:
                     self.now = datetime.now(timezone.utc)
             self.retention(index)
+            self.clean_stage(index)
         finally:
             # Saved even when a pass raised, so the leads already uploaded are not lost (12-18: six
             # runs crashed after collecting and published nothing).
@@ -468,6 +472,29 @@ class Collector:
             self.storage.delete(key)
         except Exception as error:
             self.emit({"event": "meteogram_delete_failed", "key": key, "error": type(error).__name__})
+
+    def clean_stage(self, index):
+        """Delete the charts' staged GRIB fields (grib_stage) of cycles older than STAGE_KEEP_HOURS, once
+        per cycle (R2 deletes are free). Hours that were never staged are deleted as no-ops."""
+        from .. import grib_stage
+        limit = self.now - timedelta(hours=STAGE_KEEP_HOURS)
+        # Older cycles were cleaned by an earlier run (or came before staging existed).
+        oldest = limit - timedelta(hours=STAGE_CLEAN_WINDOW_HOURS)
+        keys, records = [], []
+        for model in mg.STAGED_MODELS:
+            for cycle, record in (index["models"].get(model) or {}).get("cycles", {}).items():
+                if record.get("stage_cleaned") or not oldest <= parse_cycle(cycle) < limit:
+                    continue
+                keys += [grib_stage.object_key(model, cycle, hour) for hour in range(0, 361, 3)]
+                records.append(record)
+        if not keys or self.expired():
+            return
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            list(pool.map(self.delete, keys))
+        for record in records:
+            record["stage_cleaned"] = True
+        self.dirty = True
+        self.emit({"event": "meteogram_stage_cleaned", "cycles": len(records)})
 
     def retention(self, index):
         limit = self.now - timedelta(days=self.keep_days)

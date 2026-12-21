@@ -45,6 +45,8 @@ the same pressure levels again (it fills only cycles the meteogram has not cover
 import json
 import os
 import re
+import threading
+import time
 
 import numpy as np
 import requests
@@ -103,6 +105,41 @@ def verify_lead(model, cycle, lead):
     """True where the radiosonde verification wants this lead (00/12 UTC cycles, 12-hourly leads)."""
     from ..verify.upper import MAX_LEAD
     return int(cycle[8:]) in (0, 12) and lead > 0 and lead % 12 == 0 and lead <= MAX_LEAD.get(model, 0)
+
+
+# Charts -> meteogram (12-21, user): models whose chart runner stages the GRIB messages it decoded
+# (grib_stage). At a chart lead of a recent cycle the collector waits up to STAGE_WAIT_SECONDS for the
+# charts' stage before downloading itself, but only while the charts are keeping up (the previous chart
+# lead is staged, or it is the first one); after one wait runs out it stops waiting for that cycle.
+STAGED_MODELS = ("gfs", "aigfs", "aifs", "cmc")
+STAGE_WAIT_SECONDS = 360
+STAGE_WAIT_CYCLE_HOURS = 12
+_stage_waits, _stage_gave_up, _stage_guard = {}, set(), threading.Lock()
+
+
+def wait_for_charts(model, cycle, lead, *, clock=time.monotonic, now=None):
+    """Raise NotReady while the charts' staged fields for this lead are worth waiting for."""
+    from .. import grib_stage
+    reader = grib_stage.READER
+    if reader is None or model not in STAGED_MODELS:
+        return
+    hours = base.forecast_hours(model)
+    if lead not in hours or (model, cycle) in _stage_gave_up:
+        return
+    from datetime import datetime, timezone
+    now = now or datetime.now(timezone.utc)
+    age = (now - datetime.strptime(cycle, "%Y%m%d%H").replace(tzinfo=timezone.utc)).total_seconds() / 3600
+    if age > STAGE_WAIT_CYCLE_HOURS or reader.staged(model, cycle, lead):
+        return
+    position = hours.index(lead)
+    if position and not reader.staged(model, cycle, hours[position - 1]):
+        return  # the charts are not on this cycle (or behind): download now
+    with _stage_guard:
+        first = _stage_waits.setdefault((model, cycle, lead), clock())
+        if clock() - first < STAGE_WAIT_SECONDS:
+            raise base.NotReady(f"waiting for the charts' staged fields of +{lead}h")
+        _stage_gave_up.add((model, cycle))
+    print(json.dumps({"event": "meteogram_stage_wait_expired", "model": model, "cycle": cycle, "lead": lead}), flush=True)
 
 
 def upper_models():
@@ -419,6 +456,7 @@ class MeteogramSource:
         return lat, lon, boxed["terrain_height"], boxed["land_mask"], source
 
     def lead(self, cycle, lead):
+        wait_for_charts(self.model, cycle, lead)
         if self.model == "ukmo":
             return self.ukmo_lead(cycle, lead)
         if self.model == "gfs":
