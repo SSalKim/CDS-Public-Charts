@@ -27,6 +27,7 @@
 - **비밀값**:
   - KMA API 키는 출력하거나 로그에 남기지 않는다. `raise_for_status()`를 쓰지 않고, 요청 URL(authKey 포함)이 화면에 나오지 않게 한다.
   - 사용자에게 비밀값을 채팅에 붙여 넣으라고 하지 않는다.
+- **R2 키(12-22)**: R2 객체 이름은 `public_charts/r2_keys.py`에만 선언하고, 키는 거기 선언된 함수로만 만든다(허용 목록이 그 선언에서 나온다). 다른 곳에서 문자열로 만든 키를 R2에 쓰면 `test_public_charts_r2_keys.py`가 실패한다. 이미 쓰는 이름은 뷰어와 Worker가 읽으므로 바꾸지 않는다.
 - **커밋하지 않는 것**: `.claude/`, `.wrangler/`, 사용자 WIP 파일. 커밋할 때는 파일을 지정해서 add한다.
 - **테스트**: 테스트를 돌릴 venv에 `requirements-public-charts.txt`를 설치한 뒤 실행한다.
   - `PYTHONPATH=tests python -m unittest discover -s tests -p 'test_public_charts*.py'` (약 3분, 663개)

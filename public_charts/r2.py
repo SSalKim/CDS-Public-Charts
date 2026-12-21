@@ -20,10 +20,11 @@ from urllib.parse import quote
 
 import requests
 
-from . import policy
+from . import policy, r2_keys
+from .r2_keys import R2Error
 
 SCHEMA = 2
-INDEX_KEY = "manifest/index.json"
+INDEX_KEY = r2_keys.MANIFEST_INDEX
 INDEX_CACHE = "public, max-age=15"
 IMMUTABLE_CACHE = "public, max-age=31536000, immutable"
 MIN_INDEX_SECONDS = 30
@@ -46,19 +47,7 @@ EXTRA_FIELDS = ("kma_confirmed_at", "kma_reference_hour", "r2")
 RUN_PATTERN = re.compile(r"(aifs|gfs|aigfs|cmc|ecmwf|icon|ukmo)/\d{10}\Z")
 # charts/{model}/{cycle}/{model}_{domain}_{product}_s{HHH}_{cycle}_{digest}.webp, immutable.
 IMAGE_NAME = re.compile(r"(aifs|gfs|aigfs|cmc|ecmwf|icon|ukmo)_(asia|hkor)_([a-z0-9]+)_s(\d{3})_(\d{10})_([a-f0-9]{16})\.webp\Z")
-KEY_PATTERN = re.compile(r"manifest/(?:index|runs/[a-z]+/\d{10}\.[a-f0-9]{16})\.json\Z"
-                         r"|charts/[a-z]+/\d{10}/[a-z0-9_]+\.webp\Z"
-                         r"|state/(?:state|manifest)\.json\.gz\Z"
-                         r"|status/(?:releases|coordinator|schedule)\.json\Z"
-                         r"|meteogram/(?:index|stations)\.json\Z"
-                         r"|meteogram/dem\.[a-f0-9]{12}\.bin\Z"
-                         r"|meteogram/grid/[a-z]+/\d{10}\.[a-f0-9]{12}\.bin\Z"
-                         r"|meteogram/station/[a-z]+/\d{10}\.[a-f0-9]{12}(?:-[a-f0-9]{8})?\.json\Z"
-                         r"|verify/(?:index|summary)\.json\Z"
-                         r"|verify/(?:obs/(?:asos|sonde|tastat)|daily)/\d{8}\.json\.gz\Z"
-                         r"|verify/upper/[a-z]+/\d{10}\.[a-f0-9]{12}\.bin\.gz\Z"
-                         r"|stage/ecmwf/\d{10}/(?:(?:mg|asia)-\d{3}\.npz|done\.json)\Z"
-                         r"|stage/grib/[a-z]+/\d{10}/f\d{3}\.npz\Z")
+KEY_PATTERN = r2_keys.PATTERN   # object names are declared in r2_keys.py
 IMAGE_MODES = ("off", "dual", "only")
 # R2-only images: rows use this storage account and a synthetic file ID; the object is served from
 # the bucket's custom domain. Drive receives an image only when its R2 upload failed.
@@ -72,13 +61,6 @@ LEGACY_PUBLIC_BASES = ("https://cds4.uzo1o1.party/",)
 
 MULTIPART_THRESHOLD = 96 * 1024 ** 2
 MULTIPART_PART_BYTES = 64 * 1024 ** 2
-
-
-class R2Error(RuntimeError):
-    def __init__(self, message, *, operation=None, http_status=None):
-        super().__init__(message)
-        self.details = {key: value for key, value in
-                        {"operation": operation, "http_status": http_status}.items() if value is not None}
 
 
 def _hmac(key, text):
@@ -128,8 +110,7 @@ class R2Client:
         self.counter_lock = threading.Lock()
 
     def _request(self, method, key, body=b"", headers=None, query=None, timeout=(10, 30)):
-        if not KEY_PATTERN.fullmatch(key):
-            raise R2Error("Unexpected R2 object key", operation=method.lower())
+        r2_keys.check(key, method.lower())
         path = "/" + quote(self.bucket) + "/" + quote(key, safe="/-_.~")
         canonical_query = "&".join(f"{quote(str(name), safe='-_.~')}={quote(str(value), safe='-_.~')}"
                                    for name, value in sorted((query or {}).items()))
@@ -261,7 +242,7 @@ def image_name(model, cycle, hour, product, domain, sha256):
 
 
 def image_key(model, cycle, name):
-    return f"charts/{model}/{cycle}/{name}"
+    return r2_keys.CHART_IMAGE(model, cycle, name)
 
 
 class ImageMirror:
@@ -337,7 +318,7 @@ def state_client_from_env(env=None):
 def state_key(name):
     if name not in STATE_NAMES:
         raise ValueError("Only state.json and manifest.json are private state")
-    return f"state/{name}.gz"
+    return r2_keys.STATE(name)
 
 
 class StateMirroredStore:
@@ -418,7 +399,7 @@ def encode(value):
 
 def fragment_key(run, rev):
     model, cycle = run.split("/")
-    return f"manifest/runs/{model}/{cycle}.{rev}.json"
+    return r2_keys.MANIFEST_RUN(model, cycle, rev)
 
 
 def split_manifest(manifest):
@@ -553,7 +534,7 @@ class R2Publisher:
             self.dirty = False
             return "unchanged"
         wall = self.wall()
-        pending = [(fragment_key(run, revisions[run]), fragment) for run, fragment in fragments.items()
+        pending = [(run, revisions[run], fragment) for run, fragment in fragments.items()
                    if not self._fresh(fragment_key(run, revisions[run]), wall)]
         self._upload_fragments(pending, wall)
         uploads = len(pending)
@@ -570,7 +551,8 @@ class R2Publisher:
     def _upload_fragments(self, pending, wall):
         """Upload fragments concurrently; raise the first failure once every upload has finished."""
         def upload(item):
-            key, fragment = item
+            run, rev, fragment = item
+            key = fragment_key(run, rev)
             self.client.put(key, encode(fragment), cache_control=IMMUTABLE_CACHE)
             return key
         if len(pending) < 2:
