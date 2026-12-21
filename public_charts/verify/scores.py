@@ -15,6 +15,12 @@ Rules (plan 12-17, user decisions 12-17/12-18; items marked * were proposed and 
 
 Sums per (cycle hour, model, variable, lead): [n, sum e, sum e^2, sum |e|] (vector winds: e = |dV|).
 Precipitation contingency per threshold: [hits, false alarms, misses, correct negatives].
+
+Models are compared on the same cases only (12-22, user): a case (cycle, lead, station, variable)
+counts for the page when every model that forecasts that far (``MAX_LEAD``) has it. Until then the lead
+curves mixed samples: CMC held one cycle more (12-17 12 UTC), and each model left out other stations
+(``MAX_DZ_M``), so AIGFS was never scored at four hard coastal and mountain stations. ``sums`` keeps
+every case of every model; ``paired_sums`` and ``paired_contingency`` hold the common ones.
 """
 from datetime import datetime, timedelta, timezone
 import math
@@ -23,6 +29,8 @@ import statistics
 LAPSE_RATE = 0.0065
 MAX_DZ_M = 300.0
 GROSS_T_K = 15.0
+# Last verified lead of each model (240 h at most, user 12-18).
+MODEL_MAX_LEAD = {"ecmwf": 240, "aifs": 240, "gfs": 240, "aigfs": 240, "cmc": 240, "icon": 180, "ukmo": 168, "kim": 240}
 MAX_LEAD = 240
 SURFACE_LEADS = tuple(range(6, MAX_LEAD + 1, 6))
 UPPER_LEADS = tuple(range(12, MAX_LEAD + 1, 12))
@@ -51,9 +59,30 @@ def parse_cycle(cycle):
     return datetime.strptime(cycle, "%Y%m%d%H").replace(tzinfo=timezone.utc)
 
 
+def expected_models(lead, models=tuple(MODEL_MAX_LEAD)):
+    """The models a common case at ``lead`` needs: those that forecast that far."""
+    return frozenset(model for model in models if lead <= MODEL_MAX_LEAD.get(model, MAX_LEAD))
+
+
 class Sums:
-    def __init__(self):
+    """Sums of every case, and in ``paired`` of the cases all ``models`` share (None: no pairing)."""
+
+    def __init__(self, models=tuple(MODEL_MAX_LEAD)):
         self.sums, self.table = {}, {}
+        self.models = models
+        self.paired = None if models is None else Sums(None)
+
+    def case(self, hour, var, lead, errors, pairs=None):
+        """One station and time: ``errors`` {model: error}, for precipitation also ``pairs`` {model:
+        (forecast, observed)}."""
+        targets = [self]
+        if self.paired is not None and expected_models(lead, self.models) <= errors.keys():
+            targets.append(self.paired)
+        for target in targets:
+            for model, error in errors.items():
+                target.add(hour, model, var, lead, error)
+                if pairs:
+                    target.contingency(hour, model, var, lead, *pairs[model])
 
     def add(self, hour, model, var, lead, error):
         cell = self.sums.setdefault(hour, {}).setdefault(model, {}).setdefault(var, {}).setdefault(str(lead), [0, 0.0, 0.0, 0.0])
@@ -155,37 +184,45 @@ def surface_scores(sums, packs, stations, asos, *, max_dz=MAX_DZ_M):
                     if middle is not None and abs(middle - t_obs) > GROSS_T_K:
                         t_obs = None
                 uo, vo = _obs_uv(row)
+                errors, pairs = {}, {}
+                def note(model, var, error):
+                    errors.setdefault(var, {})[model] = error
                 for model, (cycle, pack, series, k, dz) in forecasts.items():
                     t = _value(series, "t2m", k)
                     if t is not None and t_obs is not None:
-                        sums.add(hour, model, "t2m_raw", lead, t - t_obs)
+                        note(model, "t2m_raw", t - t_obs)
                         if dz is not None:
-                            sums.add(hour, model, "t2m", lead, t + LAPSE_RATE * dz - t_obs)
+                            note(model, "t2m", t + LAPSE_RATE * dz - t_obs)
                     td = _value(series, "td2m", k)
                     if td is not None and row.get("td") is not None and t_obs is not None:
-                        sums.add(hour, model, "td2m", lead, td - row["td"])
+                        note(model, "td2m", td - row["td"])
                     mslp = _value(series, "mslp", k)
                     if mslp is not None and row.get("ps") is not None:
-                        sums.add(hour, model, "mslp", lead, mslp - row["ps"])
+                        note(model, "mslp", mslp - row["ps"])
                     u, v = _value(series, "u10", k), _value(series, "v10", k)
                     speed = _speed(u, v)
                     if speed is not None and row.get("ws") is not None:
-                        sums.add(hour, model, "ws10", lead, speed - row["ws"])
+                        note(model, "ws10", speed - row["ws"])
                         if uo is not None:
-                            sums.add(hour, model, "wind10", lead, math.hypot(u - uo, v - vo))
+                            note(model, "wind10", math.hypot(u - uo, v - vo))
                     for var, hours in (("precip6", 6), ("precip24", 24)):
                         if lead % hours:
                             continue
                         forecast = _window_sum(series, pack["leads"], lead, hours)
                         observed = _obs_window(asos, stn, valid, hours)
                         if forecast is not None and observed is not None:
-                            sums.add(hour, model, var, lead, forecast - observed)
-                            sums.contingency(hour, model, var, lead, forecast, observed)
+                            note(model, var, forecast - observed)
+                            pairs.setdefault(var, {})[model] = forecast, observed
+                for var, by_model in errors.items():
+                    sums.case(hour, var, lead, by_model, pairs.get(var))
 
 
 def upper_scores(sums, packs, sondes, positions):
     """``packs``: {(model, cycle): UpperPack}; ``sondes``: {(valid, stn): {level: obs}};
     ``positions``: {stn: (lat, lon)} launch sites for levels without a reported position."""
+    cases = {}
+    def note(model, var, error):
+        cases.setdefault((hour, var, lead, stn), {})[model] = error
     for (model, cycle), pack in packs.items():
         hour = cycle[8:]
         start = parse_cycle(cycle)
@@ -208,24 +245,27 @@ def upper_scores(sums, packs, sondes, positions):
                 obs850, obs700, obs500, obs250 = (levels.get(str(p)) or {} for p in (850, 700, 500, 250))
                 t850 = at(850, "t850")
                 if t850 is not None and obs850.get("t") is not None:
-                    sums.add(hour, model, "t850", lead, t850 - obs850["t"])
+                    note(model, "t850", t850 - obs850["t"])
                 z500 = at(500, "z500")
                 if z500 is not None and obs500.get("z") is not None:
-                    sums.add(hour, model, "z500", lead, z500 - obs500["z"])
+                    note(model, "z500", z500 - obs500["z"])
                 t700, td700 = at(700, "t700"), at(700, "td700")
                 if None not in (t700, td700, obs700.get("t"), obs700.get("td")):
-                    sums.add(hour, model, "dd700", lead, (t700 - min(td700, t700)) - (obs700["t"] - obs700["td"]))
+                    note(model, "dd700", (t700 - min(td700, t700)) - (obs700["t"] - obs700["td"]))
                 u850, v850 = at(850, "u850"), at(850, "v850")
                 if None not in (u850, v850, obs850.get("u"), obs850.get("v")):
-                    sums.add(hour, model, "wind850", lead, math.hypot(u850 - obs850["u"], v850 - obs850["v"]))
+                    note(model, "wind850", math.hypot(u850 - obs850["u"], v850 - obs850["v"]))
                 u250, v250 = at(250, "u250"), at(250, "v250")
                 if None not in (u250, v250, obs250.get("u"), obs250.get("v")):
-                    sums.add(hour, model, "ws250", lead, math.hypot(u250, v250) - math.hypot(obs250["u"], obs250["v"]))
+                    note(model, "ws250", math.hypot(u250, v250) - math.hypot(obs250["u"], obs250["v"]))
+    for (hour, var, lead, _), errors in cases.items():
+        sums.case(hour, var, lead, errors)
 
 
 def daily_record(day, sums, models, *, generated_at):
     return {"format": 1, "date": day, "generated_at": generated_at, "models": list(models),
-            "sums": sums.rounded(), "contingency": sums.table}
+            "sums": sums.rounded(), "contingency": sums.table,
+            "paired_sums": sums.paired.rounded(), "paired_contingency": sums.paired.table}
 
 
 # --- summary ---------------------------------------------------------------------------------
@@ -233,9 +273,10 @@ RANK_LEADS = (6, 168)  # Day 1-7: every model reaches +168 h
 
 
 def pool(record, var, leads=RANK_LEADS, cycles=None, table=False):
-    """{model: pooled [n, se, se2, sae] (or contingency)} over leads in [low, high] and ``cycles``."""
+    """{model: pooled [n, se, se2, sae] (or contingency)} of the common cases over leads in [low, high]
+    and ``cycles``."""
     low, high = leads
-    source = record.get("contingency" if table else "sums") or {}
+    source = record.get("paired_contingency" if table else "paired_sums") or {}
     result = {}
     for hour, models in source.items():
         if cycles is not None and hour not in cycles:
@@ -257,7 +298,7 @@ def complete_cycles(record, model, var):
     if var == "precip24":
         leads = tuple(lead for lead in SURFACE_LEADS if lead % 24 == 0)
     wanted = {str(lead) for lead in leads if lead <= RANK_LEADS[1]}
-    sums = record.get("sums") or {}
+    sums = record.get("paired_sums") or {}
     return [hour for hour in CYCLES if wanted <= set(((sums.get(hour) or {}).get(model) or {}).get(var, {}))]
 
 
@@ -287,10 +328,10 @@ def summarize_day(record, models_by_group):
 
 
 def lead_sums(records, *, table=False):
-    """{var: {model: {lead: sums}}} over several daily records (both cycles)."""
+    """{var: {model: {lead: sums}}} of the common cases over several daily records (both cycles)."""
     result = {}
     for record in records:
-        source = record.get("contingency" if table else "sums") or {}
+        source = record.get("paired_contingency" if table else "paired_sums") or {}
         for models in source.values():
             for model, variables in models.items():
                 for var, cells in variables.items():

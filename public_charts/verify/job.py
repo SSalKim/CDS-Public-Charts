@@ -416,6 +416,7 @@ class Verifier:
                    "variables": scores.VARIABLES, "thresholds": list(scores.THRESHOLDS),
                    "rules": {"lapse_rate_k_per_m": scores.LAPSE_RATE, "max_dz_m": self.max_dz,
                              "day_leads": list(scores.RANK_LEADS), "cycles": list(scores.CYCLES),
+                             "common_sample": True, "max_leads": scores.MODEL_MAX_LEAD,
                              "surface_point": "meteogram grid-point rule (KMA)", "upper_point": "bilinear at sonde position"},
                    "days": days,
                    "leads": {"days": LEAD_WINDOW_DAYS, "sums": scores.lead_sums(recent),
