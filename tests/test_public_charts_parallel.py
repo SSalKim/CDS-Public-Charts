@@ -723,6 +723,36 @@ class StagingTests(unittest.TestCase):
             self.assertEqual(sorted(hours), [0, 6])
             self.assertTrue(refreshed)
 
+    def test_an_idle_run_hands_over_as_soon_as_it_stops_taking_leads(self):
+        """Nothing running and no new lead allowed: waiting out the window only delays the next run."""
+        with tempfile.TemporaryDirectory() as directory:
+            started, hours = time.monotonic(), []
+            execute_leads(LeadQueue([], set(), 10), directory, 1, lambda item, staged: hours.append(item["hour"]),
+                          renderer=every_product_renderer, refresh=lambda: [], refresh_seconds=.1, idle_seconds=60,
+                          can_schedule=lambda: True, can_prepare=lambda: time.monotonic()-started < .5)
+            self.assertLess(time.monotonic()-started, 20)
+            self.assertEqual(hours, [])
+
+    def test_the_handover_waits_for_running_leads_and_ready_work_can_still_extend_it(self):
+        for extends, expected in ((False, [0]), (True, [0, 6])):
+            with self.subTest(extends=extends), tempfile.TemporaryDirectory() as directory:
+                queue, hours, running, extended = LeadQueue([target(), target(hour=6)], set(), 10), [], [], []
+
+                def can_schedule():
+                    # As BatchWindow.extend: ready work found while the window closes reopens it.
+                    if extends and running and not extended and queue.operational_waiting():
+                        extended.append(True)
+                    return True
+
+                execute_leads(queue, directory, 1,
+                              lambda item, staged: hours.append(item["hour"]) if not staged.get("partial") else None,
+                              renderer=every_product_renderer, started=lambda item, active: running.append(item),
+                              refresh=lambda: [], refresh_seconds=60, idle_seconds=60,
+                              can_schedule=can_schedule,
+                              # The window closes while the first lead runs.
+                              can_prepare=lambda: not running or bool(extended) and len(running) < 2)
+                self.assertEqual(sorted(hours), expected)
+
     def test_stop_condition_drains_started_work_without_submitting_more(self):
         with tempfile.TemporaryDirectory() as directory:
             stop, hours = threading.Event(), []

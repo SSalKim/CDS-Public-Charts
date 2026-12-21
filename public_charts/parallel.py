@@ -1029,8 +1029,12 @@ def execute_leads(queue, work, workers, consume, *, force=False, raw_override=No
                                 if keep_alive and keep_alive():
                                     stop.wait(.2)
                                     continue
-                                if not finishing or not scheduling and not prepared or (scheduling and not prepared and
-                                        (not refresh or time.monotonic() - last_progress >= idle_seconds)):
+                                # Nothing is running and no new lead may start any more: hand over now. can_schedule()
+                                # above already had its chance to extend the window for ready work. Waiting out
+                                # the rest left every quiet run ~2 minutes deaf before the next one could start.
+                                handover = scheduling and not preparation_allowed
+                                if not finishing or not scheduling and not prepared or (not prepared and (handover or
+                                        scheduling and (not refresh or time.monotonic() - last_progress >= idle_seconds))):
                                     break
                                 stop.wait(.2)
                                 continue
