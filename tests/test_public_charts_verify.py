@@ -491,8 +491,8 @@ class LayoutTest(unittest.TestCase):
     def test_r2_accepts_verify_keys(self):
         for key in ("verify/index.json", "verify/summary.json", "verify/obs/asos/20261218.json.gz",
                     "verify/obs/sonde/20261218.json.gz", "verify/daily/20261218.json.gz",
-                    "verify/upper/gfs/2026121800.0123456789ab.bin.gz"):
-            self.assertRegex(key, r2.KEY_PATTERN)
+                    "verify/upper/gfs/2026121800.0123456789ab.bin.gz", job.day_key("tastat", "20261220")):
+            self.assertIsNotNone(r2.KEY_PATTERN.fullmatch(key), key)
         self.assertIsNone(r2.KEY_PATTERN.fullmatch("verify/other.json"))
 
     def test_stations_add_every_asos_hidden_from_the_panel(self):

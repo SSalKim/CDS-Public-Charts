@@ -20,6 +20,11 @@ def field(value=280.0):
 
 
 class StageTest(unittest.TestCase):
+    def test_r2_accepts_stage_keys(self):
+        from public_charts import r2
+        self.assertTrue(r2.KEY_PATTERN.fullmatch(grib_stage.object_key("gfs", "2026122112", 6)))
+        self.assertFalse(r2.KEY_PATTERN.fullmatch("stage/grib/gfs/2026122112/x.npz"))
+
     def tearDown(self):
         grib_stage.READER = grib_stage.RECORDER = None
         base.DECODE_BOX = None

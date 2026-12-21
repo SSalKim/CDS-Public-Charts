@@ -55,9 +55,10 @@ KEY_PATTERN = re.compile(r"manifest/(?:index|runs/[a-z]+/\d{10}\.[a-f0-9]{16})\.
                          r"|meteogram/grid/[a-z]+/\d{10}\.[a-f0-9]{12}\.bin\Z"
                          r"|meteogram/station/[a-z]+/\d{10}\.[a-f0-9]{12}(?:-[a-f0-9]{8})?\.json\Z"
                          r"|verify/(?:index|summary)\.json\Z"
-                         r"|verify/(?:obs/(?:asos|sonde)|daily)/\d{8}\.json\.gz\Z"
+                         r"|verify/(?:obs/(?:asos|sonde|tastat)|daily)/\d{8}\.json\.gz\Z"
                          r"|verify/upper/[a-z]+/\d{10}\.[a-f0-9]{12}\.bin\.gz\Z"
-                         r"|stage/ecmwf/\d{10}/(?:(?:mg|asia)-\d{3}\.npz|done\.json)\Z")
+                         r"|stage/ecmwf/\d{10}/(?:(?:mg|asia)-\d{3}\.npz|done\.json)\Z"
+                         r"|stage/grib/[a-z]+/\d{10}/f\d{3}\.npz\Z")
 IMAGE_MODES = ("off", "dual", "only")
 # R2-only images: rows use this storage account and a synthetic file ID; the object is served from
 # the bucket's custom domain. Drive receives an image only when its R2 upload failed.
