@@ -460,6 +460,42 @@ class ProductionTests(unittest.TestCase):
         self.assertEqual(len(entries), 14)
         self.assertIn(("wnd850", "asia"), entries)
 
+    def test_upper_air_first_then_surface_publishes_the_same_images(self):
+        """Drawing a lead in two passes (with_surface=False, then the rest) publishes the same
+        products, byte for byte, as one pass; only the order and the timing change."""
+        def picture(arrays, cycle, hour, product, domain, *args, **kwargs):
+            data = np.tile(np.array([0, 255], dtype=np.uint8), (16, 8))
+            data[0, :4] = sum(map(ord, product + domain)) % 256, len(arrays) % 256, hour % 256, \
+                int(np.nansum(arrays.get("pressure_msl", 0))) % 256
+            return Image.fromarray(data).convert("RGB")
+        def winter(extra, base, hour, interval, **kwargs):
+            return {**base, "total_snowfall_water_equivalent": np.ones((2, 2)),
+                    "total_snowfall_depth_diagnostic": np.ones((2, 2))}, {}
+        def run(passes):
+            images = {}
+            def publish(product, domain, path, alias_of=None):
+                images[product, domain] = (Path(path).read_bytes() if path else None, alias_of)
+            existing, results = set(), []
+            for with_surface in passes:
+                with patch.object(producer, "collect", return_value=(self.base, {}, {})), \
+                        patch.object(producer, "winter_fields", side_effect=winter), \
+                        patch.object(ExtraFields, "total_rain",
+                                     return_value=Decoded(np.ones((2, 2)), self.base["latitude"],
+                                                          self.base["longitude"], {})), \
+                        patch.object(producer, "render", side_effect=picture):
+                    results.append(producer.produce_lead("ecmwf", "2026122100", 252, self.root, existing,
+                                                         publish, with_surface=with_surface))
+                existing |= {policy.key("ecmwf", "2026122100", 252, product, domain) for product, domain in images}
+            return images, results
+        single, (one,) = run([True])
+        split, (upper, rest) = run([False, True])
+        self.assertTrue(one["complete"])
+        self.assertEqual((upper["complete"], upper["pending_reason"]), (False, policy.SURFACE_LOADING))
+        self.assertTrue(rest["complete"])
+        self.assertEqual(split, single)
+        upper_keys = {(product, domain) for product in policy.products("2026122100") for domain in ("asia", "hkor")}
+        self.assertLess(upper_keys, set(single))
+
     def test_lossless_encoder_preserves_pixels(self):
         original = self.picture()
         path = self.root / "chart.webp"
