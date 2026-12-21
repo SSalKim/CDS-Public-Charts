@@ -271,20 +271,51 @@ class ScoreTest(unittest.TestCase):
         self.assertAlmostEqual(cell["z500"]["24"][1], 10.0)
         self.assertAlmostEqual(cell["ws250"]["24"][1], -10.0, places=2)
 
-    def test_day_summary_ranks_only_when_every_model_completed(self):
+    def test_models_are_compared_on_the_cases_they_all_have(self):
+        stations = {**self.stations, "47105": {"stn": 105, "lat": 37.75, "lon": 128.89, "elevation_m": 27.0}}
+        for when, stn in list(self.asos):
+            self.asos[when, 105] = self.asos[when, stn]
+        leads = list(range(0, 241, 6))
+        gfs, cmc = pack("gfs", "2026121800", leads, 2.0, 86.0), pack("cmc", "2026121800", leads, 1.0, 86.0)
+        gfs["stations"]["47105"] = pack("gfs", "2026121800", leads, 9.0, 27.0, stn="47105")["stations"]["47105"]
+        # CMC leaves 47105 out (|dz| > 300 m) and is the only model with the 12 UTC cycle.
+        cmc["stations"]["47105"] = pack("cmc", "2026121800", leads, 1.0, 400.0, stn="47105")["stations"]["47105"]
+        packs = {("gfs", "2026121800"): gfs, ("cmc", "2026121800"): cmc,
+                 ("cmc", "2026121812"): pack("cmc", "2026121812", leads, 1.0, 86.0)}
+        sums = scores.Sums(models=("gfs", "cmc"))
+        scores.surface_scores(sums, packs, stations, self.asos)
+        self.assertEqual(sums.sums["00"]["gfs"]["t2m"]["24"][0], 2)
+        self.assertEqual(sums.sums["12"]["cmc"]["t2m"]["24"][0], 1)
+        record = scores.daily_record("20261218", sums, ["cmc", "gfs"], generated_at="x")
+        curves = scores.lead_sums([record])
+        self.assertEqual({model: curves["t2m"][model]["24"][:2] for model in ("gfs", "cmc")},
+                         {"gfs": [1, -1.0], "cmc": [1, -2.0]})
+        tables = scores.lead_sums([record], table=True)
+        self.assertEqual(sum(tables["precip6_0.1"]["gfs"]["24"]), 1)
+
+    def test_a_model_that_ends_earlier_does_not_end_the_comparison(self):
+        self.assertEqual(set(scores.MODEL_MAX_LEAD), set(job.SURFACE_MODELS))
+        self.assertEqual(scores.expected_models(168), set(job.SURFACE_MODELS))
+        self.assertEqual(scores.expected_models(174), set(job.SURFACE_MODELS) - {"ukmo"})
+        self.assertEqual(scores.expected_models(186), set(job.SURFACE_MODELS) - {"ukmo", "icon"})
         sums = scores.Sums()
-        for model in ("gfs", "cmc"):
-            for lead in scores.SURFACE_LEADS:
-                # Leads past Day 7 never block the ranking.
-                if model == "cmc" and (lead == 168 or lead > 216):
-                    continue
-                sums.add("00", model, "mslp", lead, 1.0)
+        sums.case("00", "mslp", 186, {model: 1.0 for model in scores.expected_models(186)})
+        sums.case("00", "mslp", 168, {model: 1.0 for model in scores.expected_models(186)})  # no ICON, UKMO
+        self.assertEqual(set(sums.paired.sums["00"]["gfs"]["mslp"]), {"186"})
+
+    def test_day_summary_ranks_only_when_every_model_completed(self):
+        sums = scores.Sums(models=("gfs", "cmc"))
+        for lead in scores.SURFACE_LEADS:
+            # Leads past Day 7 never block the ranking.
+            late = lead == 168 or lead > 216
+            sums.case("00", "mslp", lead, {"gfs": 1.0} if late else {"gfs": 1.0, "cmc": 1.0})
         record = scores.daily_record("20261218", sums, ["gfs", "cmc"], generated_at="x")
         day = scores.summarize_day(record, {"surface": ["gfs", "cmc"], "upper": []})
         self.assertNotIn("mslp", day["ranked"])
-        self.assertEqual(day["sums"]["mslp"]["gfs"][0], 28)  # Day 1-7: 6..168 h
-        self.assertEqual(scores.lead_sums([record])["mslp"]["gfs"]["240"][0], 1)
-        sums.add("00", "cmc", "mslp", 168, 1.0)
+        self.assertEqual(day["sums"]["mslp"]["gfs"][0], 27)  # Day 1-7 without 168 h, which CMC lacks
+        self.assertNotIn("240", scores.lead_sums([record])["mslp"]["gfs"])
+        self.assertEqual(record["sums"]["00"]["gfs"]["mslp"]["240"][0], 1)  # still in the daily file
+        sums.case("00", "mslp", 168, {"gfs": 1.0, "cmc": 1.0})
         record = scores.daily_record("20261218", sums, ["gfs", "cmc"], generated_at="x")
         self.assertIn("mslp", scores.summarize_day(record, {"surface": ["gfs", "cmc"], "upper": []})["ranked"])
 
@@ -363,10 +394,11 @@ class JobTest(unittest.TestCase):
             collector.put_json(storage, collector.STATIONS_KEY,
                                {"stations": [{"id": "47108", "stn": 108, "lat": 37.57, "lon": 126.97, "elevation_m": 86.0}]},
                                "no-cache")
-            collector.put_json(storage, "meteogram/station/gfs/2026121800.aaaaaaaaaaaa.json",
-                               pack("gfs", "2026121800", leads, 2.0, 86.0), "x")
-            collector.put_json(storage, collector.INDEX_KEY, {"models": {"gfs": {"cycles": {
-                "2026121800": {"stations": "meteogram/station/gfs/2026121800.aaaaaaaaaaaa.json"}}}}}, "x")
+            keys = {model: f"meteogram/station/{model}/2026121800.aaaaaaaaaaaa.json" for model in job.SURFACE_MODELS}
+            for model, key in keys.items():
+                collector.put_json(storage, key, pack(model, "2026121800", leads, 2.0, 86.0), "x")
+            collector.put_json(storage, collector.INDEX_KEY, {"models": {
+                model: {"cycles": {"2026121800": {"stations": key}}} for model, key in keys.items()}}, "x")
             obs_day = {"format": 1, "date": "20261218", "columns": list(obs.ASOS_FIELDS),
                        "hours": {"06": {"108": [3.0, -5.0, 1020.0, 2.0, 180.0, 0.0]}}}
             job.put_gz(storage, job.day_key("asos", "20261218"), obs_day)
