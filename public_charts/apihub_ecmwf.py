@@ -99,6 +99,42 @@ def _directory(root):
     return Path(root) / DIRECTORY
 
 
+# The decoded files are shared by every lead on this machine (12-22): each lead's 12 h window needs the
+# file of the lead 12 h earlier, which the previous lead had already downloaded into its own workspace
+# (12-21 12Z: 23 nhem downloads for 11 leads). The chart workers set SHARED_ENV to one directory under the
+# run's work area; without it each client keeps its own cache, as before. The download lock lives there
+# too, so "one APIHUB download at a time" holds across the machine's leads, as intended (12-18).
+SHARED_ENV = "APIHUB_ECMWF_CACHE"
+SHARED_MAX_BYTES = 3 * 1024 ** 3
+
+
+def cache_directory(client):
+    shared = (os.environ.get(SHARED_ENV) or "").strip()
+    return Path(shared) if shared else _directory(client.root)
+
+
+def _trim(directory, keep, max_bytes=None):
+    """Drop the oldest decoded files of a shared cache above ``max_bytes`` (never ``keep``)."""
+    if not (os.environ.get(SHARED_ENV) or "").strip():
+        return
+    limit = SHARED_MAX_BYTES if max_bytes is None else max_bytes
+    entries = []
+    for path in Path(directory).glob("*/*.npz"):
+        try:
+            entries.append((path.stat().st_mtime, path.stat().st_size, path))
+        except OSError:
+            continue
+    total = sum(size for _, size, _ in entries)
+    for _, size, path in sorted(entries):
+        if total <= limit:
+            break
+        if path == keep:
+            continue
+        path.with_suffix(".json").unlink(missing_ok=True)   # unreadable first, so no reader sees half a pair
+        path.unlink(missing_ok=True)
+        total -= size
+
+
 def use(model, cycle, root=None):
     """True when this ECMWF cycle's inputs come from APIHUB (00/12 UTC, switch on, key set, no fallback)."""
     if model != "ecmwf" or cycle[8:] not in ("00", "12") or not enabled() or not auth_key():
@@ -205,7 +241,7 @@ class Files:
     def __init__(self, client, *, sleep=None, now=lambda: datetime.now(timezone.utc)):
         self.client, self.now = client, now
         self.sleep = sleep or (lambda seconds: time.sleep(seconds))
-        self.directory = _directory(client.root)
+        self.directory = cache_directory(client)
 
     def _cache(self, grid, cycle, hour, ext):
         return self.directory / cycle / f"{grid}{'-ext' if ext else ''}-{hour:03}.npz"
@@ -219,6 +255,7 @@ class Files:
         staged = self._staged(grid, cycle, hour, ext)
         if staged is not None:
             self._save(path, staged)
+            _trim(self.directory, path)
             return staged
         with _serial(self.directory, self.client.deadline):
             cached = self._load(path)
@@ -230,6 +267,7 @@ class Files:
             finally:
                 raw.unlink(missing_ok=True)
             self._save(path, fields)
+            _trim(self.directory, path)
             return fields
 
     def _staged(self, grid, cycle, hour, ext):
@@ -276,13 +314,15 @@ class Files:
         from .sources import atomic_json
         path.parent.mkdir(parents=True, exist_ok=True)
         reference = next(iter(fields.values()))
-        temporary = path.with_suffix(".tmp")
+        # Leads share the directory: own temporary names, and a reader checks the hash of the pair.
+        temporary = path.with_suffix(f".{os.getpid()}-{threading.get_ident()}.tmp")
         with temporary.open("wb") as stream:
             npz.save(stream, latitude=reference.latitude, longitude=reference.longitude,
                      **{key: field.values for key, field in fields.items()})
         temporary.replace(path)
         atomic_json(path.with_suffix(".json"), {"sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
                                                 "fields": {key: field.metadata for key, field in fields.items()}})
+
 
     def _download(self, grid, cycle, hour, ext):
         from .sources import NotReady, SourceDeferred
@@ -414,8 +454,8 @@ def static_fields(client, cycle, wanted, grid):
     """Orography and land-sea mask from open data step 0 (0.25 deg for nhem, 0.1 deg sfc for asia),
     of this cycle or up to ``STATIC_LOOKBACK`` earlier 6-hourly cycles, on ``axes(grid)``."""
     from .sources import ECMWF_BASES, NotReady, Provider
-    cache = _directory(client.root) / f"static-{grid}.npz"
     files = Files(client)
+    cache = files.directory / f"static-{grid}.npz"
     cached = files._load(cache)
     if cached is not None and wanted <= cached.keys():
         return {key: cached[key] for key in wanted}

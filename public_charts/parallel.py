@@ -160,6 +160,9 @@ def initialize_renderer(events=None, cancelled=None, task_flags=None, work=None)
         os.environ[name] = "1"
     if work is not None:
         os.environ["PUBLIC_CHARTS_FIELD_CACHE_DIR"] = str(child_path(input_cache.storage_work(work),"raw-cache","partial-fields"))
+        # One decoded APIHUB ECMWF cache for every lead on this machine (apihub_ecmwf.SHARED_ENV).
+        from .apihub_ecmwf import SHARED_ENV
+        os.environ[SHARED_ENV] = str(child_path(input_cache.storage_work(work),"raw-cache","apihub-ecmwf"))
     if os.environ.get("MPLCONFIGDIR"):
         os.environ["MPLCONFIGDIR"] = str(Path(os.environ["MPLCONFIGDIR"]) / str(os.getpid()))
 
