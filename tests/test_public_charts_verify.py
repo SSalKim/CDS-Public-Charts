@@ -226,7 +226,7 @@ class ScoreTest(unittest.TestCase):
     def test_surface_sums_use_lapse_rate_correction_and_dz_limit(self):
         leads = list(range(0, 241, 3))
         packs = {("gfs", "2026121800"): pack("gfs", "2026121800", leads, 2.0, 186.0),
-                 ("cmc", "2026121800"): pack("cmc", "2026121800", leads, 2.0, 500.0)}
+                 ("cmc", "2026121800"): pack("cmc", "2026121800", leads, 2.0, 700.0)}
         sums = scores.Sums()
         scores.surface_scores(sums, packs, self.stations, self.asos)
         gfs = sums.sums["00"]["gfs"]
@@ -241,7 +241,7 @@ class ScoreTest(unittest.TestCase):
         self.assertEqual(sums.table["00"]["gfs"]["precip6_0.1"]["6"], [1, 0, 0, 0])
         self.assertEqual(sums.table["00"]["gfs"]["precip6_1"]["6"], [0, 1, 0, 0])  # 1.0 mm forecast, 0.6 observed
         self.assertIn("precip24", gfs)
-        self.assertNotIn("cmc", sums.sums["00"])  # |dz| = 414 m > 300 m
+        self.assertNotIn("cmc", sums.sums["00"])  # |dz| = 614 m > 600 m
 
     def test_gross_temperature_check_uses_all_models(self):
         leads = list(range(0, 241, 6))
@@ -278,8 +278,8 @@ class ScoreTest(unittest.TestCase):
         leads = list(range(0, 241, 6))
         gfs, cmc = pack("gfs", "2026121800", leads, 2.0, 86.0), pack("cmc", "2026121800", leads, 1.0, 86.0)
         gfs["stations"]["47105"] = pack("gfs", "2026121800", leads, 9.0, 27.0, stn="47105")["stations"]["47105"]
-        # CMC leaves 47105 out (|dz| > 300 m) and is the only model with the 12 UTC cycle.
-        cmc["stations"]["47105"] = pack("cmc", "2026121800", leads, 1.0, 400.0, stn="47105")["stations"]["47105"]
+        # CMC leaves 47105 out (|dz| > 600 m) and is the only model with the 12 UTC cycle.
+        cmc["stations"]["47105"] = pack("cmc", "2026121800", leads, 1.0, 700.0, stn="47105")["stations"]["47105"]
         packs = {("gfs", "2026121800"): gfs, ("cmc", "2026121800"): cmc,
                  ("cmc", "2026121812"): pack("cmc", "2026121812", leads, 1.0, 86.0)}
         sums = scores.Sums(models=("gfs", "cmc"))
