@@ -54,10 +54,10 @@ class PolicyTests(unittest.TestCase):
         for model in policy.RETENTION:
             timeline = policy.hours(model)
             self.assertEqual(timeline[0], 0)
-            self.assertEqual(timeline[-1], 144 if model=="ecmwf" else 168 if model=="ukmo" else 180 if model == "icon" else 240)
-            self.assertEqual(len(timeline), 35 if model=="ecmwf" else 37 if model=="ukmo" else 38 if model == "icon" else 29 if model in {"aifs", "aigfs"} else 43)
+            self.assertEqual(timeline[-1], 144 if model in {"ecmwf","ecmwf01"} else 168 if model=="ukmo" else 180 if model == "icon" else 240)
+            self.assertEqual(len(timeline), 35 if model in {"ecmwf","ecmwf01"} else 37 if model=="ukmo" else 38 if model == "icon" else 29 if model in {"aifs", "aigfs"} else 43)
             self.assertTrue({84, 90, 96, 108, 120} <= set(timeline))
-            keys = policy.expected_keys(model, "2026111606" if model == "ecmwf" else "2026111500", 0)
+            keys = policy.expected_keys(model, "2026111606" if model in {"ecmwf","ecmwf01"} else "2026111500", 0)
             self.assertEqual(any("/surfce/" in key for key in keys),model!="ukmo")
             self.assertFalse(any("/acrain" in key for key in keys))
 
@@ -69,7 +69,7 @@ class PolicyTests(unittest.TestCase):
 
     def test_zero_total_accumulation_starts_at_twelve_utc_cutover(self):
         for model in policy.RETENTION:
-            before, after = (("2026111606", "2026111618") if model == "ecmwf" else
+            before, after = (("2026111606", "2026111618") if model in {"ecmwf","ecmwf01"} else
                              ("2026111600", "2026111612"))
             for cycle, expected in ((before, False), (after, True)):
                 with self.subTest(model=model, cycle=cycle):
@@ -105,7 +105,9 @@ class PolicyTests(unittest.TestCase):
                 if not policy.supports_cycle(model, cycle):
                     continue
                 with self.subTest(model=model, cycle=cycle):
-                    delay = timedelta(hours=2, minutes=30) if model == "icon" else timedelta(hours=3)
+                    delay = policy.source_check_delay(model)
+                    self.assertEqual(delay, timedelta(hours=2, minutes=30) if model == "icon" else
+                                     timedelta(hours=8, minutes=15) if model == "ecmwf01" else timedelta(hours=3))
                     start = (datetime(2026, 11, 17, hour, tzinfo=timezone.utc) + delay).astimezone(kst)
                     before = start - timedelta(microseconds=1)
                     self.assertFalse(policy.source_check_due(cycle, before, model=model))
@@ -143,7 +145,7 @@ class PolicyTests(unittest.TestCase):
                 if start is not None:
                     with self.subTest(model=model, hour=hour):
                         self.assertGreaterEqual(start, policy.source_check_delay(model))
-                        self.assertLessEqual(start, timedelta(hours=8))
+                        self.assertLessEqual(start, timedelta(hours=8, minutes=20) if model == "ecmwf01" else timedelta(hours=8))
         with self.assertRaisesRegex(ValueError, "Timezone-aware"):
             policy.source_probe_wait("gfs", "2026111600", datetime(2026, 11, 16, 3))
 

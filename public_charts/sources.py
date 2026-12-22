@@ -44,6 +44,9 @@ MODELS = {
             "attribution":"Data Sourced from ECCC MSC"},
     "ecmwf": {"name": "ECMWF IFS (TCo1279 L137)", "grid": .25, "interval": 3, "rain": 3,
               "max_hour": 360, "attribution": "Data Sourced from ECMWF (CC BY 4.0)"},
+    # The 0.1 deg open data of ECMWF 06/18Z, cut to Korea (policy.ECMWF_FINE).
+    "ecmwf01": {"name": "ECMWF IFS (TCo1279 L137)", "grid": .1, "interval": 3, "rain": 3,
+                "max_hour": 144, "attribution": "Data Sourced from ECMWF (CC BY 4.0)"},
     "icon": {"name": "DWD ICON (R03B07 L120)", "grid": .125, "interval": 3, "rain": 3,
              "max_hour": 180, "attribution": "Data sourced from DWD (CC BY 4.0)"},
     "ukmo": {"name":"UKMO (UM N1280 L70)","grid":.140625,"interval":3,"rain":3,
@@ -76,7 +79,7 @@ def forecast_hours(model):
 
 def native_steps(model, upto):
     """Accumulation boundaries the source publishes, 0..upto (ECMWF IFS is 6-hourly after 144 h)."""
-    if model == "ecmwf":
+    if model in {"ecmwf", "ecmwf01"}:
         steps = list(range(0, 145, 3)) + list(range(150, 361, 6))
     else:
         steps = list(range(0, upto + 1, MODELS[model]["rain"]))
@@ -115,7 +118,7 @@ def required_fields(model=None, upper_level=None):
 # Pressure levels integrated for precipitable water where a model publishes no column total
 # (AIFS, AIGFS, CMC; UKMO in ukmo.py). Above 300 hPa a tropical column holds well under 1 mm.
 PW_LEVELS = (1000, 925, 850, 700, 600, 500, 400, 300)
-NATIVE_PW_MODELS = frozenset({"gfs", "ecmwf", "icon"})
+NATIVE_PW_MODELS = frozenset({"gfs", "ecmwf", "ecmwf01", "icon"})
 
 
 def product_fields(model):
@@ -535,6 +538,8 @@ class Provider:
             return self._icon.fetch(cycle, hour, wanted)
         if self.model in {"aifs", "ecmwf"}:
             return self.ecmwf(cycle, hour, wanted)
+        if self.model == "ecmwf01":
+            return self.ecmwf_fine(cycle, hour, wanted)
         if self.model in ("gfs", "aigfs"):
             return self.noaa(cycle, hour, wanted)
         return self.canada(cycle, hour, wanted)
@@ -580,7 +585,28 @@ class Provider:
         return self._mirrors([f"{base}/{relative}" for base in ECMWF_BASES],
                              lambda url: self._ecmwf_file(url, cycle, hour, wanted))
 
-    def _ecmwf_file(self, url, cycle, hour, wanted):
+    def ecmwf_fine(self, cycle, hour, wanted):
+        """ECMWF open data at 0.1 deg: pressure levels (-pl) and surface (-sfc) are separate files. Each
+        global field is cut to the Korea region as it is decoded (the asia grid of the 00/12Z charts)."""
+        from .apihub_ecmwf import KOREA
+        south, north, west, east = KOREA
+
+        def cut(field):
+            lat, lon = np.round(field.latitude, 6), np.round(field.longitude, 6)
+            rows = np.flatnonzero((lat >= south) & (lat <= north))
+            cols = np.flatnonzero((lon >= west) & (lon <= east))
+            return Decoded(field.values[np.ix_(rows, cols)], lat[rows], lon[cols], field.metadata)
+
+        upper = {key for key in wanted if key.rsplit("_", 1)[-1].isdigit()}
+        result = {}
+        for part, keys in (("sfc", set(wanted)-upper), ("pl", upper)):
+            if keys:
+                relative = f"{cycle[:8]}/{cycle[8:]}z/ifs/0p1/oper/{cycle}0000-{hour}h-oper-fc-{part}.grib2"
+                result.update(self._mirrors([f"{base}/{relative}" for base in ECMWF_BASES],
+                                            lambda url: self._ecmwf_file(url, cycle, hour, keys, cut)))
+        return result
+
+    def _ecmwf_file(self, url, cycle, hour, wanted, cut=None):
         entries = [json.loads(line) for line in self._inventory(url.replace(".grib2", ".index")).decode().splitlines() if line.strip()]
         selected = {}
         for item in entries:
@@ -597,6 +623,8 @@ class Provider:
                 continue
             if "_offset" not in item or "_length" not in item:
                 raise NotReady("ECMWF index is incomplete")
+            if "/ifs/0p1/" in url and parameter == "z" and item.get("levtype") == "pl" and key in selected:
+                continue  # gh and z are the same height; at 0.1 deg gh is 3 MB smaller
             selected[key] = item
         if wanted - selected.keys():
             if (wanted-selected.keys()=={"snowfall_water_equivalent"} and
@@ -609,7 +637,8 @@ class Provider:
             offset, length = int(item["_offset"]), int(item["_length"])
             if offset < 0 or length <= 0:
                 raise NotReady("ECMWF index has an incomplete byte range")
-            result[key] = decode_message(self.client, url, (offset, offset+length-1), cycle, hour, key)
+            field = decode_message(self.client, url, (offset, offset+length-1), cycle, hour, key)
+            result[key] = field if cut is None else cut(field)
         return result
 
     def noaa(self, cycle, hour, wanted):

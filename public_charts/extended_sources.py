@@ -17,6 +17,8 @@ from .chart_style import precipitation_threshold,SNOW_THRESHOLD
 from . import policy
 from . import npz
 
+ECMWF_OPEN=frozenset({"aifs","ecmwf",policy.ECMWF_FINE})   # sf and ptype, 2 m dewpoint
+
 
 class DiagnosticDeferred(NotReady):
     def __init__(self, reason):
@@ -233,7 +235,7 @@ def surface_moisture_fields(extra,base,hour):
         q=values("specific_humidity_2m")
         pressure=values("surface_pressure")
         dew=mpcalc.dewpoint_from_specific_humidity(pressure*units.Pa,np.maximum(q,1e-9)*units("kg/kg")).to("K").m
-    elif extra.model in {"aifs","ecmwf"}:
+    elif extra.model in ECMWF_OPEN:
         dew=values("dewpoint_2m")
     else:
         rh=values("relative_humidity_2m")
@@ -442,7 +444,7 @@ def near_surface_fields(extra,end):
     if extra.model=="aigfs":
         return aigfs_surface_fields(extra,end)
     keys=("temperature_2m","specific_humidity_2m","surface_pressure") if extra.model=="gfs" else (
-        "temperature_2m","dewpoint_2m" if extra.model in {"aifs","ecmwf"} else "relative_humidity_2m","surface_pressure")
+        "temperature_2m","dewpoint_2m" if extra.model in ECMWF_OPEN else "relative_humidity_2m","surface_pressure")
     extra.prefetch(end,keys,sflux=extra.model=="gfs")
     surface=regional(extra.get(end,"temperature_2m",sflux=extra.model=="gfs"))
     lat,lon=surface.latitude,surface.longitude
@@ -451,7 +453,7 @@ def near_surface_fields(extra,end):
         q=regional(extra.get(end,"specific_humidity_2m",sflux=True)).values
         pressure=regional(extra.get(end,"surface_pressure",sflux=True)).values
         rh=np.clip(mpcalc.relative_humidity_from_specific_humidity(pressure*units.Pa,t*units.K,q*units("kg/kg")).to("percent").m,0,100)
-    elif extra.model in {"aifs","ecmwf"}:
+    elif extra.model in ECMWF_OPEN:
         dew=regional(extra.get(end,"dewpoint_2m")).values
         rh=np.clip(mpcalc.relative_humidity_from_dewpoint(t*units.K,dew*units.K).to("percent").m,0,100)
         pressure=regional(extra.get(end,"surface_pressure")).values
@@ -495,7 +497,7 @@ def snow_step(extra,end,cadence):
         try:
             extra.prefetch(end,("temperature_850","snowfall_water_equivalent"))
         except SnowfallUnavailable:
-            if extra.model not in {"ecmwf","aifs"}:
+            if extra.model not in ECMWF_OPEN:
                 raise
             extra.prefetch(end,("temperature_850","precipitation_type"))
             diagnostic=True
@@ -523,7 +525,7 @@ def snow_step(extra,end,cadence):
                 previous=(None if int(current.metadata["startStep"])==end-cadence else
                           extra.get(end-cadence,"snowfall_water_equivalent"))
             except SnowfallUnavailable:
-                if extra.model not in {"ecmwf","aifs"}:
+                if extra.model not in ECMWF_OPEN:
                     raise
                 diagnostic=True
         if diagnostic:

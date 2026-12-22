@@ -6,8 +6,8 @@ from .dates import parse_cycle
 from .chart_style import ASIA_LAYOUT_CUTOVER
 
 # ECMWF keeps up to 9 six-hourly cycles, and retention_current removes any older than 48 h.
-RETENTION = {"aifs": 9, "gfs": 9, "aigfs": 9, "cmc": 5, "ecmwf": 9, "icon": 9, "ukmo": 9}
-CYCLE_STEP = {"aifs": 6, "gfs": 6, "aigfs": 6, "cmc": 12, "ecmwf": 6, "icon": 6, "ukmo": 6}
+RETENTION = {"aifs": 9, "gfs": 9, "aigfs": 9, "cmc": 5, "ecmwf": 9, "ecmwf01": 9, "icon": 9, "ukmo": 9}
+CYCLE_STEP = {"aifs": 6, "gfs": 6, "aigfs": 6, "cmc": 12, "ecmwf": 6, "ecmwf01": 6, "icon": 6, "ukmo": 6}
 # From this cycle GFS, AIFS and AIGFS run to 360 h, and ECMWF 00/12Z adds its own 252-360 h charts after the
 # KMA ECMWF images, which stop at 240 h.
 EXTENSION_CUTOVER = "2026112212"
@@ -18,8 +18,13 @@ ECMWF_EXTENSION_HOURS = tuple(range(252, 361, 12))
 # None makes none.
 ECMWF_KOREA_CUTOVER = "2026122212"
 ECMWF_KOREA_HOURS = tuple(range(0, 85, 3)) + (90, 96) + tuple(range(108, 241, 12))
+# ECMWF 06/18Z Korea charts at 0.1 deg (12-22, user). KMA APIHUB has no 06/18Z file; ECMWF's open data
+# publishes its 0.1 deg files exactly 2 h after the 0.25 deg ones, all leads at once (0-144 h). They are a
+# model of their own beside the 0.25 deg "ecmwf" charts of the same cycle, so the later charts never hold
+# back or replace the earlier ones. To stop them, move its MODEL_START_CYCLE to a later cycle.
+ECMWF_FINE = "ecmwf01"
 SOURCE_CHECK_DELAY = timedelta(hours=3)
-MODEL_SOURCE_CHECK_DELAY = {"icon": timedelta(hours=2, minutes=30)}
+MODEL_SOURCE_CHECK_DELAY = {"icon": timedelta(hours=2, minutes=30), ECMWF_FINE: timedelta(hours=8, minutes=15)}
 # Until shortly before a model's usual first input a cycle is probed every 10 minutes, not every
 # minute, so an unusually early release is still caught. Each start is the earliest first detection
 # of 2026-11-25..12-03 (UTC, after the cycle time) less 10-15 minutes. ICON keeps its check delay.
@@ -31,7 +36,8 @@ _SOURCE_FIRST_SEEN = {"gfs": (3, 15), "aigfs": (3, 20), "cmc": (3, 35), "aifs": 
 FAST_PROBE_AFTER = {**{(model, hour): timedelta(hours=h, minutes=m) for model, (h, m) in _SOURCE_FIRST_SEEN.items()
                        for hour in (0, 6, 12, 18)},
                     **{("ecmwf", hour): timedelta(hours=7, minutes=20) for hour in (0, 12)},
-                    **{("ecmwf", hour): timedelta(hours=6, minutes=15) for hour in (6, 18)}}
+                    **{("ecmwf", hour): timedelta(hours=6, minutes=15) for hour in (6, 18)},
+                    **{(ECMWF_FINE, hour): timedelta(hours=8, minutes=20) for hour in (6, 18)}}
 # ECMWF 00/12 UTC from KMA APIHUB (apihub_ecmwf.use): its 0.25 deg nhem files reach 252 h about 7 h
 # after the cycle (12-18: h252 16:00 KST, h360 16:36 KST), half an hour before the open data, so the
 # 1-minute probing starts at 6:45 instead of 7:20 (12-20 00Z: first seen only at 07:30 UTC).
@@ -39,10 +45,11 @@ APIHUB_FAST_PROBE_AFTER = timedelta(hours=6, minutes=45)
 # The ingest stages its first lead about 5 h 50 min after the cycle; the Korea-only leads follow its list.
 KOREA_FAST_PROBE_AFTER = timedelta(hours=5, minutes=35)
 ZERO_ACRAIN_CUTOVER = "2026111612"
-MODEL_START_CYCLE = {"ecmwf": "2026111606", "icon": "2026111612", "ukmo": "2026111800"}
+MODEL_START_CYCLE = {"ecmwf": "2026111606", ECMWF_FINE: "2026122218", "icon": "2026111612", "ukmo": "2026111800"}
 TITLES = {"aifs": "ECMWF AIFS-Single (N320)", "gfs": "NCEP GFS (C768 L127)",
           "aigfs": "NCEP AIGFS (0.25\u00b0)", "cmc": "CMC GDPS (GEM 0.135\u02da L84)",
           "ecmwf": "ECMWF IFS (TCo1279 L137)"}
+TITLES[ECMWF_FINE] = TITLES["ecmwf"]
 TITLES["icon"] = "DWD ICON (R03B07 L120)"
 TITLES["ukmo"] = "UKMO (UM N1280 L70)"
 MAX_IMAGE_BYTES = 14_000_000_000
@@ -69,11 +76,11 @@ SMOOTHING_RENDER_STEP = 400
 # those are rerendered.
 UKMO_BELOW_GROUND_CUTOVER = "2026120112"
 UKMO_BELOW_GROUND_RENDER_STEP = 800
-KEY_PATTERN = re.compile(r"(aifs|gfs|aigfs|cmc|ecmwf|icon|ukmo)/(\d{10})/(\d{3})/([a-z0-9_]+)/(asia|hkor)")
+KEY_PATTERN = re.compile(r"(aifs|gfs|aigfs|cmc|ecmwf|ecmwf01|icon|ukmo)/(\d{10})/(\d{3})/([a-z0-9_]+)/(asia|hkor)")
 
 
 def winter_composite(cycle,model,product,domain):
-    return (model in {"aifs","gfs","aigfs","cmc","ecmwf","icon","ukmo"} and winter(model,cycle) and domain=="hkor"
+    return (model in {"aifs","gfs","aigfs","cmc","ecmwf",ECMWF_FINE,"icon","ukmo"} and winter(model,cycle) and domain=="hkor"
             and product in {"surfce","acptot","acptot1","acrain","acrain1"})
 
 
@@ -171,6 +178,11 @@ def ukmo_full_catalog(cycle,hour):
 
 
 def korea_only(model, cycle, hour):
+    """Leads whose Asia charts are not made: KMA's own (00/12Z) or the 0.25 deg ones (06/18Z) are in use."""
+    return model == ECMWF_FINE or korea_staged(model, cycle, hour)
+
+
+def korea_staged(model, cycle, hour):
     """ECMWF 00/12Z leads KMA also draws: our Korea charts only, from the ingest's staged asia files."""
     return (model == "ecmwf" and ECMWF_KOREA_CUTOVER is not None and cycle >= ECMWF_KOREA_CUTOVER
             and hour <= 240 and parse_cycle(cycle).hour in (0, 12))
@@ -211,11 +223,11 @@ def hours(model, cycle=None):
     step = 6 if model in {"aifs", "aigfs"} else 3
     if model not in RETENTION and model != "icon":
         raise ValueError("Unknown model")
-    maximum = 144 if model in {"ecmwf","ukmo"} else 240
+    maximum = 144 if model in {"ecmwf",ECMWF_FINE,"ukmo"} else 240
     if model in {"aifs", "aigfs", "gfs"} and extended(cycle):
         maximum = 360
     if model == "ecmwf" and cycle and parse_cycle(cycle).hour in (0, 12):
-        return (ECMWF_KOREA_HOURS if korea_only(model, cycle, 0) else ()) + ECMWF_EXTENSION_HOURS
+        return (ECMWF_KOREA_HOURS if korea_staged(model, cycle, 0) else ()) + ECMWF_EXTENSION_HOURS
     if model=="ukmo":
         if cycle and parse_cycle(cycle).hour in (6,18):
             return tuple(range(0,70,3))
@@ -233,6 +245,8 @@ def supports_cycle(model, cycle):
         return hour in (0,6,12,18)
     if model == "icon":
         return hour in (0, 6, 12, 18)
+    if model == ECMWF_FINE:
+        return hour in (6, 18)
     if model == "ecmwf":
         return hour in (6, 18) or hour in (0, 12) and extended(cycle)
     return hour in range(0, 24, CYCLE_STEP[model])
@@ -299,7 +313,7 @@ def gfs_snow_checkpoint_prefix(cycle):
 
 # UKMO and ECMWF charts (ECMWF 06/18Z and 00/12Z 252-360 h) are shown for 48 h after the cycle, then removed;
 # the viewer falls back to KMA's own images (UKMO to 144 h, ECMWF 00/12Z to 240 h).
-PUBLIC_WINDOW_MODELS = frozenset({"ukmo", "ecmwf"})
+PUBLIC_WINDOW_MODELS = frozenset({"ukmo", "ecmwf", ECMWF_FINE})
 PUBLIC_WINDOW = timedelta(hours=48)
 
 
@@ -321,7 +335,7 @@ def source_probe_wait(model, cycle, now, hour=None):
     if model == "ecmwf" and start.hour in (0, 12):
         from . import apihub_ecmwf
         if apihub_ecmwf.use(model, cycle):
-            offset = (KOREA_FAST_PROBE_AFTER if hour is not None and korea_only(model, cycle, hour)
+            offset = (KOREA_FAST_PROBE_AFTER if hour is not None and korea_staged(model, cycle, hour)
                       else APIHUB_FAST_PROBE_AFTER)
     remaining = 0 if offset is None else (start + offset - now).total_seconds()
     return min(SLOW_PROBE_SECONDS, max(0, remaining))

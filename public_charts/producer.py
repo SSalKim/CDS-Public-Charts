@@ -213,7 +213,7 @@ def prepare_surface(model, cycle, hour, root, base, completed, force, checkpoint
         base, metadata, _ = collect(model, cycle, hour, root, include_precipitation=bool(hour),
                                    upper_level=upper_level(cycle),
                                    deadline=started+INPUT_WORK_BUDGET_SECONDS, include_products=products,
-                                   grid="asia" if policy.korea_only(model, cycle, hour) else None)
+                                   grid="asia" if policy.korea_staged(model, cycle, hour) else None)
     if not hour:
         base = {**base, "precipitation": np.zeros_like(base["pressure_msl"], dtype=np.float64)}
     selected = korea_fields(model, cycle, hour, root, base, include_precipitation=True, include_products=products,
@@ -291,7 +291,8 @@ def produce_lead(model, cycle, hour, root, existing, publish, *, force=False, ch
     root = Path(root)
     completed = set(existing)
     korea_only = policy.korea_only(model, cycle, hour)
-    if korea_only:
+    korea_staged = policy.korea_staged(model, cycle, hour)
+    if korea_staged:
         stage_only(root)
         if korea_grid(model, cycle, root) is None:
             raise NotReady("ECMWF Korea charts need the APIHUB cycle")
@@ -341,7 +342,7 @@ def produce_lead(model, cycle, hour, root, existing, publish, *, force=False, ch
     started = time.monotonic()
     base, metadata, _ = collect(model, cycle, hour, root, include_precipitation=False,
                                upper_level=upper_level(cycle),
-                               deadline=started+INPUT_WORK_BUDGET_SECONDS, grid="asia" if korea_only else None)
+                               deadline=started+INPUT_WORK_BUDGET_SECONDS, grid="asia" if korea_staged else None)
     if progress:
         progress("base", {"observed_at": datetime.now(timezone.utc).isoformat(),
                           "seconds": round(time.monotonic() - started, 3),

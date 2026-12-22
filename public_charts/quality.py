@@ -20,7 +20,7 @@ TERRAIN_SMOOTH_LOW, TERRAIN_SMOOTH_HIGH, TERRAIN_SMOOTH_KM = 700., 2000., 250.
 # overall smoothing plus ~75 km over high terrain (line positions fitted on 12 cases, pixel-aligned).
 # Each model gets the width that leaves the same small-scale roughness over Tibet as KMA's KIM
 # (0.51 hPa after the 30 km contour smoothing; 2 cycles x 6 leads per model, 2026-11-19/20).
-MODEL_TERRAIN_KM = {"ukmo": 75, "ecmwf": 100, "aifs": 100, "icon": 100, "gfs": 175, "aigfs": 175, "cmc": 175}
+MODEL_TERRAIN_KM = {"ukmo": 75, "ecmwf": 100, "ecmwf01": 100, "aifs": 100, "icon": 100, "gfs": 175, "aigfs": 175, "cmc": 175}
 # Low levels extrapolated below the terrain get the same width, fading in from 300 m above the
 # level's height to 1 km below it.
 BELOW_GROUND_LEVELS = (925, 850, 700)

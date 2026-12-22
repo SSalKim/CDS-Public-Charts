@@ -145,7 +145,7 @@ def use(model, cycle, root=None):
 
 def stage_only(root):
     """Mark a lead workspace: its fields come from the ingest's staged files, never from a download here.
-    The Korea-only leads (policy.korea_only) repeat what KMA already shows, so they are not worth 68 MB each."""
+    The Korea-only leads (policy.korea_staged) repeat what KMA already shows, so they are not worth 68 MB each."""
     directory = _directory(Path(root) / "grib-cache")
     directory.mkdir(parents=True, exist_ok=True)
     (directory / STAGE_ONLY).touch()
