@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       command:
-        description: collect = new model leads; stations = side-panel station list; dem = elevation file; probe-kma-ecmwf / probe-kma-kim = log APIHUB answers only; probe-weathernext = log the WeatherNext 3 buckets only; weathernext = store its new cycles in the private bucket (dry_run checks the newest ones and writes nothing); watch-kma-ecmwf = time arrivals of the current 00/12Z run (minutes = how long)
+        description: collect = new model leads; stations = side-panel station list; dem = elevation file; probe-kma-ecmwf / probe-kma-kim = log APIHUB answers only; probe-weathernext = log the WeatherNext 3 buckets only; weathernext = store its new cycles in the private bucket (dry_run checks the newest ones and writes nothing); weathernext-cloud-check = log what the Google account may do; watch-kma-ecmwf = time arrivals of the current 00/12Z run (minutes = how long)
         type: choice
-        options: [collect, stations, dem, probe-kma-ecmwf, probe-kma-kim, watch-kma-ecmwf, probe-weathernext, weathernext]
+        options: [collect, stations, dem, probe-kma-ecmwf, probe-kma-kim, watch-kma-ecmwf, probe-weathernext, weathernext, weathernext-cloud-check]
         default: collect
       dry_run:
         description: Write to a run artifact instead of R2
