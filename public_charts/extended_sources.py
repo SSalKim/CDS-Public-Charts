@@ -156,7 +156,8 @@ class ExtraFields:
     def save(self,path,field):
         path=Path(path)
         path.parent.mkdir(parents=True,exist_ok=True)
-        temporary=path.with_suffix(".tmp")
+        # Its own name: the background surface fetch and the lead's next preparation may save one field at once.
+        temporary=path.with_name(path.name+f".{uuid.uuid4().hex}.tmp")
         with temporary.open("wb") as stream:
             npz.save(stream,values=field.values,latitude=field.latitude,longitude=field.longitude)
         temporary.replace(path)
@@ -657,7 +658,7 @@ def winter_fields(extra,base,hour,interval,*,cumulative=True):
               "depth_caveat":"fresh-snow diagnostic; no melting, compaction, blowing snow or existing snowpack",
               "wet_bulb_method":"MetPy WMO psychrometric vapor pressure inversion",
               "cutoff_convention":"display only; light precipitation remains in interval/cumulative physical totals"}
-    temporary=target.with_suffix(".tmp")
+    temporary=target.with_name(target.name+f".{uuid.uuid4().hex}.tmp")
     target.parent.mkdir(parents=True,exist_ok=True)
     with temporary.open("wb") as stream:
         npz.save(stream,**last)

@@ -298,7 +298,7 @@ class HttpCache:
                           "bytes":len(value),"seconds":round(time.monotonic()-started,3),
                           "kind":"inventory" if url.endswith((".idx",".index")) else "field"}),flush=True)
         if cache:
-            temporary = path.with_suffix(".tmp")
+            temporary = path.with_name(path.name + f".{uuid.uuid4().hex}.tmp")
             temporary.write_bytes(value)
             temporary.replace(path)
             atomic_json(meta, record)
