@@ -27,6 +27,8 @@ DIAGNOSTIC_VERSION="ukmo-winter-v3-native-swe"
 BELOW_GROUND_DIAGNOSTIC_VERSION="ukmo-winter-v4-below-ground"
 # From policy.UKMO_SNOW_RAIN_SPLIT_CUTOVER sub-freezing snowfall is precipitation minus rainfall.
 RAIN_SPLIT_DIAGNOSTIC_VERSION="ukmo-winter-v5-rain-split"
+# policy.kma_snow_window: SR depth settled at the ends of the display windows.
+KMA_WINDOW_DIAGNOSTIC_VERSION="ukmo-winter-v6-kma-window"
 FREEZING_K=273.15
 
 
@@ -451,7 +453,10 @@ class WinterDiagnostics(ExtraFields):
         # Above 100% is used as 100% (see policy.winter_rh_cap) instead of dropping the cell.
         self.rh_limit=np.inf if policy.winter_rh_cap(cycle) else 100.2
         self.rain_split=policy.ukmo_snow_rain_split(cycle)
-        self.version=(RAIN_SPLIT_DIAGNOSTIC_VERSION if self.rain_split else
+        from .sources import snow_window_ends
+        self.windows=set(snow_window_ends("ukmo",hour)) if policy.kma_snow_window(cycle) else None
+        self.version=(KMA_WINDOW_DIAGNOSTIC_VERSION if self.windows is not None else
+                      RAIN_SPLIT_DIAGNOSTIC_VERSION if self.rain_split else
                       BELOW_GROUND_DIAGNOSTIC_VERSION if self.below_ground else DIAGNOSTIC_VERSION)
 
     def step(self,end):
@@ -486,14 +491,26 @@ class WinterDiagnostics(ExtraFields):
         # Below the terrain the UM's extrapolated 850 hPa temperature picks the SR coefficients, as
         # the other models' extrapolated values do; earlier cycles dropped those cells entirely.
         valid=humidity_valid if self.below_ground else humidity_valid&(t850["flag_850"]==0)
-        ratio,depth,_=snow_ratio(rain,t-273.15,np.clip(rh,0,100),t850["value_850"]-273.15,interval_hours=max(3,native_interval(end)))
+        surface={"temperature_c":t-273.15,"humidity":np.clip(rh,0,100),"temperature_850_c":t850["value_850"]-273.15}
         # Preserve model snowfall; surface occurrence conditions apply only to SR depth.
-        result={"rain":rain,"swe":snow,"raw_swe":raw,"depth":depth,"sr_valid":valid}
+        result={"rain":rain,"swe":snow,"raw_swe":raw,"sr_valid":valid}
+        if self.windows is None:
+            result["depth"]=snow_ratio(rain,surface["temperature_c"],surface["humidity"],surface["temperature_850_c"],
+                                       interval_hours=max(3,native_interval(end)))[1]
+        else:
+            result.update(surface)  # settle() gives the depth where a display window ends
         with self.checkpoint_lock(commit=True): self.save_checkpoint(name,result)
         if self.progress:
             self.progress("ukmo_snow_qc",{"hour":end,"limited_cells":int((raw>snow+1e-6).sum()),
                                          "limited_swe_sum":float((raw-snow).sum()),"sr_invalid_cells":int((~valid).sum())})
         return result
+
+    def settle(self,step,hour,carried):
+        """(depth, rain carried on) of one step: KMA's SR over the whole display window (extended_sources.window_snow_depth)."""
+        if self.windows is None: return step["depth"],None
+        rain=step["rain"] if carried is None else carried+step["rain"]
+        if hour not in self.windows: return np.zeros_like(rain),rain
+        return snow_ratio(rain,step["temperature_c"],step["humidity"],step["temperature_850_c"],interval_hours=None)[1],np.zeros_like(rain)
 
     def prefix(self,end):
         prefix=f"{self.version}/totals"
@@ -508,7 +525,9 @@ class WinterDiagnostics(ExtraFields):
         for hour in diagnostic_ends(start,end):
             self.check_budget()
             step=self.step(hour)
-            total={key:total[key]+step[key] for key in ("rain","swe","depth")}|{"sr_valid":total["sr_valid"]&step["sr_valid"]}
+            depth,carried=self.settle(step,hour,total.get("window_rain"))
+            total={"rain":total["rain"]+step["rain"],"swe":total["swe"]+step["swe"],"depth":total["depth"]+depth,
+                   "sr_valid":total["sr_valid"]&step["sr_valid"]}|({} if carried is None else {"window_rain":carried})
             with self.checkpoint_lock(commit=True): self.save_checkpoint(f"{prefix}/{hour:03}.npz",total)
         return total
 
@@ -518,9 +537,12 @@ class WinterDiagnostics(ExtraFields):
         zero=np.zeros_like(self.base["pressure_msl"],dtype=np.float64)
         window={key:zero.copy() for key in ("rain","swe","depth")}
         window["sr_valid"]=np.ones_like(zero,dtype=bool)
+        carried=None
         for hour in diagnostic_ends(self.hour-interval,self.hour):
             step=self.step(hour)
-            for key in ("rain","swe","depth"): window[key]+=step[key]
+            depth,carried=self.settle(step,hour,carried)
+            window["depth"]+=depth
+            for key in ("rain","swe"): window[key]+=step[key]
             window["sr_valid"]&=step["sr_valid"]
         total=self.prefix(self.hour) if cumulative else window
         rh=self.base["relative_humidity_2m"]
