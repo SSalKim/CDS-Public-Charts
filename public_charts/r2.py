@@ -48,9 +48,11 @@ ENV_PREFIX = "PUBLIC_CHARTS_R2_"
 IMAGE_STORE = "drive"
 DRIVE_URL = "https://drive.usercontent.google.com/download?id={}&export=view&authuser=0"
 EXTRA_FIELDS = ("kma_confirmed_at", "kma_reference_hour", "r2")
-RUN_PATTERN = re.compile(r"(aifs|gfs|aigfs|cmc|ecmwf|icon|ukmo)/\d{10}\Z")
+# Every model of policy.RETENTION, so a new one can be stored from its first image.
+MODELS = "|".join(map(re.escape, policy.RETENTION))
+RUN_PATTERN = re.compile(rf"({MODELS})/\d{{10}}\Z")
 # charts/{model}/{cycle}/{model}_{domain}_{product}_s{HHH}_{cycle}_{digest}.webp, immutable.
-IMAGE_NAME = re.compile(r"(aifs|gfs|aigfs|cmc|ecmwf|icon|ukmo)_(asia|hkor)_([a-z0-9]+)_s(\d{3})_(\d{10})_([a-f0-9]{16})\.webp\Z")
+IMAGE_NAME = re.compile(rf"({MODELS})_(asia|hkor)_([a-z0-9]+)_s(\d{{3}})_(\d{{10}})_([a-f0-9]{{16}})\.webp\Z")
 KEY_PATTERN = r2_keys.PATTERN   # object names are declared in r2_keys.py
 IMAGE_MODES = ("off", "dual", "only")
 # R2-only images: rows use this storage account and a synthetic file ID; the object is served from
