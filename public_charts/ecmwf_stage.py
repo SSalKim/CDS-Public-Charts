@@ -103,12 +103,16 @@ def unpack(blob, cycle, lead):
                              item["m"]) for key, item in header["fields"].items()}
 
 
-def state_body(cycle, leads, failed, complete, now=None, progress=None, nhem=None, nhem_failed=()):
+def state_body(cycle, leads, failed, complete, now=None, progress=None, nhem=None, nhem_failed=(), handovers=None):
     """``progress``: when the ingest last staged a lead of this cycle (None before the first).
-    ``nhem``: the staged hemisphere leads (None: an ingest that does not collect them)."""
+    ``nhem``: the staged hemisphere leads (None: an ingest that does not collect them).
+    ``handovers``: {"count", "at"} of runs that left this cycle to another runner over failed
+    connections since its last staged lead (ecmwf_ingest), or None."""
     now = now or datetime.now(timezone.utc)
     record = {"cycle": cycle, "leads": sorted(leads), "failed": sorted(failed), "complete": bool(complete),
               "updated": now.isoformat(timespec="seconds")}
+    if handovers:
+        record["handovers"] = dict(handovers)
     if progress is not None:
         record["progress"] = progress.isoformat(timespec="seconds")
     if nhem is not None:

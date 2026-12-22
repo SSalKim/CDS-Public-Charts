@@ -189,8 +189,8 @@ class IngestTest(unittest.TestCase):
             self.assertEqual(max(waits), 300.0)
             self.assertTrue(any(event["event"] == "ecmwf_ingest_deferred" for event in events))
 
-    def network_run(self, leads, ready=2, deadline=1500.0):
-        now = datetime(2026, 12, 21, 6, 30, tzinfo=timezone.utc)
+    def network_run(self, leads, ready=2, deadline=1500.0, now=None, successor=lambda: True, record=None):
+        now = now or datetime(2026, 12, 21, 6, 30, tzinfo=timezone.utc)
 
         class Timeouts(FakeFiles):
             def get(self, cycle, lead):
@@ -203,13 +203,16 @@ class IngestTest(unittest.TestCase):
         self.addCleanup(work.cleanup)
         self.addCleanup(out.cleanup)
         storage = collector.LocalStorage(out.name)
+        if record is not None:
+            storage.put(stage.done_key(CYCLE), json.dumps(record).encode(), cache_control=stage.FRESH,
+                        content_type="application/json")
         events, waits, tick = [], [], [0.0]
 
         def sleep(seconds):
             waits.append(seconds)
             tick[0] += seconds
         job = ecmwf_ingest.Ingest(storage, Timeouts(work.name), now=lambda: now, sleep=sleep, emit=events.append,
-                                  clock=lambda: tick[0])
+                                  clock=lambda: tick[0], successor=successor)
         with mock.patch.object(ecmwf_ingest, "addresses", return_value=["192.0.2.1"]), \
                 mock.patch.object(mg, "leads", lambda model, cycle: leads):
             summary = job.run(deadline=deadline, order=[CYCLE])
@@ -229,11 +232,57 @@ class IngestTest(unittest.TestCase):
         self.assertIn("progress", state)
         self.assertFalse(state["complete"])
 
-    def test_connection_failures_before_the_first_lead_keep_the_run(self):
-        job, _, summary, events, waits = self.network_run([0, 1], ready=0)
+    def test_connection_failures_before_h0_is_due_keep_the_run(self):
+        early = ecmwf_ingest.parse(CYCLE) + timedelta(hours=5)   # h0 is due ~5.75 h after the cycle
+        job, _, summary, events, waits = self.network_run([0, 1], ready=0, now=early)
         self.assertNotIn("stopped", summary)
         self.assertFalse(any(event["event"] == "ecmwf_ingest_network_stuck" for event in events))
         self.assertGreater(sum(waits), 1400)
+
+    def test_a_cycle_blocked_from_h0_hands_over_after_three_minutes(self):
+        # 12-22 12Z: every connection failed from before h0 for 25 min until the user cancelled the run.
+        job, storage, summary, events, waits = self.network_run([0, 1], ready=0)
+        self.assertEqual(summary.get("stopped"), "network_stuck")
+        self.assertEqual(ecmwf_ingest.NETWORK_STUCK_SECONDS, 180.0)
+        self.assertLess(sum(waits), 180 + 30)
+        state = json.loads(storage.get(stage.done_key(CYCLE)))
+        self.assertEqual(state["handovers"]["count"], 1)
+
+    def test_each_handover_doubles_the_next_wait_until_a_lead_is_staged(self):
+        record = {"cycle": CYCLE, "leads": [], "failed": [], "complete": False,
+                  "handovers": {"count": 2, "at": "2026-12-21T06:20:00+00:00"}}
+        job, storage, summary, events, waits = self.network_run([0, 1], ready=0, record=record)
+        stuck = [event for event in events if event["event"] == "ecmwf_ingest_network_stuck"]
+        self.assertEqual((stuck[0]["limit_seconds"], stuck[0]["handovers"]), (720.0, 3))
+        self.assertGreaterEqual(sum(waits), 720)
+        self.assertEqual(json.loads(storage.get(stage.done_key(CYCLE)))["handovers"]["count"], 3)
+        # Never longer than NETWORK_STUCK_MAX_SECONDS, and a staged lead resets the count.
+        record["handovers"]["count"] = 9
+        job, storage, summary, events, waits = self.network_run([0, 1, 2], ready=1, record=record, deadline=3000)
+        stuck = [event for event in events if event["event"] == "ecmwf_ingest_network_stuck"]
+        self.assertEqual(stuck[0]["limit_seconds"], 180.0)
+
+    def test_without_a_queued_run_to_take_over_the_run_keeps_trying(self):
+        job, storage, summary, events, waits = self.network_run([0, 1], ready=0, successor=lambda: False)
+        self.assertNotIn("stopped", summary)
+        self.assertTrue(any(event["event"] == "ecmwf_ingest_network_stuck_staying" for event in events))
+        self.assertNotIn("handovers", json.loads(storage.get(stage.done_key(CYCLE))))
+
+    def test_successor_queued_asks_github_for_another_waiting_ingest_run(self):
+        self.assertIsNone(ecmwf_ingest.successor_queued({}))
+        env = {"GITHUB_TOKEN": "t", "GITHUB_REPOSITORY": "o/r", "GITHUB_RUN_ID": "5"}
+
+        class Answer:
+            def __init__(self, runs):
+                self.status_code, self.runs = 200, runs
+
+            def json(self):
+                return {"workflow_runs": self.runs}
+
+        with mock.patch("requests.get", side_effect=[Answer([{"id": 7}])]):
+            self.assertTrue(ecmwf_ingest.successor_queued(env))
+        with mock.patch("requests.get", side_effect=[Answer([{"id": 5}]), Answer([]), Answer([])]):
+            self.assertFalse(ecmwf_ingest.successor_queued(env))
 
     def test_receiver_cuts_a_trickling_transfer_and_asks_again(self):
         from public_charts import apihub_ecmwf
