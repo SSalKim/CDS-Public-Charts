@@ -17,6 +17,7 @@ LIMITS = {
     ("aigfs", 0): (265, 315), ("aigfs", 6): (265, 315),    # 219/255, 217/254
     ("cmc", 0): (280, 380),                                # 235/316
     ("ecmwf", 0): (475, 520), ("ecmwf", 6): (435, 460),    # 459/464 (425/458 since 12-20), 388/398
+    ("ecmwf01", 6): (560, 600),                            # the 0.1 deg open data comes at 507
     ("gfs", 0): (260, 370), ("gfs", 6): (260, 370),        # 213/309, 211/309
     ("icon", 0): (210, 265), ("icon", 6): (210, 255),      # 162/207, 160/194
     ("ukmo", 0): (410, 500), ("ukmo", 6): (380, 435),      # 363/~440 (waits for KMA's 144 h), 333/372
@@ -45,7 +46,7 @@ def due(now=None):
     while cycle >= now - KEEP:
         name = cycle.strftime("%Y%m%d%H")
         for model in policy.RETENTION:
-            if policy.supports_cycle(model, name):
+            if policy.supports_cycle(model, name) and name >= policy.start_cycle(model):
                 result.append(_due(f"{model}/{name}", cycle, LIMITS[model, cycle.hour % 12], chart_count(model, name)))
         if cycle.hour in (0, 12):
             result.append(_due(f"ingest/{name}", cycle, INGEST_LIMITS, 0))

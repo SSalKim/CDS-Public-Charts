@@ -170,7 +170,7 @@ class StageReader:
         A hemisphere file the ingest gave up does not hold the lead: the chart run downloads that one."""
         state = self.state(cycle)
         from . import policy
-        hemisphere = () if policy.korea_only("ecmwf", cycle, lead) else (lead - NHEM_WINDOW, lead)
+        hemisphere = () if policy.korea_staged("ecmwf", cycle, lead) else (lead - NHEM_WINDOW, lead)
         if state and lead in state.get("leads", ()) and not any(
                 self.nhem_pending(cycle, needed) for needed in hemisphere):
             return True

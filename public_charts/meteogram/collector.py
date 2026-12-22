@@ -563,7 +563,7 @@ class Collector:
         # Older cycles were cleaned by an earlier run (or came before staging existed).
         oldest = limit - timedelta(hours=STAGE_CLEAN_WINDOW_HOURS)
         keys, records = [], []
-        for model in mg.STAGED_MODELS:
+        for model in (*mg.STAGED_MODELS, "ecmwf"):
             for cycle, record in (index["models"].get(model) or {}).get("cycles", {}).items():
                 if record.get("stage_cleaned") or not oldest <= parse_cycle(cycle) < limit:
                     continue

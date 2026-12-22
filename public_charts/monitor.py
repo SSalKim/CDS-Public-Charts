@@ -69,6 +69,9 @@ def _announced(target):
 def probe_sources(target):
     model,cycle,hour = identity(target)
     policy.expected_keys(model,cycle,hour)
+    if model == policy.ECMWF_FINE:
+        path=f"{cycle[:8]}/{cycle[8:]}z/ifs/0p1/oper/{cycle}0000-{hour}h-oper-fc-pl.index"
+        return [(f"{base}/{path}","ecmwf") for base in ECMWF_BASES]
     if model in {"aifs","ecmwf"}:
         family="ifs" if model == "ecmwf" else "aifs-single"
         path=f"{cycle[:8]}/{cycle[8:]}z/{family}/0p25/oper/{cycle}0000-{hour}h-oper-fc.index"
@@ -118,7 +121,7 @@ def probe_source(target):
                 "source_host":urlsplit(r2.PUBLIC_BASE).hostname,"probe_kind":"stage",
                 "request_started_at":requested,"detected_at":datetime.now(timezone.utc).isoformat(),
                 "last_modified":None,"retry_after":60}
-    if announced is False or policy.korea_only(*identity(target)):
+    if announced is False or policy.korea_staged(*identity(target)):
         # Korea-only leads are drawn from staged files alone: without the ingest they simply wait.
         # The ingest asks APIHUB for this lead every few seconds; asking again from here only adds load.
         return {"available":False,"retry_after":STAGE_INTERVAL_SECONDS,"error":None}

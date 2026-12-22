@@ -51,7 +51,7 @@ import time
 import numpy as np
 import requests
 
-from .. import sources as base
+from .. import policy, sources as base
 from .grid import FIELD_NAMES, UPPER_FIELD_NAMES, box_slices
 
 MODELS = ("ecmwf", "aifs", "gfs", "cmc", "icon", "ukmo", "aigfs", "kim")
@@ -120,13 +120,22 @@ STAGE_WAIT_CYCLE_HOURS = 12
 _stage_waits, _stage_gave_up, _stage_guard = {}, set(), threading.Lock()
 
 
+def charts_stage(model, cycle):
+    """True where the charts decode the very messages the meteogram needs: ECMWF only at 06/18 UTC, whose
+    0.1 deg open data feeds both the meteogram and policy.ECMWF_FINE's Korea charts (12-22, user)."""
+    if model == "ecmwf":
+        return policy.start_cycle(policy.ECMWF_FINE) <= cycle and policy.supports_cycle(policy.ECMWF_FINE, cycle)
+    return model in STAGED_MODELS
+
+
 def wait_for_charts(model, cycle, lead, *, clock=time.monotonic, now=None):
     """Raise NotReady while the charts' staged fields for this lead are worth waiting for."""
     from .. import grib_stage
     reader = grib_stage.READER
-    if reader is None or model not in STAGED_MODELS:
+    if reader is None or not charts_stage(model, cycle):
         return
-    hours = base.forecast_hours(model)
+    # The ECMWF charts' rain and snow steps also stage the leads between their own.
+    hours = tuple(leads(model, cycle)) if model == "ecmwf" else base.forecast_hours(model)
     if lead not in hours or (model, cycle) in _stage_gave_up:
         return
     from datetime import datetime, timezone
