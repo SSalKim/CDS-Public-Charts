@@ -5,8 +5,9 @@ from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 import hashlib
 import json
+import os
 from pathlib import Path
-from threading import Event, Thread
+from threading import Event, Lock, Thread
 import time
 from urllib.parse import urlsplit
 
@@ -29,6 +30,12 @@ SLOW_PROBE_MODELS = frozenset({"icon"})
 PROBE_WORKERS = 4
 LOOKAHEAD = 4
 APIHUB_CONNECT_SECONDS = 10
+# The ECMWF ingest lists every lead it has collected in one small R2 object. Reading that list is how a
+# collected lead reaches the charts: on 12-22 00Z the ingest had +252 h at 07:00 UTC, but 92 of 96 direct
+# APIHUB probes of the chart runner timed out and no chart had started 20 minutes later.
+STAGE_INTERVAL_SECONDS = 10
+_stage_reader = None
+_stage_lock = Lock()
 
 
 def identity(target):
@@ -36,11 +43,27 @@ def identity(target):
 
 
 def _apihub(target):
-    """APIHUB (ECMWF 00/12Z) keeps its own one-minute probes (12-21, #129)."""
+    """APIHUB (ECMWF 00/12Z) keeps its own one-minute probes (12-21, #129) when the ingest is silent."""
     if target["model"] != "ecmwf":
         return False
     from . import apihub_ecmwf
     return apihub_ecmwf.use(target["model"],target["cycle"])
+
+
+def _announced(target):
+    """What the ECMWF ingest says about this lead (ecmwf_stage.StageReader.announced)."""
+    global _stage_reader
+    if not _apihub(target) or os.environ.get("ECMWF_STAGE") == "off":
+        return None
+    from . import ecmwf_stage,r2
+    if not ecmwf_stage.chart_lead(target["hour"]):
+        return None
+    with _stage_lock:   # the leads of one cycle share one read of the list
+        if _stage_reader is None:
+            _stage_reader=ecmwf_stage.StageReader(ecmwf_stage.public_get(r2.PUBLIC_BASE,timeout=(3,5)),
+                                                  state_ttl=STAGE_INTERVAL_SECONDS/2,
+                                                  stall_seconds=ecmwf_stage.STALL_SECONDS)
+        return _stage_reader.announced(target["cycle"],target["hour"])
 
 
 def probe_sources(target):
@@ -86,6 +109,18 @@ def _check_index(payload, kind):
 
 def probe_source(target):
     """Observe representative inputs only; full GRIB validation remains in collect."""
+    requested=datetime.now(timezone.utc).isoformat()
+    announced=_announced(target)
+    if announced:
+        from . import ecmwf_stage,r2
+        source=ecmwf_stage.lead_key("asia",target["cycle"],target["hour"])
+        return {"available":True,"source_id":hashlib.sha256(source.encode()).hexdigest(),
+                "source_host":urlsplit(r2.PUBLIC_BASE).hostname,"probe_kind":"stage",
+                "request_started_at":requested,"detected_at":datetime.now(timezone.utc).isoformat(),
+                "last_modified":None,"retry_after":60}
+    if announced is False:
+        # The ingest asks APIHUB for this lead every few seconds; asking again from here only adds load.
+        return {"available":False,"retry_after":STAGE_INTERVAL_SECONDS,"error":None}
     urls=probe_sources(target)
     # The APIHUB probe may use its whole connect timeout; the open data keeps its own 20 s after it.
     deadline=time.monotonic()+20+(APIHUB_CONNECT_SECONDS if any(kind == "apihub" for _,kind in urls) else 0)

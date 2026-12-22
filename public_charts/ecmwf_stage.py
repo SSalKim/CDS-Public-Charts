@@ -148,6 +148,14 @@ class StageReader:
             return self.clock() - progress <= self.stall_seconds
         return True
 
+    def announced(self, cycle, lead):
+        """True once the ingest has staged this lead, False while it is alive and has not, else None
+        (no ingest, stuck, finished without the lead): the caller looks elsewhere."""
+        state = self.state(cycle)
+        if state and lead in state.get("leads", ()):
+            return True
+        return False if self.alive(cycle, lead) else None
+
     def fields(self, kind, cycle, lead):
         try:
             blob = self.get(lead_key(kind, cycle, lead))
@@ -161,11 +169,11 @@ class StageReader:
         return None
 
 
-def public_get(base_url):
+def public_get(base_url, timeout=(5, 30)):
     """Anonymous GET of a staged object from the public R2 host (chart runners hold no stage client)."""
     def get(key):
         try:
-            response = requests.get(base_url + key, timeout=(5, 30))
+            response = requests.get(base_url + key, timeout=timeout)
         except requests.RequestException:
             return None
         if response.status_code != 200 or len(response.content) > MAX_BYTES:
