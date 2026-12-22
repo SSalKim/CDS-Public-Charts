@@ -3,6 +3,9 @@ run-name: Verify ${{ inputs.command || 'run (scheduled)' }}${{ inputs.dry_run &&
 # Four runs a day (user 12-18: start collecting after the first dry run). Upper-air sources (ICON,
 # CMC) are deleted within about a day, so every 00/12 UTC cycle gets at least two runs in 36 h.
 # A scheduled run is a real run (dry_run false) with the default steps and models.
+# GitHub starts these hours late or never, so the first automatic run after each of the four times,
+# the Worker's hourly one included, does the full work and the others only fetch observations
+# (12-22, public_charts/verify/due.py; keep its times equal to the cron below).
 on:
   schedule:
     - cron: '35 2,8,14,20 * * *'
@@ -15,7 +18,7 @@ on:
   workflow_dispatch:
     inputs:
       command:
-        description: run = upper-air packs, obs, scores, summary; obs = hourly obs only (8 min); probe-kma-obs / probe-kma-kim-upper = log KMA answers only
+        description: run = upper-air packs, obs, scores, summary; obs = hourly obs (8 min; without dry_run, the full run instead when one is due); probe-kma-obs / probe-kma-kim-upper = log KMA answers only
         type: choice
         options: [run, obs, probe-kma-obs, probe-kma-obs-v2, probe-kma-kim-upper]
         default: run
@@ -62,6 +65,24 @@ jobs:
             /public_charts_verify.py
             /requirements-public-charts.txt
             /requirements-icon-charts.txt
+      - name: Choose the full run or observations only
+        id: plan
+        shell: bash
+        env:
+          EVENT: ${{ github.event_name }}
+          SCHEDULE: ${{ github.event.schedule }}
+          COMMAND: ${{ inputs.command || 'run' }}
+          DRY_RUN: ${{ github.event_name != 'schedule' && inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          command="$COMMAND"
+          if [[ "$EVENT" == schedule && "$SCHEDULE" != '10 * * * *' ]]; then
+            command=$(python3 -m public_charts.verify.due --scheduled-full)
+          elif [[ "$EVENT" == schedule || ( "$COMMAND" == obs && "$DRY_RUN" != true ) ]]; then
+            command=$(python3 -m public_charts.verify.due)
+          fi
+          echo "command=$command" >> "$GITHUB_OUTPUT"
+          echo "::notice::Verify: $command"
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12.15'
@@ -73,7 +94,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if [[ '${{ inputs.command || 'run' }}' == run && '${{ github.event.schedule }}' != '10 * * * *' && '${{ inputs.steps || 'obs,upper,score,summary' }}' != obs ]]; then
+          if [[ '${{ steps.plan.outputs.command }}' == run && '${{ inputs.steps || 'obs,upper,score,summary' }}' != obs ]]; then
             # ICON remapping and UKMO NetCDF use the chart stack.
             python -m pip install -r requirements-icon-charts.txt
           else
@@ -90,12 +111,11 @@ jobs:
           KMA_APIHUB_AUTH_KEY: ${{ secrets.KMA_APIHUB_AUTH_KEY }}
           # Small calls (KIM box API, ASOS, radiosonde) use the auxiliary account when this secret exists.
           KMA_APIHUB_AUTH_KEY_2: ${{ secrets.KMA_APIHUB_AUTH_KEY_2 }}
-          # `obs` is the obs-only run (hourly cron or the Worker's dispatch): the CLI's run command
-          # with only the obs step and a short budget.
-          COMMAND: ${{ inputs.command == 'obs' && 'run' || inputs.command || 'run' }}
-          STEPS: ${{ (github.event.schedule == '10 * * * *' || inputs.command == 'obs') && 'obs' || inputs.steps || 'obs,upper,score,summary' }}
+          # `obs` is the obs-only run: the CLI's run command with only the obs step and a short budget.
+          COMMAND: ${{ steps.plan.outputs.command == 'obs' && 'run' || steps.plan.outputs.command }}
+          STEPS: ${{ steps.plan.outputs.command == 'obs' && 'obs' || inputs.steps || 'obs,upper,score,summary' }}
           MODELS: ${{ inputs.models || 'ecmwf,aifs,gfs,aigfs,cmc,icon,ukmo,kim' }}
-          MINUTES: ${{ (github.event.schedule == '10 * * * *' || inputs.command == 'obs') && '8' || inputs.minutes || '25' }}
+          MINUTES: ${{ steps.plan.outputs.command == 'obs' && '8' || inputs.minutes || '25' }}
           DRY_RUN: ${{ github.event_name == 'schedule' && 'false' || inputs.dry_run }}
         run: |
           set -euo pipefail
