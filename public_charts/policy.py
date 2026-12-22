@@ -55,7 +55,7 @@ TITLES["ukmo"] = "UKMO (UM N1280 L70)"
 # ECMWF charts come from 0.1 deg files (Korea) and 0.25 deg files (Asia, 06/18Z low resolution). From this
 # cycle their title names the grid that was drawn, before the model's own grid in brackets (12-22, user).
 # Every other model keeps its one title.
-ECMWF_TITLE_GRID_CUTOVER = "2026122212"
+ECMWF_TITLE_GRID_CUTOVER = "2026122206"
 # CMC's title used the ring character for its degree sign; whole cycles change to the real one from here.
 CMC_DEGREE_SIGN_CUTOVER = "2026122300"
 ECMWF_GRID_TITLE = "ECMWF IFS {grid}\u00b0 (TCo1279 L137)"
