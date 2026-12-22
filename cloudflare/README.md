@@ -172,9 +172,10 @@ Setup, once:
 2. Its Settings, Bindings: add an **R2 bucket** binding named `PRIVATE` to the private bucket (the one in the GitHub
    secret `PUBLIC_CHARTS_R2_STATE_BUCKET`, not the public chart bucket).
 3. Its Settings, Domains & Routes: add the custom domain `wn.uzo1o1.party`, and turn the `workers.dev` address off.
-4. Zero Trust, Access, Applications: add a **self-hosted** application for `wn.uzo1o1.party` with one Allow policy
-   that lists the e-mail addresses. "One-time PIN" as the login method needs no further account.
-5. Copy the application's **Audience (AUD) tag**. In the Worker's Settings, Variables: add `ACCESS_AUD` with it, and
+4. Zero Trust, Integrations, Identity providers: add **One-time PIN** (new accounts do not have it). Then Access
+   controls, Applications: add a **self-hosted** application for `wn.uzo1o1.party` with the One-time PIN login and one
+   Allow policy that lists the e-mail addresses. The session duration may be up to a month.
+5. Copy the application's **AUD tag** (Additional settings). In the Worker's Settings, Variables: add `ACCESS_AUD` with it, and
    `ACCESS_TEAM` with the team address, for example `https://NAME.cloudflareaccess.com`.
 
 Check: `https://wn.uzo1o1.party/weathernext/index.json` asks for the sign-in and then lists the cycles. In a private
