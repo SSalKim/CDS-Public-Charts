@@ -21,9 +21,18 @@ Differences from the open data handled here:
 * No specific humidity: q from ``r`` with the IFS mixed-phase saturation (``specific_humidity``).
 * No orography or land-sea mask: both from open data step 0 of this or an earlier cycle (invariant).
 
-The auth key never reaches a log, a record, an exception or a cache name. ``use(model, cycle, root)``
-decides the source; any hard failure marks the cycle (``fallback``) so its retries use open data under
-their own cache names (``tag``), and grids from the two sources are never mixed in one chain.
+The auth key never reaches a log, a record, an exception or a cache name.
+
+The order of sources (user decision 12-23). ``use(model, cycle, root)`` decides the base grid of a lead
+and ``korea(model, cycle, root)`` its Korea map:
+
+* Base (0.25 deg, Asia map): APIHUB nhem, then the open data's 0.25 deg. A hard failure, or no file
+  ``FALLBACK_AFTER`` the cycle, marks the lead (``fallback``) so its retries use open data under their own
+  cache names (``tag``).
+* Korea map (0.1 deg): APIHUB asia (staged by the ingest, else downloaded), then from ``FINE_AFTER`` on the
+  open data's 0.1 deg, and only after ``FINE_UNTIL`` the 0.25 deg base (``coarse``). Leads KMA draws too
+  (policy.korea_staged) never go down to 0.25 deg. The two 0.1 deg sources hold the same grid and values
+  (12-23: +48 h and +252 h equal within GRIB packing), so the steps of one chain may come from either.
 """
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
@@ -59,6 +68,10 @@ MIN_BYTES_PER_SECOND = 2 * 1024 * 1024
 READ_TIMEOUT = 30
 # Without the file this long after the cycle (open data 0.25 is out ~7.5 h after it), use open data.
 FALLBACK_AFTER = timedelta(hours=9)
+# The open data's 0.1 deg files are out ~9 h 34 min after the cycle (12-22 00Z). Without them either by
+# FINE_UNTIL, the Korea map of a lead only we draw is cut from the 0.25 deg base.
+FINE_AFTER = timedelta(hours=9, minutes=30)
+FINE_UNTIL = timedelta(hours=11)
 STATIC_LOOKBACK = 5
 SURFACE = {"msl": "pressure_msl", "sp": "surface_pressure", "2t": "temperature_2m", "2d": "dewpoint_2m",
            "10u": "wind_u_10m", "10v": "wind_v_10m", "tcwv": "precipitable_water"}
@@ -136,15 +149,31 @@ def _trim(directory, keep, max_bytes=None):
         total -= size
 
 
+def covers(model, cycle):
+    """An ECMWF 00/12 UTC cycle with the switch on and the key set."""
+    return model == "ecmwf" and cycle[8:] in ("00", "12") and enabled() and bool(auth_key())
+
+
 def use(model, cycle, root=None):
-    """True when this ECMWF cycle's inputs come from APIHUB (00/12 UTC, switch on, key set, no fallback)."""
-    if model != "ecmwf" or cycle[8:] not in ("00", "12") or not enabled() or not auth_key():
-        return False
-    return root is None or not (_directory(root) / f"fallback-{cycle}").exists()
+    """True when this lead's base comes from APIHUB (``covers`` and no fallback)."""
+    return covers(model, cycle) and (root is None or not (_directory(root) / f"fallback-{cycle}").exists())
+
+
+def korea(model, cycle, root=None):
+    """True when this lead's Korea map is drawn from 0.1 deg fields, whichever source has them."""
+    return covers(model, cycle) and (root is None or not (_directory(root) / f"coarse-{cycle}").exists())
+
+
+def age(cycle, now=None):
+    return (now or datetime.now(timezone.utc)) - datetime.strptime(cycle, "%Y%m%d%H").replace(tzinfo=timezone.utc)
+
+
+def is_stage_only(root):
+    return (_directory(root) / STAGE_ONLY).exists()
 
 
 def stage_only(root):
-    """Mark a lead workspace: its fields come from the ingest's staged files, never from a download here.
+    """Mark a lead workspace: its fields come from the ingest's staged files, never from an APIHUB download here.
     The Korea-only leads (policy.korea_staged) repeat what KMA already shows, so they are not worth 68 MB each."""
     directory = _directory(Path(root) / "grib-cache")
     directory.mkdir(parents=True, exist_ok=True)
@@ -152,15 +181,24 @@ def stage_only(root):
 
 
 def tag(model, cycle, root=None):
-    """Cache name for a model's fields and checkpoints, so the two ECMWF sources never mix."""
+    """Cache name of a lead's base fields, so the two ECMWF sources never mix."""
     return TAG if use(model, cycle, root) else model
 
 
+def korea_tag(model, cycle, root=None):
+    """Cache name of the Korea map's fields and checkpoints: 0.1 deg ones never mix with 0.25 deg ones."""
+    return TAG if korea(model, cycle, root) else model
+
+
 def fallback(root, cycle, reason):
+    _mark(root, f"fallback-{cycle}", reason)
+    print(json.dumps({"event": "apihub_ecmwf_fallback", "cycle": cycle, "reason": reason}), flush=True)
+
+
+def _mark(root, name, reason):
     directory = _directory(root)
     directory.mkdir(parents=True, exist_ok=True)
-    (directory / f"fallback-{cycle}").write_text(reason, encoding="utf-8")
-    print(json.dumps({"event": "apihub_ecmwf_fallback", "cycle": cycle, "reason": reason}), flush=True)
+    (directory / name).write_text(reason, encoding="utf-8")
 
 
 def file_path(grid, cycle, hour, *, ext=False):
@@ -266,7 +304,7 @@ class Files:
             self._save(path, staged)
             _trim(self.directory, path)
             return staged
-        if (_directory(self.client.root) / STAGE_ONLY).exists():
+        if is_stage_only(self.client.root):
             from .sources import NotReady
             raise NotReady(f"ECMWF {grid} {cycle} +{hour}h is not staged; this lead does not download it")
         with _serial(self.directory, self.client.deadline):
@@ -342,6 +380,9 @@ class Files:
         key = auth_key()
         if not key:
             raise ApihubError("KMA_APIHUB_AUTH_KEY is not set")
+        down = self.directory / f"down-{cycle}"
+        if down.exists():
+            raise SourceDeferred("apihub_down")   # another lead of this run waited for it in vain
         path = file_path(grid, cycle, hour, ext=ext)
         handle, name = tempfile.mkstemp(suffix=".grb", dir=self.directory)
         os.close(handle)
@@ -375,12 +416,14 @@ class Files:
                     print(json.dumps({"event": "apihub_ecmwf_retry", **context, "attempt": attempt + 1,
                                       "error": type(error).__name__}), flush=True)
                     if attempt == ATTEMPTS - 1:
+                        if age(cycle, self.now()) > FALLBACK_AFTER:
+                            down.touch()   # the other sources are out: ask APIHUB no more in this run
                         raise SourceDeferred(f"apihub_{type(error).__name__}") from None
                     self.sleep(5 * (attempt + 1))
             if head[:4] != b"GRIB":
                 text = head.decode("euc-kr", errors="replace").replace(key, "***")
                 if "not exist" in text:
-                    if self.now() - datetime.strptime(cycle, "%Y%m%d%H").replace(tzinfo=timezone.utc) > FALLBACK_AFTER:
+                    if grid == "nhem" and age(cycle, self.now()) > FALLBACK_AFTER:
                         fallback(self.client.root, cycle, f"{grid} +{hour}h not published after {FALLBACK_AFTER}")
                     raise NotReady(f"APIHUB ECMWF {grid} {cycle} +{hour}h is not published yet")
                 raise ApihubError(f"APIHUB answered text: {' '.join(text.split())[:120]}")
@@ -496,29 +539,86 @@ def static_fields(client, cycle, wanted, grid):
 
 def fetch(client, cycle, hour, wanted, grid):
     """``Provider.fetch`` for an APIHUB cycle: the open-data keys ``wanted`` on ``axes(grid)``."""
-    from .sources import NotReady, SnowfallUnavailable, SourceDeferred
     wanted = set(wanted)
-    result = {}
+    if grid == "nhem":
+        return base_fields(client, cycle, hour, wanted)
+    result = static_fields(client, cycle, wanted & STATIC, grid) if wanted & STATIC else {}
+    if wanted - STATIC:
+        result.update(korea_fields(client, cycle, hour, wanted - STATIC))
+    return result
+
+
+def base_fields(client, cycle, hour, wanted):
+    from .sources import NotReady, SourceDeferred
     try:
-        if wanted & STATIC:
-            result.update(static_fields(client, cycle, wanted & STATIC, grid))
-        files = Files(client)
-        if wanted - STATIC - {"precipitation_type"}:
-            fields = files.fields(grid, cycle, hour)
-            missing = wanted - STATIC - {"precipitation_type"} - fields.keys()
-            if missing == {"snowfall_water_equivalent"}:
-                raise SnowfallUnavailable("APIHUB ECMWF file has no snowfall (sf)")
-            if missing:
-                raise ApihubError(f"APIHUB ECMWF file lacks {sorted(missing)}")
-            result.update({key: fields[key] for key in wanted - STATIC - {"precipitation_type"}})
-        if "precipitation_type" in wanted:
-            result.update(files.fields(grid, cycle, hour, ext=True))
-    except (SourceDeferred, NotReady):
+        result = static_fields(client, cycle, wanted & STATIC, "nhem") if wanted & STATIC else {}
+        return {**result, **file_fields(client, cycle, hour, wanted - STATIC, "nhem")}
+    except SourceDeferred as error:
+        if age(cycle) > FALLBACK_AFTER and error.reason.startswith("apihub_") and error.reason != "apihub_download_queue":
+            fallback(client.root, cycle, f"nhem +{hour}h: {error.reason}")
+        raise
+    except NotReady:
         raise
     except Exception as error:
         # A hard failure (bad file, decode, permission): this cycle's retries use open data instead.
         fallback(client.root, cycle, f"{type(error).__name__}: {str(error)[:160]}")
         raise NotReady("APIHUB ECMWF failed; this cycle falls back to open data") from None
+
+
+def korea_fields(client, cycle, hour, wanted):
+    """0.1 deg fields over Korea: APIHUB's asia file, then the open data, then none (``coarse``)."""
+    from .sources import NotReady, Provider, SnowfallUnavailable, SourceDeferred
+    # Later fields of this lead take the same way without asking for the file again.
+    skip = _directory(client.root) / f"asia-skip-{cycle}-{hour:03}"
+    try:
+        if skip.exists():
+            raise NotReady("APIHUB ECMWF asia file is not used for this lead")
+        return file_fields(client, cycle, hour, wanted, "asia")
+    except SnowfallUnavailable:
+        raise
+    except (NotReady, SourceDeferred) as error:
+        missing = error
+    except Exception as error:
+        print(json.dumps({"event": "apihub_ecmwf_korea_failed", "cycle": cycle, "hour": hour,
+                          "error": type(error).__name__, "message": str(error)[:160]}), flush=True)
+        _mark(client.root, skip.name, type(error).__name__)
+        missing = NotReady("APIHUB ECMWF asia file failed; waiting for the 0.1 deg open data")
+    if age(cycle) < FINE_AFTER:
+        raise missing
+    try:
+        fields = Provider("ecmwf", client, apihub=False).ecmwf_fine(cycle, hour, wanted)
+        fields = {key: on_grid(field, "asia") for key, field in fields.items()}
+    except SnowfallUnavailable:
+        raise
+    except Exception as error:
+        if age(cycle) >= FINE_UNTIL and not is_stage_only(client.root):
+            _mark(client.root, f"coarse-{cycle}", type(error).__name__)
+            print(json.dumps({"event": "ecmwf_korea_coarse", "cycle": cycle, "hour": hour,
+                              "error": type(error).__name__}), flush=True)
+            raise NotReady("No 0.1 deg ECMWF source; this lead's Korea map uses 0.25 deg") from None
+        raise
+    if not skip.exists():
+        _mark(client.root, skip.name, "open data")
+        print(json.dumps({"event": "ecmwf_korea_open_data", "cycle": cycle, "hour": hour,
+                          "apihub": getattr(missing, "reason", None) or str(missing)[:120]}), flush=True)
+    return fields
+
+
+def file_fields(client, cycle, hour, wanted, grid):
+    """``wanted`` from one APIHUB file (staged by the ingest, else downloaded) and its precipitation type."""
+    from .sources import SnowfallUnavailable
+    result, files = {}, Files(client)
+    plain = wanted - {"precipitation_type"}
+    if plain:
+        fields = files.fields(grid, cycle, hour)
+        missing = plain - fields.keys()
+        if missing == {"snowfall_water_equivalent"}:
+            raise SnowfallUnavailable("APIHUB ECMWF file has no snowfall (sf)")
+        if missing:
+            raise ApihubError(f"APIHUB ECMWF file lacks {sorted(missing)}")
+        result.update({key: fields[key] for key in plain})
+    if "precipitation_type" in wanted:
+        result.update(files.fields(grid, cycle, hour, ext=True))
     return result
 
 

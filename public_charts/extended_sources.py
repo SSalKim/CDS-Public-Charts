@@ -28,11 +28,11 @@ class DiagnosticDeferred(NotReady):
 
 class ExtraFields:
     def __init__(self,root,model,cycle,*,deadline=None,progress=None):
-        from .apihub_ecmwf import tag
+        from .apihub_ecmwf import korea_tag
         self.client=HttpCache(Path(root)/"grib-cache",deadline=deadline)
-        # ECMWF 00/12 UTC from APIHUB: these Korea-only diagnostics read the 0.1 deg Asia files, under
-        # their own cache and checkpoint names (self.tag) so open-data and APIHUB grids never mix.
-        self.tag=tag(model,cycle,self.client.root)
+        # ECMWF 00/12 UTC: these Korea-only diagnostics read 0.1 deg fields (APIHUB's asia files or the open
+        # data), under their own cache and checkpoint names (self.tag) so they never mix with 0.25 deg ones.
+        self.tag=korea_tag(model,cycle,self.client.root)
         self.root=Path(root)/"extended-fields"/cycle/self.tag
         self.model,self.cycle=model,cycle
         self.provider=Provider(model,self.client,apihub="asia")
@@ -177,10 +177,10 @@ class ExtraFields:
                     field=regional(Decoded(data["values"],data["latitude"],data["longitude"],{}))
                 self.save_checkpoint(f"rain/{hour:03}.npz",{"values":field.values,"latitude":field.latitude,"longitude":field.longitude})
         if self.tag!=self.model:
-            # APIHUB tp is the run total itself: no chain of earlier files is needed.
+            # tp of APIHUB and of the open data is the run total itself: no chain of earlier files is needed.
             field=regional(self.provider.fetch(self.cycle,hour,{"precipitation"})["precipitation"])
             return Decoded(field.values.astype(np.float32),field.latitude,field.longitude,
-                           {"startStep":0,"endStep":hour,"units":"mm","source":"kma-apihub run total"})
+                           {"startStep":0,"endStep":hour,"units":"mm","source":"ECMWF run total"})
         start=0
         total=None
         steps=native_steps(self.model,hour)
@@ -582,7 +582,7 @@ def winter_fields(extra,base,hour,interval,*,cumulative=True):
              else "v1-rhproxy") if extra.model=="aigfs" else (("v4-gapfill" if policy.gfs_snow_gapfill(extra.cycle) else "v3-hourly")
              if extra.model=="gfs" and policy.hourly_gfs_snow(extra.cycle) else "v2")
     if extra.tag!=extra.model:
-        # APIHUB ECMWF: from 12-21 the base fields (MSLP, rain, 925/850 hPa) are the asia 0.1 deg file's own.
+        # ECMWF 00/12 UTC: from 12-21 the base fields (MSLP, rain, 925/850 hPa) are the asia 0.1 deg file's own.
         version+="-asia0p1"
     windows=set(snow_window_ends(extra.model,hour)) if policy.kma_snow_window(extra.cycle) else None
     if windows is not None:

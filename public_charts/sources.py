@@ -577,7 +577,8 @@ class Provider:
     def ecmwf(self, cycle, hour, wanted):
         if self.apihub and self.model == "ecmwf":
             from . import apihub_ecmwf
-            if apihub_ecmwf.use(self.model, cycle, self.client.root):
+            covered = apihub_ecmwf.korea if self.apihub == "asia" else apihub_ecmwf.use
+            if covered(self.model, cycle, self.client.root):
                 return apihub_ecmwf.fetch(self.client, cycle, hour, wanted, self.apihub)
         family = "ifs" if self.model == "ecmwf" else "aifs-single"
         relative = (f"{cycle[:8]}/{cycle[8:]}z/{family}/0p25/oper/"
@@ -811,10 +812,10 @@ def collect_rainfall(provider,cycle,hour,interval):
 
 
 def korea_grid(model, cycle, root):
-    """"asia" when the Korea map of this cycle is drawn from APIHUB's 0.1 deg asia file, else None
-    (the Korea map is cut from the base grid, as every other model)."""
+    """"asia" when the Korea map of this cycle is drawn from 0.1 deg fields (APIHUB's asia file or the open
+    data, apihub_ecmwf.korea_fields), else None (cut from the base grid, as every other model)."""
     from . import apihub_ecmwf
-    return "asia" if apihub_ecmwf.use(model, cycle, Path(root)/"grib-cache") else None
+    return "asia" if apihub_ecmwf.korea(model, cycle, Path(root)/"grib-cache") else None
 
 
 def collect(model, cycle, hour, root, *, include_precipitation=True, upper_level=None, deadline=None,
@@ -827,8 +828,8 @@ def collect(model, cycle, hour, root, *, include_precipitation=True, upper_level
     if model=="ukmo":
         from .ukmo import collect_ukmo
         return collect_ukmo(cycle,hour,root,deadline=deadline,upper_level=upper_level,include_products=include_products)
-    from .apihub_ecmwf import tag
-    source_tag = tag(model, cycle, Path(root)/"grib-cache")
+    from .apihub_ecmwf import korea_tag, tag
+    source_tag = (korea_tag if grid else tag)(model, cycle, Path(root)/"grib-cache")
     if grid not in (None, "asia"):
         raise ValueError("Unsupported collect grid")
     if grid and korea_grid(model, cycle, root) != grid:
