@@ -33,7 +33,7 @@ class FakeSource:
 class UpperMeanTest(unittest.TestCase):
     def test_means_and_objects(self):
         source = FakeSource()
-        totals, size = upper.member_sums("project", ROOT, 12, [0, 2], source=source)
+        totals, size, _ = upper.member_sums("project", ROOT, 12, [0, 2], source=source)
         self.assertEqual(len(source.names), 2 * sum(map(len, upper.FIELDS.values())))
         self.assertIn(ROOT + "geopotential/c/2/1/12/0/0", source.names)     # +12 h is index 1, 1000 hPa index 12
         self.assertGreater(size, 0)
@@ -144,7 +144,7 @@ class CloudRunTest(unittest.TestCase):
         self.assertEqual(sorted(self.stored), ["state/charts/weathernext/2026120712/f240.npz",
                                                "state/charts/weathernext/2026120712/f252.npz"])
         self.assertEqual((total["task_seconds"], total["share_to_240h"]), (200, .5))
-        self.assertAlmostEqual(total["cpu"], 200 * 4 * .000018, places=4)
+        self.assertAlmostEqual(total["cpu"], 200 * cloud.CPUS * .000018, places=4)
         body = next(options["json"] for method, path, options in http.calls if path.endswith(":run"))
         env = {item["name"]: item["value"] for item in body["overrides"]["containerOverrides"][0]["env"]}
         self.assertEqual([lead for lead, _ in json.loads(env["TARGETS"])], [240, 252])

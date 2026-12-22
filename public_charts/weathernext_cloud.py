@@ -20,7 +20,7 @@ JOB = "weathernext-upper"
 MODEL = "weathernext"
 IMAGE = "docker.io/library/python:3.12-slim"
 REPOSITORY = "SSalKim/CDS-Public-Charts"
-CPUS, MEMORY_GIB = 4, 4
+CPUS, MEMORY_GIB = 1, 2
 TASKS = 8                       # each takes every eighth lead, so one start-up serves about five leads
 TASK_SECONDS = 900              # with one retry this bounds a runaway run to about 1 USD
 # us-east1 Cloud Run jobs, 12-23: per vCPU second, per GiB second. Free: 240,000 vCPU s and 450,000 GiB s a month.

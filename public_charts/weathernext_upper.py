@@ -15,7 +15,6 @@ from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 import io
 import json
 import os
-import resource
 import time
 from urllib.parse import quote
 import zipfile
@@ -39,6 +38,7 @@ NAMES = {"geopotential": "geopotential", "temperature": "temperature", "u_compon
 THETA_LEVELS = (925, 850, 700)
 SPEED_LEVELS = (925, 850, 300)
 TRIES = 5
+THREADS = 24                    # downloads at once per process
 LATENT_HEAT, VAPOUR_GAS, HEAT_CAPACITY_GAP = 2500840, 461.5231157, 2359.321988   # J/kg, J/kg/K, J/kg/K (MetPy's constants)
 
 
@@ -118,8 +118,9 @@ def area():
     return rows, columns, latitude[rows], longitude[columns]
 
 
-def member_sums(project, root, lead, members, threads=12, source=None):
-    """({name: sum over the members}, bytes read). One process works through its share of the members."""
+def member_sums(project, root, lead, members, threads=THREADS, source=None):
+    """({name: sum over the members}, bytes read, CPU seconds). One process works through its share of the members."""
+    before = time.process_time()
     source = source or Source(project)
     rows, columns, *_ = area()
     wanted = [(name, level) for name, levels in FIELDS.items() for level in levels]
@@ -151,7 +152,7 @@ def member_sums(project, root, lead, members, threads=12, source=None):
                 add(f"wind_speed_{level}", np.hypot(fields[f"wind_u_{level}"], fields[f"wind_v_{level}"]))
             for name, value in fields.items():
                 add(name, value)
-    return totals, size
+    return totals, size, time.process_time() - before
 
 
 def pack(fields, latitude, longitude, info):
@@ -182,22 +183,19 @@ def unpack(body):
 
 
 def average(project, root, lead, pool, processes):
-    started, used = time.monotonic(), cpu_seconds()
+    started, busy = time.monotonic(), 0.
     jobs = [pool.submit(member_sums, project, root, lead, range(first, MEMBERS, processes)) for first in range(processes)]
     totals, size = {}, 0
     for job in jobs:
-        part, count = job.result()
-        size += count
+        part, count, used = job.result()
+        size, busy = size + count, busy + used
         for name, value in part.items():
             totals[name] = totals[name] + value if name in totals else value
     _, _, latitude, longitude = area()
-    info = {"lead": lead, "members": MEMBERS, "seconds": round(time.monotonic() - started, 2), "gigabytes": round(size / 1e9, 3),
+    info = {"lead": lead, "members": MEMBERS, "seconds": round(time.monotonic() - started, 2),
+            "cpu_seconds": round(busy, 1), "cpus": processes, "gigabytes": round(size / 1e9, 3),
             "objects": MEMBERS * sum(map(len, FIELDS.values()))}
     return pack({name: value / MEMBERS for name, value in totals.items()}, latitude, longitude, info), info
-
-
-def cpu_seconds():
-    return sum(usage.ru_utime + usage.ru_stime for usage in map(resource.getrusage, (resource.RUSAGE_SELF, resource.RUSAGE_CHILDREN)))
 
 
 def main(env=os.environ):
