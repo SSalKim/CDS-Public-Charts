@@ -107,6 +107,7 @@ class AsosTest(unittest.TestCase):
         self.assertEqual(Session.calls, obs.ATTEMPTS + obs.ASOS_GIVE_UP_AFTER * obs.ATTEMPTS)
         self.assertEqual(record["failed_hours"], list(range(24)))
         self.assertEqual(record["hours"], {})
+        self.assertTrue(record["no_answer"])
         self.assertIn("verify_obs_gave_up", [event["event"] for event in events])
         self.assertNotIn("SECRET", json.dumps(events))
 
@@ -577,8 +578,46 @@ class ObsOutageTest(unittest.TestCase):
             _, before, _ = self.run_obs(storage, {0: 1.0}, [])
             verifier, after, stats = self.run_obs(storage, {}, range(24))
             self.assertTrue(verifier.unreachable)
+            self.assertFalse(verifier.no_answer)
             self.assertEqual((after, verifier.summary["errors"]), (before, []))
             stats.assert_not_called()
+
+
+class RetryTest(unittest.TestCase):
+    """12-23, user: a run that KMA did not answer is followed by a new runner within minutes."""
+
+    def answers(self, *statuses):
+        """An APIHUB that gives these answers in turn, the last one for ever (None: a connect timeout)."""
+        import requests
+        queue = list(statuses)
+
+        def get(url, params, timeout):
+            status = queue.pop(0) if len(queue) > 1 else queue[0]
+            if status is None:
+                raise requests.ConnectTimeout("no route")
+            return mock.Mock(status_code=status, content=b"")
+        return mock.Mock(get=get)
+
+    def test_only_a_host_that_never_answers_asks_for_a_new_runner(self):
+        for statuses, no_answer in (((None,), True), ((403,), False), ((503,), False),
+                                    ((None,) * 6 + (403,), False)):
+            with self.subTest(statuses), tempfile.TemporaryDirectory() as root, mock.patch.object(obs.time, "sleep"):
+                record = obs.asos_day(self.answers(*statuses), "k", "20261222", sleep=lambda _: None)
+                self.assertEqual((record["hours"], record.get("no_answer", False)), ({}, no_answer))
+
+    def test_the_command_tells_the_workflow(self):
+        import public_charts_verify as command
+        for no_answer, arguments, expected in ((True, [], "no_answer=true\n"), (False, [], ""), (True, ["--dry-run"], "")):
+            with self.subTest(no_answer=no_answer, arguments=arguments), tempfile.TemporaryDirectory() as root:
+                output = Path(root) / "output"
+                output.touch()
+                verifier = mock.Mock(unreachable=True, no_answer=no_answer,
+                                     summary={"errors": [], "upper_leads": 0, "obs_days": [], "scored": []})
+                with mock.patch.dict("os.environ", {"GITHUB_OUTPUT": str(output), "PUBLIC_CHARTS_R2_ACCESS_KEY_ID": ""}), \
+                        mock.patch.object(command.job, "Verifier", return_value=verifier), \
+                        mock.patch.object(command.r2, "client_from_env", return_value=None), mock.patch("builtins.print"):
+                    self.assertEqual(command.main(["run", "--steps", "obs", "--out", root, *arguments]), 0)
+                self.assertEqual(output.read_text(encoding="utf-8"), expected)
 
 
 class JobTest(unittest.TestCase):

@@ -67,6 +67,10 @@ class ObsError(RuntimeError):
     """A request failed; the message never holds the request URL."""
 
 
+class NoAnswer(ObsError):
+    """No HTTP answer at all: a connect or read timeout, a dropped connection."""
+
+
 def kst_tm(valid_utc):
     return (valid_utc + KST).strftime("%Y%m%d%H%M")
 
@@ -125,7 +129,7 @@ def fetch_text(session, url, params, auth_key, *, sleep=time.sleep, emit=None, l
             if emit:
                 emit({"event": "verify_obs_request", "kind": label, "error": type(error).__name__})
             if attempt == ATTEMPTS - 1:
-                raise ObsError(f"{label} request failed: {type(error).__name__}") from None
+                raise NoAnswer(f"{label} request failed: {type(error).__name__}") from None
             sleep(3 * (attempt + 1))
             continue
         body = response.content[:MAX_BYTES]
@@ -253,12 +257,13 @@ def asos_period(session, auth_key, day, *, emit=None, sleep=time.sleep):
 
 def asos_day(session, auth_key, day, *, emit=None, sleep=time.sleep):
     """One UTC day of hourly ASOS obs: {"format", "date", "columns", "hours": {"HH": {stn: [...]}}}.
-    One period call (``asos_period``) first; hour by hour (kma_sfctm2) only when that fails."""
+    One period call (``asos_period``) first; hour by hour (kma_sfctm2) only when that fails.
+    ``no_answer`` is set when no hour came back and every request failed without an HTTP answer."""
     record = asos_period(session, auth_key, day, emit=emit, sleep=sleep)
     if record is not None:
         return record
     start = datetime.strptime(day, "%Y%m%d").replace(tzinfo=timezone.utc)
-    hours, failed, streak = {}, [], 0
+    hours, failed, streak, answered = {}, [], 0, False
     for hour in range(24):
         if streak >= ASOS_GIVE_UP_AFTER:
             failed.extend(range(hour, 24))
@@ -269,15 +274,17 @@ def asos_day(session, auth_key, day, *, emit=None, sleep=time.sleep):
         try:
             text = fetch_text(session, ASOS_URL, {"tm": kst_tm(valid), "stn": "0", "help": "0"}, auth_key,
                               sleep=sleep, emit=emit, label="asos")
-        except ObsError:
+        except ObsError as error:
+            answered = answered or not isinstance(error, NoAnswer)
             failed.append(hour)
             streak += 1
             continue
-        streak = 0
+        streak, answered = 0, True
         rows = {stn: row for (when, stn), row in parse_asos(text or "").items() if when == valid}
         if rows:
             hours[f"{hour:02}"] = {str(stn): [row[name] for name in ASOS_FIELDS] for stn, row in sorted(rows.items())}
-    return {"format": 1, "date": day, "columns": list(ASOS_FIELDS), "hours": hours, "failed_hours": failed}
+    record = {"format": 1, "date": day, "columns": list(ASOS_FIELDS), "hours": hours, "failed_hours": failed}
+    return record if answered else {**record, "no_answer": True}
 
 
 # --- daily temperature statistics (sts_ta, 12-21 user) ----------------------------------------
