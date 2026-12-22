@@ -4,13 +4,14 @@ import tempfile
 import unittest
 from unittest import mock
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import numpy as np
 
 from public_charts import r2
 from public_charts import sources as base
 from public_charts.meteogram import collector, stations
-from public_charts.verify import archive, job, obs, scores, station_scores, upper
+from public_charts.verify import archive, due, job, obs, scores, station_scores, upper
 
 UTC = timezone.utc
 
@@ -495,6 +496,35 @@ class FakeUpper:
             raise base.NotReady("later")
         lat, lon = np.arange(31.25, 40.76, 0.25), np.arange(122.25, 134.26, 0.25)
         return lat, lon, {name: np.ones((len(lat), len(lon))) for name in upper.FIELD_NAMES}
+
+
+class DueTest(unittest.TestCase):
+    """12-22: the 02:35 UTC full run never came, the Worker's hourly run did every hour."""
+    LAST = "2026-12-21T22:13:14+00:00"
+
+    def test_the_first_run_after_a_full_time_is_full_and_the_next_ones_are_not(self):
+        def kind(hour, minute, last=self.LAST):
+            return due.choose(False, datetime(2026, 12, 22, hour, minute, tzinfo=UTC), lambda: last)
+        self.assertEqual([kind(1, 14), kind(2, 14), kind(3, 14), kind(6, 14)], ["obs", "obs", "run", "run"])
+        done = "2026-12-22T03:15:10+00:00"
+        self.assertEqual([kind(4, 14, done), kind(8, 14, done), kind(9, 14, done)], ["obs", "obs", "run"])
+        # The night before midnight UTC belongs to the previous day's last full time.
+        self.assertEqual([kind(0, 14), kind(0, 14, "2026-12-21T18:46:00+00:00")], ["obs", "run"])
+
+    def test_a_late_scheduled_full_run_does_not_repeat_the_work(self):
+        now = datetime(2026, 12, 22, 4, 50, tzinfo=UTC)
+        self.assertEqual(due.choose(True, now, lambda: "2026-12-22T03:15:10+00:00"), "obs")
+        self.assertEqual(due.choose(True, now, lambda: self.LAST), "run")
+
+    def test_an_unreadable_summary_keeps_the_schedule(self):
+        def broken():
+            raise OSError("403")
+        now = datetime(2026, 12, 22, 4, 50, tzinfo=UTC)
+        self.assertEqual([due.choose(False, now, broken), due.choose(True, now, broken)], ["obs", "run"])
+
+    def test_the_full_times_are_the_workflow_cron(self):
+        text = (Path(__file__).resolve().parents[1] / ".github/workflows/verify.yml").read_text(encoding="utf-8")
+        self.assertIn(f"- cron: '{due.MINUTE} {','.join(map(str, due.HOURS))} * * *'", text)
 
 
 class JobTest(unittest.TestCase):
