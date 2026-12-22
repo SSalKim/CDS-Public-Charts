@@ -28,7 +28,8 @@ MEMBERS = 64
 LEVELS = (50, 100, 150, 200, 250, 300, 400, 500, 600, 700, 850, 925, 1000)
 SHAPE = (721, 1440)
 SOUTH, NORTH, WEST, EAST = -5, 85, 20, 220      # sources.BOUNDS: what the Asia map needs
-# What the winter charts read (policy.products, moisture.PW_LEVELS, 1000 hPa for the thicknesses).
+# What the November-April charts read (policy.products, moisture.PW_LEVELS, 1000 hPa for the thicknesses). The other
+# months have a 200 hPa chart instead of 300 hPa; humidity stays, for precipitable water.
 FIELDS = {"geopotential": (1000, 925, 850, 700, 500, 300), "temperature": (925, 850, 700, 500, 300),
           "u_component_of_wind": (925, 850, 700, 500, 300), "v_component_of_wind": (925, 850, 700, 500, 300),
           "specific_humidity": (1000, 925, 850, 700, 600, 500, 400, 300)}
@@ -36,7 +37,7 @@ SONDE_FIELDS = {"u_component_of_wind": (250,), "v_component_of_wind": (250,)}   
 NAMES = {"geopotential": "geopotential", "temperature": "temperature", "u_component_of_wind": "wind_u",
          "v_component_of_wind": "wind_v", "specific_humidity": "specific_humidity"}
 THETA_LEVELS = (925, 850, 700)
-SPEED_LEVELS = (925, 850, 300)
+SPEED_LEVELS = (925, 850)       # and the top chart's
 TRIES = 5
 THREADS = 24                    # downloads at once per process
 LATENT_HEAT, VAPOUR_GAS, HEAT_CAPACITY_GAP = 2500840, 461.5231157, 2359.321988   # J/kg, J/kg/K, J/kg/K (MetPy's constants)
@@ -59,9 +60,15 @@ def theta_e(pressure_hpa, temperature, humidity):
     return dry * np.exp(mixing * (1 + 0.448 * mixing) * (3036 / condensation - 1.78))
 
 
-def wanted(lead):
+def top_level(cycle):
+    """producer.upper_level, which needs the chart stack."""
+    return 200 if 5 <= int(cycle[4:6]) <= 10 else 300
+
+
+def wanted(cycle, lead):
     """[(field, level)] read for a lead."""
-    return [(name, level) for name, levels in FIELDS.items()
+    top = top_level(cycle)
+    return [(name, top if level == 300 and name != "specific_humidity" else level) for name, levels in FIELDS.items()
             for level in (*levels, *(SONDE_FIELDS.get(name, ()) if lead % 12 == 0 else ()))]
 
 
@@ -124,12 +131,12 @@ def area():
     return rows, columns, latitude[rows], longitude[columns]
 
 
-def member_sums(project, root, lead, members, threads=THREADS, source=None):
+def member_sums(project, root, cycle, lead, members, threads=THREADS, source=None):
     """({name: sum over the members}, bytes read, CPU seconds). One process works through its share of the members."""
     before = time.process_time()
     source = source or Source(project)
     rows, columns, *_ = area()
-    keys = wanted(lead)
+    keys = wanted(cycle, lead)
     totals, size = {}, 0
 
     def fetch(item):
@@ -154,7 +161,7 @@ def member_sums(project, root, lead, members, threads=THREADS, source=None):
                 size += count
             for level in THETA_LEVELS:
                 add(f"theta_e_{level}", theta_e(level, fields[f"temperature_{level}"], fields[f"specific_humidity_{level}"]))
-            for level in SPEED_LEVELS:
+            for level in (*SPEED_LEVELS, top_level(cycle)):
                 add(f"wind_speed_{level}", np.hypot(fields[f"wind_u_{level}"], fields[f"wind_v_{level}"]))
             for name, value in fields.items():
                 add(name, value)
@@ -195,9 +202,9 @@ def unpack(body):
     return fields, info
 
 
-def average(project, root, lead, pool, processes):
+def average(project, root, cycle, lead, pool, processes):
     started, busy = time.monotonic(), 0.
-    jobs = [pool.submit(member_sums, project, root, lead, range(first, MEMBERS, processes)) for first in range(processes)]
+    jobs = [pool.submit(member_sums, project, root, cycle, lead, range(first, MEMBERS, processes)) for first in range(processes)]
     totals, size = {}, 0
     for job in jobs:
         part, count, used = job.result()
@@ -207,7 +214,7 @@ def average(project, root, lead, pool, processes):
     _, _, latitude, longitude = area()
     info = {"lead": lead, "members": MEMBERS, "seconds": round(time.monotonic() - started, 2),
             "cpu_seconds": round(busy, 1), "cpus": processes, "gigabytes": round(size / 1e9, 3),
-            "objects": MEMBERS * len(wanted(lead))}
+            "objects": MEMBERS * len(wanted(cycle, lead))}
     return pack({name: value / MEMBERS for name, value in totals.items()}, latitude, longitude, info), info
 
 
@@ -222,7 +229,7 @@ def main(env=os.environ):
     processes = os.cpu_count() or 1
     with ProcessPoolExecutor(processes) as pool:
         for lead, address in targets[index::count]:
-            body, info = average(project, root, lead, pool, processes)
+            body, info = average(project, root, cycle, lead, pool, processes)
             for attempt in range(TRIES):
                 try:
                     status = requests.put(address, data=body, timeout=(10, 120)).status_code

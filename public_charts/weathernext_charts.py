@@ -141,7 +141,7 @@ def current_style(cycle):
 
 
 def draw_lead(cycle, lead, asia, korea, totals, folder, note=ATTRIBUTION):
-    """Every winter chart of the lead as WebP files; returns their names."""
+    """Every chart of the lead as WebP files; returns their names."""
     from .diagnostics import wet_bulb_psychrometric
     from .moisture import product_arrays
     from .plotter import PUBLIC_PROFILE, render
@@ -169,6 +169,10 @@ def draw_lead(cycle, lead, asia, korea, totals, folder, note=ATTRIBUTION):
         for product in policy.SURFACE_PRODUCTS:
             save(draw(moist, product, domain), product, domain)
     save(draw(asia, "surfce", "asia"), "surfce", "asia")
+    if not policy.winter(MODEL, cycle):         # one panel each, as producer.py draws the other models
+        save(draw(korea, "surfce", "hkor"), "acptot", "hkor")
+        save(draw(korea, "acrain", "hkor", accumulation=totals["total_rain"]), "acrain", "hkor")
+        return names
     winter = {**korea, "wet_bulb_2m": wet_bulb_psychrometric(korea["temperature_2m"], korea["dewpoint_2m"], korea["surface_pressure"]),
               "snowfall_water_equivalent": totals["snow"], "snowfall_depth_diagnostic": totals["depth"],
               "total_snowfall_water_equivalent": totals["total_snow"], "total_snowfall_depth_diagnostic": totals["total_depth"]}
