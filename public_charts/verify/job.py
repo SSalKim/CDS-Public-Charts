@@ -107,6 +107,7 @@ class Verifier:
         self.upper_factory = upper_factory or self.http_upper
         self.max_dz = max_dz
         self.summary = {"upper_leads": 0, "obs_days": [], "scored": [], "errors": []}
+        self.unreachable = False  # KMA APIHUB does not answer this runner (fetch_obs)
         self._json_cache = {}
 
     def expired(self):
@@ -132,7 +133,8 @@ class Verifier:
         if "obs" in steps and not self.expired():
             self.fetch_obs(index)
             try:
-                self.fetch_ta_stats(index)
+                if not self.unreachable:
+                    self.fetch_ta_stats(index)
             except Exception as error:  # the daily statistics must never cost the hourly ASOS index
                 self.failed("obs", error, kind="tastat")
         if "guests" in steps and not self.expired():
@@ -331,12 +333,20 @@ class Verifier:
                     self.emit({"event": "verify_obs_incomplete", "kind": kind, "day": day,
                                "failed_hours": len(value["failed_hours"])})
                     if not count:
-                        # Nothing came back at all: the host is unreachable from here, so the sonde calls
-                        # and older days would only repeat the timeouts. The next run tries again.
+                        # Nothing came back at all: the host is unreachable from here, so the sonde and daily
+                        # statistics calls and older days would only repeat the timeouts. The next run tries again.
+                        self.unreachable = True
                         self.emit({"event": "verify_obs_unreachable", "day": day})
                         return
                 if kind == "asos" and not count:
                     continue
+                if value.get("failed_hours") and record:
+                    # An hour that did not answer now keeps the values an earlier run stored (12-22 17:15 UTC: a
+                    # run with timeouts dropped the 00 UTC hour). It stays in failed_hours and is asked again.
+                    stored = (get_gz(self.storage, record["key"]) or {}).get("hours", {})
+                    kept = {f"{hour:02}": stored[f"{hour:02}"] for hour in value["failed_hours"] if f"{hour:02}" in stored}
+                    value["hours"] = dict(sorted({**value["hours"], **kept}.items()))
+                    count = len(value["hours"])
                 complete = settled and (kind == "sonde" or (count >= 24 and not value.get("failed_hours")))
                 put_gz(self.storage, day_key(kind, day), value)
                 index["obs"][kind][day] = {"key": day_key(kind, day), "hours": count, "complete": complete,
