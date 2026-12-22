@@ -84,7 +84,9 @@ class R2OnlyRunTests(unittest.TestCase):
         now = datetime.now(timezone.utc)
         for model in policy.RETENTION:
             cycle = next(name for name in ((now - timedelta(hours=hours)).strftime("%Y%m%d%H") for hours in range(6, 60))
-                         if int(name[8:]) % 6 == 0 and policy.supports_cycle(model, name))
+                         if int(name[8:]) % 6 == 0 and policy.supports_cycle(model, name)
+                         # The sample renderer draws surfce, which UKMO's 00/12Z leads do not have.
+                         and (model != "ukmo" or policy.ukmo_full_catalog(name, 0)))
             hour = policy.hours(model, cycle)[0]
             with self.subTest(model), tempfile.TemporaryDirectory() as directory, \
                     patch.dict(policy.MODEL_START_CYCLE, {model: "2026010100"}), \

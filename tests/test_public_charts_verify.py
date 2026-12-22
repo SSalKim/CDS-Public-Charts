@@ -546,6 +546,41 @@ class DueTest(unittest.TestCase):
         self.assertIn(f"- cron: '{due.MINUTE} {','.join(map(str, due.HOURS))} * * *'", text)
 
 
+class ObsOutageTest(unittest.TestCase):
+    """12-22 night: KMA APIHUB connections timed out from some runners."""
+
+    def run_obs(self, storage, hours, failed):
+        def day(session, key, date, **_):
+            found = {f"{hour:02}": {"108": [value]} for hour, value in hours.items()} if date == "20261222" else {}
+            return {"format": 1, "date": date, "columns": ["ta"], "hours": found, "failed_hours": list(failed)}
+        verifier = job.Verifier(storage, session=object(), auth_key="k", now=datetime(2026, 12, 22, 17, 15, tzinfo=UTC),
+                                emit=lambda event: None)
+        with mock.patch.object(job, "OBS_RECENT_DAYS", 0), mock.patch.object(obs, "asos_day", day), \
+                mock.patch.object(obs, "sonde_day", side_effect=obs.ObsError("down")), \
+                mock.patch.object(obs, "ta_stats", return_value={}) as stats:
+            index = verifier.run(steps=("obs",))
+        return verifier, index["obs"]["asos"].get("20261222"), stats
+
+    def test_an_hour_that_does_not_answer_keeps_its_stored_values(self):
+        with tempfile.TemporaryDirectory() as root:
+            storage = collector.LocalStorage(root)
+            self.run_obs(storage, {0: 1.0, 1: 2.0}, [])
+            _, record, _ = self.run_obs(storage, {1: 3.0, 2: 4.0}, [0, 5])
+            stored = job.get_gz(storage, record["key"])
+            self.assertEqual({hour: rows["108"][0] for hour, rows in stored["hours"].items()}, {"00": 1.0, "01": 3.0, "02": 4.0})
+            self.assertEqual(stored["failed_hours"], [0, 5])
+            self.assertEqual((record["hours"], record["complete"]), (3, False))
+
+    def test_an_unreachable_host_is_no_error_and_changes_nothing(self):
+        with tempfile.TemporaryDirectory() as root:
+            storage = collector.LocalStorage(root)
+            _, before, _ = self.run_obs(storage, {0: 1.0}, [])
+            verifier, after, stats = self.run_obs(storage, {}, range(24))
+            self.assertTrue(verifier.unreachable)
+            self.assertEqual((after, verifier.summary["errors"]), (before, []))
+            stats.assert_not_called()
+
+
 class JobTest(unittest.TestCase):
     def test_run_cuts_upper_scores_and_summarizes_without_obs_key(self):
         with tempfile.TemporaryDirectory() as root:
