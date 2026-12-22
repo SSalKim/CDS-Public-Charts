@@ -280,10 +280,56 @@ class ApihubEcmwfTest(unittest.TestCase):
 
     def test_monitor_gives_the_apihub_probe_a_long_connect_timeout(self):
         from public_charts import monitor
-        with mock.patch.object(apihub, "probe", return_value=True) as probe:
+        with mock.patch.object(apihub, "probe", return_value=True) as probe, \
+                mock.patch.object(monitor, "_announced", return_value=None):   # no ingest running
             result = monitor.probe_source({"model": "ecmwf", "cycle": CYCLE, "hour": 252})
         self.assertTrue(result["available"])
         self.assertEqual(probe.call_args.kwargs["timeout"][0], monitor.APIHUB_CONNECT_SECONDS)
+
+    def test_a_collected_lead_is_seen_from_the_ingest_list_without_asking_apihub(self):
+        """12-22 00Z: the ingest had +252 h, but the chart runner's own APIHUB probes all timed out."""
+        from public_charts import ecmwf_stage, monitor
+        now = [1000.0]
+        wall = datetime(2026, 12, 22, 7, 0, tzinfo=timezone.utc)
+        objects, reads = {}, []
+        def get(key):
+            reads.append(key)
+            return objects.get(key)
+        def staged(leads, *, age=0, progress=0, failed=(), complete=False):
+            objects[ecmwf_stage.done_key(CYCLE)] = ecmwf_stage.state_body(
+                CYCLE, leads, failed, complete, wall - timedelta(seconds=age), wall - timedelta(seconds=progress))
+        reader = ecmwf_stage.StageReader(get, clock=lambda: wall.timestamp() + now[0] - 1000, state_ttl=5,
+                                         stall_seconds=ecmwf_stage.STALL_SECONDS)
+        lead = lambda hour: monitor.probe_source({"model": "ecmwf", "cycle": CYCLE, "hour": hour})
+        direct = {"available": None}
+        with mock.patch.object(monitor, "_stage_reader", reader), \
+                mock.patch.object(monitor, "probe_sources", return_value=[]) as elsewhere:
+            staged([240, 246, 252])
+            seen = lead(252)
+            self.assertIs(seen["available"], True)
+            self.assertEqual(seen["probe_kind"], "stage")
+            waiting = lead(264)
+            self.assertIs(waiting["available"], False)
+            self.assertEqual(waiting["retry_after"], monitor.STAGE_INTERVAL_SECONDS)
+            elsewhere.assert_not_called()               # the ingest is alive: no second question to APIHUB
+            self.assertEqual(len(reads), 1)             # both leads read the list once
+            now[0] += 6
+            staged([240, 246, 252, 258, 264])
+            self.assertIs(lead(264)["available"], True)
+            # No list, a silent or stuck ingest, or a lead it gave up on: the direct probes decide, as before.
+            for change in (objects.clear, lambda: staged([252], age=400), lambda: staged([252], progress=400),
+                           lambda: staged([252], failed=[276]), lambda: staged([252], complete=True)):
+                now[0] += 6
+                change()
+                elsewhere.reset_mock()
+                self.assertIs(lead(276)["available"], direct["available"])
+                elsewhere.assert_called_once()
+            with mock.patch.dict(os.environ, {"ECMWF_STAGE": "off"}):
+                staged([276])
+                now[0] += 6
+                elsewhere.reset_mock()
+                lead(276)
+                elsewhere.assert_called_once()
 
     def test_prune_keeps_kma_checkpoints_like_ecmwf(self):
         import public_charts_runtime as runtime
