@@ -106,12 +106,29 @@ def winter_rh_cap(cycle):
     return cycle>=WINTER_RH_CAP_CUTOVER
 
 
+# SR snow depth over KMA's display windows (12-22, user), while KMA answers whether that is what its
+# formula means. KMA puts the whole display window's rain (3 h to 84 h, 6 h to 96 h, 12 h after) into the
+# natural-log ratio unchanged and judges T/RH/T850 at the window's end; checked on its ECMWF and KIM
+# images of 2026122100 (12-21). Ours normalised every native step to a 3 h-equivalent intensity.
+# To go back, set KMA_SNOW_WINDOW_END to the first cycle that should use the 3 h-equivalent again
+# (and the same constants in the viewer's meteogram-core.js); cycles in between keep their method.
+KMA_SNOW_WINDOW_CUTOVER = "2026122212"
+KMA_SNOW_WINDOW_END = None
+KMA_SNOW_WINDOW_RENDER_STEP = 1600
+
+
+def kma_snow_window(cycle):
+    return cycle>=KMA_SNOW_WINDOW_CUTOVER and (KMA_SNOW_WINDOW_END is None or cycle<KMA_SNOW_WINDOW_END)
+
+
 def render_version(cycle,model=None,product=None,domain=None):
     base=_layout_render_version(cycle,model,product,domain)
     return (base+(PALETTE_RENDER_STEP if palette_enabled(cycle) else 0)
             +(KMA_STYLE_RENDER_STEP if kma_style(cycle) else 0)
             +(SMOOTHING_RENDER_STEP if model_smoothing(cycle) else 0)
-            +(UKMO_BELOW_GROUND_RENDER_STEP if model=="ukmo" and ukmo_below_ground(cycle) else 0))
+            +(UKMO_BELOW_GROUND_RENDER_STEP if model=="ukmo" and ukmo_below_ground(cycle) else 0)
+            +(KMA_SNOW_WINDOW_RENDER_STEP if kma_snow_window(cycle) and product!="surfce"
+              and winter_composite(cycle,model,product,domain) else 0))
 
 
 def _layout_render_version(cycle,model=None,product=None,domain=None):

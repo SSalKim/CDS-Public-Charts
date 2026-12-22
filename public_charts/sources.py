@@ -89,6 +89,14 @@ def accumulation_hours(model,hour):
     return hour-hours[index-1] if index else None
 
 
+def snow_window_ends(model, upto):
+    """Ends of the display windows whose rain sets one SR snow depth (policy.kma_snow_window)."""
+    hours = forecast_hours(model)
+    if upto not in hours:
+        raise ValueError("SR snow windows end at displayed leads")
+    return [hour for hour in hours if 0 < hour <= upto]
+
+
 def required_fields(model=None, upper_level=None):
     levels = LEVELS if upper_level is None else tuple(level for level in LEVELS if level not in (200, 300) or level == upper_level)
     if upper_level not in (None, 200, 300):

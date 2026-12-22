@@ -11,7 +11,7 @@ import numpy as np
 import metpy.calc as mpcalc
 from metpy.units import units
 
-from .sources import Decoded,HttpCache,Provider,NotReady,SnowfallUnavailable,MODELS,atomic_json,collect_rainfall,native_steps,rainfall_interval
+from .sources import Decoded,HttpCache,Provider,NotReady,SnowfallUnavailable,MODELS,atomic_json,collect_rainfall,native_steps,rainfall_interval,snow_window_ends
 from .diagnostics import interpolate,snow_ratio,surface_snow_possible,wet_bulb_psychrometric
 from .chart_style import precipitation_threshold,SNOW_THRESHOLD
 from . import policy
@@ -342,6 +342,8 @@ def gfs_sampled_snow(extra,hour,interval,latitude,longitude):
 
 
 def snow_checkpoint_name(extra,name):
+    if policy.kma_snow_window(extra.cycle):
+        name="kma-window-v1/"+name
     if extra.model=="aigfs" and policy.aigfs_sea_full(extra.cycle):
         return "aigfs-sea-v3/"+name
     if extra.model=="aigfs" and policy.aigfs_sea_ramp(extra.cycle):
@@ -530,10 +532,29 @@ def snow_step(extra,end,cadence):
             amount=rainfall_interval(current,previous,end,cadence)
             snow=interpolate(Decoded(amount,current.latitude,current.longitude,{}),lat,lon)
     snow_flag=snow>SNOW_THRESHOLD
-    return {"latitude":lat,"longitude":lon,"temperature_2m":t,"relative_humidity_2m":rh,
+    result={"latitude":lat,"longitude":lon,"temperature_2m":t,"relative_humidity_2m":rh,
             "surface_pressure":pressure,"snow_ratio":ratio,"snow_expected":snow_flag.astype(float),
             "snowfall_water_equivalent":snow,"snowfall_depth_diagnostic":depth,
             "snowfall_diagnostic":np.array(float(diagnostic))}
+    if policy.kma_snow_window(extra.cycle):
+        # The depth is settled where a display window ends (window_snow_depth), from these.
+        result.update(interval_rain=rain,temperature_850_c=t850)
+    return result
+
+
+def window_snow_depth(cycle,step,carried,closes):
+    """KMA's SR depth: a display window's whole rain, T/RH/T850 at its end, nothing before that.
+
+    ``carried`` is the rain of the window's earlier native steps, kept in the checkpoint so that a
+    chain resumed inside a window still has it.
+    """
+    rain=step["interval_rain"] if carried is None else carried+step["interval_rain"]
+    zero=np.zeros_like(rain)
+    if not closes:
+        return {"snow_ratio":zero,"snowfall_depth_diagnostic":zero,"snow_window_rain":rain}
+    ratio,depth,_=snow_ratio(rain,step["temperature_2m"]-273.15,step["relative_humidity_2m"],step["temperature_850_c"],
+                             interval_hours=None,cap_humidity=policy.winter_rh_cap(cycle))
+    return {"snow_ratio":ratio,"snowfall_depth_diagnostic":depth,"snow_window_rain":zero}
 
 
 def cached_snow_step(extra,end,cadence):
@@ -561,6 +582,9 @@ def winter_fields(extra,base,hour,interval,*,cumulative=True):
     if extra.tag!=extra.model:
         # APIHUB ECMWF: from 12-21 the base fields (MSLP, rain, 925/850 hPa) are the asia 0.1 deg file's own.
         version+="-asia0p1"
+    windows=set(snow_window_ends(extra.model,hour)) if policy.kma_snow_window(extra.cycle) else None
+    if windows is not None:
+        version+="-kma-window"
     target=extra.root/f"{hour:03}"/(f"winter-{version}.npz" if cumulative else f"winter-window-{version}.npz")
     metadata_path=target.with_suffix(".json")
     if target.exists() and metadata_path.exists():
@@ -570,7 +594,7 @@ def winter_fields(extra,base,hour,interval,*,cumulative=True):
                 cached={key:archive[key] for key in archive.files}
             cached["snow_expected"]=(cached["snowfall_water_equivalent"]>SNOW_THRESHOLD).astype(float)
             return cached,metadata
-    total_snow=total_depth=window_snow=window_depth=None
+    total_snow=total_depth=window_snow=window_depth=window_rain=None
     diagnostic=False
     start=0 if cumulative else max(0,hour-interval)
     steps=native_steps(extra.model,hour)
@@ -580,6 +604,7 @@ def winter_fields(extra,base,hour,interval,*,cumulative=True):
         if previous is not None:
             total_snow=previous["total_snowfall_water_equivalent"].copy()
             total_depth=previous["total_snowfall_depth_diagnostic"].copy()
+            window_rain=previous.get("snow_window_rain")
             diagnostic=bool(previous.get("snowfall_diagnostic",0))
             start=previous_end
             break
@@ -598,6 +623,8 @@ def winter_fields(extra,base,hour,interval,*,cumulative=True):
         current=extra.checkpoint(snow_checkpoint_name(extra,f"snow/{end:03}.npz")) if cumulative else None
         if current is None:
             current=dict(cached_snow_step(extra,end,end-step_start))
+            if windows is not None:
+                current.update(window_snow_depth(extra.cycle,current,window_rain,end in windows))
             snow=current["snowfall_water_equivalent"]
             depth=current["snowfall_depth_diagnostic"]
             if total_snow is None:
@@ -615,6 +642,7 @@ def winter_fields(extra,base,hour,interval,*,cumulative=True):
                     extra.save_checkpoint(snow_checkpoint_name(extra,f"snow/{end:03}.npz"),current)
         total_snow=current["total_snowfall_water_equivalent"]
         total_depth=current["total_snowfall_depth_diagnostic"]
+        window_rain=current.get("snow_window_rain")
         snow=current["snowfall_water_equivalent"]
         depth=current["snowfall_depth_diagnostic"]
         if window_snow is None:
@@ -654,7 +682,9 @@ def winter_fields(extra,base,hour,interval,*,cumulative=True):
                                     if policy.aigfs_sea_rh(extra.cycle) else "")) if extra.model=="aigfs" else
                                  "interval tp x endpoint ptype solid fraction; native sf not disseminated" if diagnostic else
                                  "native accumulated snowfall water equivalent"),
-              "ratio_convention":"KMA 2024 manual p88; natural logarithm; rain normalized to 3h-equivalent intensity; cm=mm*ratio/10",
+              "ratio_convention":"KMA 2024 manual p88; natural logarithm; "
+                                 +("each display window's rain as is (KMA charts)" if windows is not None else "rain normalized to 3h-equivalent intensity")
+                                 +"; cm=mm*ratio/10",
               "depth_caveat":"fresh-snow diagnostic; no melting, compaction, blowing snow or existing snowpack",
               "wet_bulb_method":"MetPy WMO psychrometric vapor pressure inversion",
               "cutoff_convention":"display only; light precipitation remains in interval/cumulative physical totals"}

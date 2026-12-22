@@ -25,15 +25,16 @@ def surface_snow_possible(rain_mm,temperature_c,relative_humidity,*,cap_humidity
 
 
 def snow_ratio(rain_mm,temperature_c,relative_humidity,t850_c,*,interval_hours=3,cap_humidity=False):
-    """Manual p88; natural log and a 3h-equivalent intensity are explicit conventions."""
+    """Manual p88, natural log. ``interval_hours`` normalises the rain to a 3h-equivalent intensity;
+    None puts it in unchanged, as KMA's charts do for each display window (policy.kma_snow_window)."""
     rain=np.asarray(rain_mm,dtype=float)
     temp=np.asarray(temperature_c,dtype=float)
     t850=np.asarray(t850_c,dtype=float)
     possible=surface_snow_possible(rain,temp,relative_humidity,cap_humidity=cap_humidity)&np.isfinite(t850)
     a=np.where(t850>-8,np.where(temp>0,-2.912,-3.688),np.where(temp>0,-3.235,-3.738))
     b=np.where(t850>-8,np.where(temp>0,9.4944,14.914),np.where(temp>0,11.203,20.784))
-    equivalent_3h=rain*3/interval_hours
-    ratio=np.where(possible,np.maximum(a*np.log(np.maximum(equivalent_3h,1e-12))+b,0),0)
+    intensity=rain if interval_hours is None else rain*3/interval_hours
+    ratio=np.where(possible,np.maximum(a*np.log(np.maximum(intensity,1e-12))+b,0),0)
     # Ratio is snow depth / liquid depth in identical units: mm -> cm requires /10.
     depth_cm=rain*ratio/10
     return ratio.astype(np.float32),depth_cm.astype(np.float32),possible
