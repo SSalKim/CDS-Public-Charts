@@ -50,6 +50,10 @@ SLICE_SECONDS = 240
 # 12-19: a collect run stays for its whole budget and looks again for new leads this often when a
 # pass found nothing, instead of exiting and waiting up to 10 minutes for the next dispatch.
 POLL_SECONDS = 60
+# A resident run visits a growing cycle again only this long after publishing it (12-22). Each
+# publication writes about three R2 objects (grid, station pack, index), and sources that post a lead
+# a minute were published 829 times a day, mostly one or two leads at a time.
+PUBLISH_GAP_SECONDS = 180
 # KIM 00/12 UTC with pressure levels (12-21): 187 leads x 18 fields on the 1/12 deg box is ~34 MB, past
 # the old 32 MB. The file holds every lead and field slot whether filled or not, so denser pressure
 # levels do not grow it. The viewer reads one point by Range, so the size does not reach the reader.
@@ -164,6 +168,7 @@ class Collector:
         self.deadline, self.clock = deadline, clock
         self.workers, self.keep_days, self.tie_m = workers, keep_days, tie_m
         self.slice_seconds, self.sliced = slice_seconds, False
+        self.published_at, self.backlog = {}, set()  # (model, cycle) -> clock; cut short with leads left
         self.emit = emit or (lambda event: print(json.dumps(event, ensure_ascii=False), flush=True))
         self.summary = {"published": [], "added_leads": 0, "errors": []}
 
@@ -216,7 +221,10 @@ class Collector:
                     if self.expired():
                         break
                     self.sliced = False
+                    if self.held(model, cycle):
+                        continue
                     self.cycle(index, model, cycle)
+                    (self.backlog.add if self.sliced else self.backlog.discard)((model, cycle))
                     if self.dirty:
                         self.save(index)
                     if self.sliced:
@@ -224,6 +232,14 @@ class Collector:
                 pending = again
             if self.expired():
                 break
+
+    def held(self, model, cycle):
+        """True while a cycle this resident run just published gathers more leads: they are fetched and
+        published together on the first visit after the gap. A single pass, a cycle cut short by its time
+        slice (a backlog) and a new run never wait."""
+        last = self.published_at.get((model, cycle))
+        return (self.poll_seconds is not None and last is not None and (model, cycle) not in self.backlog
+                and self.clock() - last < PUBLISH_GAP_SECONDS)
 
     def save(self, index):
         """Write the index, then delete the objects it no longer names (never the other way round,
@@ -489,6 +505,7 @@ class Collector:
                 record[name] = grid.meta[name]
         cycles[grid.cycle] = record
         self.dirty = True
+        self.published_at[(grid.model, grid.cycle)] = self.clock()
         self.grids = {key: value for key, value in self.grids.items() if value is not grid}
         self.grids[keys["grid"]] = grid
         self.summary["published"].append({"model": grid.model, "cycle": grid.cycle, "filled": len(filled),

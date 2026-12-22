@@ -678,9 +678,26 @@ class CollectorTest(unittest.TestCase):
         index = job.run(["gfs"])
         self.assertEqual(index["models"]["gfs"]["cycles"]["2026121300"]["last_lead"], 23)
         # Saved after every cycle that published (older gfs cycles grow too), then once at the end.
-        self.assertEqual([value for i, value in enumerate(saved) if i == 0 or saved[i - 1] != value], [5, 11, 17, 23])
-        # A pass that adds leads goes again at once; an empty one sleeps; the fourth sleep would cross 200 s.
-        self.assertEqual(job.summary["passes"], 8)
+        self.assertEqual([value for i, value in enumerate(saved) if i == 0 or saved[i - 1] != value], [5, 23])
+        # A published cycle is left alone for PUBLISH_GAP_SECONDS: three sleeps of 60 s, then everything
+        # that arrived meanwhile goes out at once; the next sleep would cross 200 s.
+        self.assertEqual(job.summary["passes"], 6)
+
+    def test_a_cut_short_cycle_and_a_single_pass_do_not_wait_for_the_publish_gap(self):
+        clock = [0.0]
+        job = collector.Collector(self.storage, source_factory=lambda model: FakeSource(model, 5), now=self.now,
+                                  emit=self.events.append, clock=lambda: clock[0], poll_seconds=60)
+        job.published_at[("gfs", "2026121300")] = 0.0
+        clock[0] = collector.PUBLISH_GAP_SECONDS - 1.0
+        self.assertTrue(job.held("gfs", "2026121300"))
+        self.assertFalse(job.held("gfs", "2026121218"))
+        job.backlog.add(("gfs", "2026121300"))
+        self.assertFalse(job.held("gfs", "2026121300"))
+        job.backlog.clear()
+        clock[0] = float(collector.PUBLISH_GAP_SECONDS)
+        self.assertFalse(job.held("gfs", "2026121300"))
+        clock[0], job.poll_seconds = 0.0, None
+        self.assertFalse(job.held("gfs", "2026121300"))
 
     def test_the_index_is_saved_when_a_pass_raises_and_old_grids_go_after_it(self):
         self.run_once(9)
