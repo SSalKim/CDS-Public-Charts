@@ -6,6 +6,7 @@
   python public_charts_meteogram.py ecmwf-ingest [--minutes 55]    (needs KMA_APIHUB_AUTH_KEY; stages APIHUB ECMWF files on R2)
   python public_charts_meteogram.py probe-kma-ecmwf                 (needs KMA_APIHUB_AUTH_KEY; prints only)
   python public_charts_meteogram.py probe-kma-kim                   (needs KMA_APIHUB_AUTH_KEY; prints only)
+  python public_charts_meteogram.py probe-weathernext               (needs GCP_SA_KEY, GCP_PROJECT_ID; prints only)
   python public_charts_meteogram.py watch-kma-ecmwf --minutes 200   (needs KMA_APIHUB_AUTH_KEY; times arrivals of today's 00/12Z run)
 
 Without --dry-run objects go to the R2 bucket named by PUBLIC_CHARTS_R2_* (the chart bucket);
@@ -89,6 +90,14 @@ def run_probe(args, storage):
     return 0
 
 
+def run_weathernext_probe():
+    from public_charts.meteogram import weathernext_probe
+    key = (os.environ.get("GCP_SA_KEY") or "").strip()
+    if not key:
+        raise SystemExit("GCP_SA_KEY is not set")
+    return 0 if weathernext_probe.probe(key, (os.environ.get("GCP_PROJECT_ID") or "").strip(), emit) else 1
+
+
 def run_watch(args):
     key = (os.environ.get("KMA_APIHUB_AUTH_KEY") or "").strip()
     if not key:
@@ -135,7 +144,7 @@ def run_dem(args, storage):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("command", choices=("collect", "stations", "dem", "probe-kma-ecmwf", "probe-kma-kim", "watch-kma-ecmwf", "ecmwf-ingest"))
+    parser.add_argument("command", choices=("collect", "stations", "dem", "probe-kma-ecmwf", "probe-kma-kim", "watch-kma-ecmwf", "ecmwf-ingest", "probe-weathernext"))
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--out", default="meteogram-out")
     parser.add_argument("--work", default=os.environ.get("RUNNER_TEMP", "/tmp") + "/meteogram-work")
@@ -148,6 +157,8 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.command.startswith("probe-kma-"):
         return run_probe(args, None)
+    if args.command == "probe-weathernext":
+        return run_weathernext_probe()
     if args.command == "watch-kma-ecmwf":
         return run_watch(args)
     storage = storage_for(args)

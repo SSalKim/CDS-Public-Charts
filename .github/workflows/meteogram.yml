@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       command:
-        description: collect = new model leads; stations = side-panel station list; dem = elevation file; probe-kma-ecmwf / probe-kma-kim = log APIHUB answers only; watch-kma-ecmwf = time arrivals of the current 00/12Z run (minutes = how long)
+        description: collect = new model leads; stations = side-panel station list; dem = elevation file; probe-kma-ecmwf / probe-kma-kim = log APIHUB answers only; probe-weathernext = log the WeatherNext 3 buckets only; watch-kma-ecmwf = time arrivals of the current 00/12Z run (minutes = how long)
         type: choice
-        options: [collect, stations, dem, probe-kma-ecmwf, probe-kma-kim, watch-kma-ecmwf]
+        options: [collect, stations, dem, probe-kma-ecmwf, probe-kma-kim, watch-kma-ecmwf, probe-weathernext]
         default: collect
       dry_run:
         description: Write to a run artifact instead of R2
@@ -24,7 +24,8 @@ permissions:
   contents: read
 concurrency:
   # One writer of meteogram/index.json at a time; a queued dispatch waits instead of cancelling.
-  group: cds-meteogram
+  # The WeatherNext probe writes nothing, so it does not take a place in that queue.
+  group: ${{ inputs.command == 'probe-weathernext' && 'cds-weathernext-probe' || 'cds-meteogram' }}
   cancel-in-progress: false
 jobs:
   meteogram:
@@ -66,6 +67,9 @@ jobs:
           else
             python -m pip install $(grep -E '^(numpy|requests|eccodes|h5py)==' requirements-public-charts.txt)
           fi
+          if [[ '${{ inputs.command }}' == probe-weathernext ]]; then
+            python -m pip install google-auth==2.63.7 zarr==3.4.2
+          fi
           if [[ '${{ inputs.command }}' == dem ]]; then
             python -m pip install tifffile==2026.12.12 imagecodecs==2026.11.11
           fi
@@ -78,6 +82,8 @@ jobs:
           PUBLIC_CHARTS_R2_BUCKET: ${{ secrets.PUBLIC_CHARTS_R2_BUCKET }}
           KMA_APIHUB_AUTH_KEY: ${{ (inputs.command == 'stations' || startsWith(inputs.command, 'probe-kma-') || inputs.command == 'watch-kma-ecmwf' || (inputs.command == 'collect' && (contains(inputs.models, 'kim') || contains(inputs.models, 'ecmwf')))) && secrets.KMA_APIHUB_AUTH_KEY || '' }}
           KMA_APIHUB_AUTH_KEY_2: ${{ secrets.KMA_APIHUB_AUTH_KEY_2 }}
+          GCP_SA_KEY: ${{ inputs.command == 'probe-weathernext' && secrets.GCP_SA_KEY || '' }}
+          GCP_PROJECT_ID: ${{ inputs.command == 'probe-weathernext' && secrets.GCP_PROJECT_ID || '' }}
           COMMAND: ${{ inputs.command }}
           MODELS: ${{ inputs.models }}
           MINUTES: ${{ inputs.minutes }}
