@@ -3,6 +3,7 @@ import json
 import unittest
 from urllib.parse import unquote
 
+from public_charts import gcs
 from public_charts.meteogram import weathernext_probe as wn
 
 NOW = datetime(2026, 12, 23, tzinfo=timezone.utc)
@@ -30,8 +31,8 @@ class Google:
                                                                            "codecs": [{"name": "zstd"}]}}]}
         self.root = json.dumps({"consolidated_metadata": {"metadata": {"temperature_2m_mean": array}}}).encode()
 
-    def get(self, url, params, headers=None, timeout=None):
-        bucket, path = url[len(wn.API):].split("/o", 1)
+    def get(self, url, params, timeout=None):
+        bucket, path = url[len(gcs.API):].split("/o", 1)
         self.calls.append((bucket, unquote(path), params))
         if bucket in self.deny:
             return Response(403, json.dumps({"error": {"message": INFO["client_email"] + " has no access"}}).encode())

@@ -13,10 +13,10 @@ from datetime import datetime, timedelta, timezone
 import json
 import re
 import time
-from urllib.parse import quote
 
-API = "https://storage.googleapis.com/storage/v1/b/"
-SCOPE = "https://www.googleapis.com/auth/devstorage.read_only"
+from .. import gcs
+from ..gcs import Bucket, GcsError
+
 STORES = (("statistics", "weathernext3_statistics_spatial", "weathernext_3_0_0_statistics/zarr/2026_to_present/", False),
           ("members", "weathernext3_spatial", "weathernext_3_0_0/zarr/2026_to_present/", True))
 RUN = re.compile(r"(\d{8})_(\d{2})hr")
@@ -25,66 +25,6 @@ METADATA_MAX = 30_000_000
 READ_MAX = {False: 80_000_000, True: 40_000_000}
 SAMPLE = ("temperature_2m_mean", "total_precipitation_1hr_mean", "mean_sea_level_pressure_mean",
           "station_head_temperature_2m_mean", "temperature_2m", "temperature", "geopotential", "u_component_of_wind")
-TIMEOUT = (15, 120)
-
-
-class ProbeError(RuntimeError):
-    pass
-
-
-def scrubber(info, project):
-    secrets = sorted({value for value in (project, info.get("project_id"), info.get("client_email"),
-                                          info.get("client_id"), info.get("private_key_id")) if value},
-                     key=len, reverse=True)
-
-    def scrub(text):
-        for secret in secrets:
-            text = text.replace(secret, "***")
-        return re.sub(r"[\w.+-]+@[\w.-]+", "***", text)
-    return scrub
-
-
-class Bucket:
-    def __init__(self, session, name, project, scrub):
-        self.session, self.name, self.project, self.scrub = session, name, project, scrub
-
-    def get(self, path, params=None, headers=None):
-        params = {**(params or {}), **({"userProject": self.project} if self.project else {})}
-        try:
-            response = self.session.get(API + self.name + "/o" + path, params=params, headers=headers, timeout=TIMEOUT)
-        except Exception as error:
-            raise ProbeError(type(error).__name__) from None  # its text may hold the URL
-        if response.status_code not in (200, 206):
-            try:
-                message = response.json()["error"]["message"]
-            except Exception:
-                message = response.text
-            raise ProbeError(f"HTTP {response.status_code}: {self.scrub(message)[:400]}")
-        return response
-
-    def list(self, prefix, delimiter="/", limit=20000):
-        """(sub-prefixes, [(name, bytes, updated)]) under a prefix."""
-        prefixes, items, token = [], [], None
-        while True:
-            params = {"prefix": prefix, "maxResults": 1000,
-                      "fields": "nextPageToken,prefixes,items(name,size,updated)"}
-            if delimiter:
-                params["delimiter"] = delimiter
-            if token:
-                params["pageToken"] = token
-            page = self.get("", params).json()
-            prefixes += page.get("prefixes", [])
-            items += [(item["name"], int(item["size"]), item["updated"]) for item in page.get("items", [])
-                      if not item["name"].endswith("/")]  # folder markers
-            token = page.get("nextPageToken")
-            if not token or len(items) + len(prefixes) >= limit:
-                return prefixes, items
-
-    def read(self, name, cap):
-        size = int(self.get("/" + quote(name, safe=""), {"fields": "size"}).json()["size"])
-        if size > cap:
-            raise ProbeError(f"{size} bytes is over the {cap} byte cap")
-        return self.get("/" + quote(name, safe=""), {"alt": "media"}).content
 
 
 def run_time(prefix):
@@ -114,7 +54,7 @@ def arrays(bucket, root, emit):
         for prefix in bucket.list(root)[0]:
             try:
                 found[prefix[len(root):].rstrip("/")] = json.loads(bucket.read(prefix + "zarr.json", METADATA_MAX))
-            except ProbeError as error:
+            except GcsError as error:
                 emit({"event": "weathernext_array_failed", "array": prefix[len(root):], "error": str(error)})
     return {name: value for name, value in found.items() if value.get("node_type") == "array"}
 
@@ -123,7 +63,7 @@ def decode_chunk(bucket, root, name, meta, cap):
     """Mean, min and max of the first stored chunk of an array (a whole object, at most ``cap`` bytes)."""
     objects = sorted((item for item in bucket.list(f"{root}{name}/c/", None, 1)[1]), key=lambda item: item[0])
     if not objects:
-        raise ProbeError("no chunk objects")
+        raise GcsError("no chunk objects")
     first = objects[0][0]
     started = time.monotonic()
     body = bucket.read(first, cap)
@@ -154,7 +94,7 @@ def billed_project(session, name, project, info, scrub, emit):
     own = info.get("project_id")
     try:
         Bucket(session, name, project, scrub).list("", limit=1)
-    except ProbeError as error:
+    except GcsError as error:
         emit({"event": "weathernext_project", "secret_is_key_project": project == own, "error": str(error),
               "looks_like_id": bool(re.fullmatch(r"[a-z][a-z0-9-]{4,28}[a-z0-9]", project))})
         if own and project != own and "project" in str(error):
@@ -204,24 +144,16 @@ def probe_store(bucket, label, base, paid, emit, now, sample):
                   **decode_chunk(bucket, root, name, old[name], READ_MAX[paid])})
         except Exception as error:
             emit({"event": "weathernext_read_failed", "store": label, "array": name,
-                  "error": str(error) if isinstance(error, ProbeError) else type(error).__name__})
+                  "error": str(error) if isinstance(error, GcsError) else type(error).__name__})
 
 
 def probe(key_text, project, emit, *, now=None, session_for=None,
           sample=SAMPLE):
     """Returns the number of stores that could be read."""
-    try:
-        info = json.loads(key_text)
-    except ValueError:
-        raise SystemExit("GCP_SA_KEY is not a JSON key") from None
-    scrub = scrubber(info, project)
-    if session_for is None:
-        def session_for(info):
-            from google.auth.transport.requests import AuthorizedSession
-            from google.oauth2 import service_account
-            return AuthorizedSession(service_account.Credentials.from_service_account_info(info, scopes=[SCOPE]))
+    info = gcs.key_info(key_text)
+    scrub = gcs.scrubber(info, project)
     readable = 0
-    session = session_for(info)
+    session = (session_for or gcs.session)(info)
     for label, name, base, paid in STORES:
         if paid and not project:
             emit({"event": "weathernext_skipped", "store": label, "error": "GCP_PROJECT_ID is not set"})
@@ -232,6 +164,6 @@ def probe(key_text, project, emit, *, now=None, session_for=None,
             probe_store(Bucket(session, name, project if paid else None, scrub), label, base, paid, emit,
                         now or datetime.now(timezone.utc), sample)
             readable += 1
-        except ProbeError as error:
+        except GcsError as error:
             emit({"event": "weathernext_failed", "store": label, "error": str(error)})
     return readable

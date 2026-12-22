@@ -75,8 +75,10 @@ MANIFEST_INDEX = "manifest/index.json"
 MANIFEST_RUN = Kind("manifest/runs/{model}/{cycle}.{rev}.json", model=MODEL, cycle=CYCLE, rev=Field(r"[a-f0-9]{16}"))
 CHART_IMAGE = Kind("charts/{model}/{cycle}/{name}", model=MODEL, cycle=CYCLE, name=Field(r"[a-z0-9_]+\.webp"))
 STATE = Kind("state/{name}.gz", name=Field(r"state\.json|manifest\.json"))
-# Forecasts that may not be public before their time (verify/openmeteo.py). Private bucket only.
+# Forecasts that may not be public before their time (verify/openmeteo.py, meteogram/weathernext.py).
+# Private bucket only: the station pack, and the Korea-box grid in the format of METEOGRAM_GRID.
 STATE_GUEST_FORECAST = Kind("state/verify/{model}/{cycle}.json.gz", model=MODEL, cycle=CYCLE)
+STATE_GUEST_GRID = Kind("state/meteogram/{model}/{cycle}.bin", model=MODEL, cycle=CYCLE)
 
 # Small status files the viewer and the Worker poll.
 STATUS_RELEASES = "status/releases.json"

@@ -6,7 +6,7 @@ on:
       command:
         description: collect = new model leads; stations = side-panel station list; dem = elevation file; probe-kma-ecmwf / probe-kma-kim = log APIHUB answers only; probe-weathernext = log the WeatherNext 3 buckets only; watch-kma-ecmwf = time arrivals of the current 00/12Z run (minutes = how long)
         type: choice
-        options: [collect, stations, dem, probe-kma-ecmwf, probe-kma-kim, watch-kma-ecmwf, probe-weathernext]
+        options: [collect, stations, dem, probe-kma-ecmwf, probe-kma-kim, watch-kma-ecmwf, probe-weathernext, weathernext, weathernext-heads]
         default: collect
       dry_run:
         description: Write to a run artifact instead of R2
@@ -25,12 +25,12 @@ permissions:
 concurrency:
   # One writer of meteogram/index.json at a time; a queued dispatch waits instead of cancelling.
   # The WeatherNext probe writes nothing, so it does not take a place in that queue.
-  group: ${{ inputs.command == 'probe-weathernext' && 'cds-weathernext-probe' || 'cds-meteogram' }}
+  group: ${{ contains(inputs.command, 'weathernext') && 'cds-weathernext' || 'cds-meteogram' }}
   cancel-in-progress: false
 jobs:
   meteogram:
     runs-on: ubuntu-24.04
-    timeout-minutes: ${{ inputs.command == 'watch-kma-ecmwf' && 300 || 35 }}
+    timeout-minutes: ${{ inputs.command == 'watch-kma-ecmwf' && 300 || inputs.command == 'weathernext' && 90 || 35 }}
     env:
       PYTHONUTF8: '1'
       OPENBLAS_NUM_THREADS: '1'
@@ -48,6 +48,7 @@ jobs:
           sparse-checkout: |
             /public_charts/
             /public_charts_meteogram.py
+            /public_charts_verify.py
             /requirements-public-charts.txt
             /requirements-icon-charts.txt
       - uses: actions/setup-python@v5
@@ -67,8 +68,8 @@ jobs:
           else
             python -m pip install $(grep -E '^(numpy|requests|eccodes|h5py)==' requirements-public-charts.txt)
           fi
-          if [[ '${{ inputs.command }}' == probe-weathernext ]]; then
-            python -m pip install google-auth==2.63.7 zarr==3.4.2
+          if [[ '${{ inputs.command }}' == *weathernext* ]]; then
+            python -m pip install google-auth==2.63.7 zstandard==0.26.0 zarr==3.4.2
           fi
           if [[ '${{ inputs.command }}' == dem ]]; then
             python -m pip install tifffile==2026.12.12 imagecodecs==2026.11.11
@@ -80,10 +81,14 @@ jobs:
           PUBLIC_CHARTS_R2_ACCESS_KEY_ID: ${{ secrets.PUBLIC_CHARTS_R2_ACCESS_KEY_ID }}
           PUBLIC_CHARTS_R2_SECRET_ACCESS_KEY: ${{ secrets.PUBLIC_CHARTS_R2_SECRET_ACCESS_KEY }}
           PUBLIC_CHARTS_R2_BUCKET: ${{ secrets.PUBLIC_CHARTS_R2_BUCKET }}
+          # Private bucket (WeatherNext forecasts only).
+          PUBLIC_CHARTS_R2_STATE_ACCESS_KEY_ID: ${{ inputs.command == 'weathernext' && secrets.PUBLIC_CHARTS_R2_STATE_ACCESS_KEY_ID || '' }}
+          PUBLIC_CHARTS_R2_STATE_SECRET_ACCESS_KEY: ${{ inputs.command == 'weathernext' && secrets.PUBLIC_CHARTS_R2_STATE_SECRET_ACCESS_KEY || '' }}
+          PUBLIC_CHARTS_R2_STATE_BUCKET: ${{ inputs.command == 'weathernext' && secrets.PUBLIC_CHARTS_R2_STATE_BUCKET || '' }}
           KMA_APIHUB_AUTH_KEY: ${{ (inputs.command == 'stations' || startsWith(inputs.command, 'probe-kma-') || inputs.command == 'watch-kma-ecmwf' || (inputs.command == 'collect' && (contains(inputs.models, 'kim') || contains(inputs.models, 'ecmwf')))) && secrets.KMA_APIHUB_AUTH_KEY || '' }}
           KMA_APIHUB_AUTH_KEY_2: ${{ secrets.KMA_APIHUB_AUTH_KEY_2 }}
-          GCP_SA_KEY: ${{ inputs.command == 'probe-weathernext' && secrets.GCP_SA_KEY || '' }}
-          GCP_PROJECT_ID: ${{ inputs.command == 'probe-weathernext' && secrets.GCP_PROJECT_ID || '' }}
+          GCP_SA_KEY: ${{ contains(inputs.command, 'weathernext') && secrets.GCP_SA_KEY || '' }}
+          GCP_PROJECT_ID: ${{ contains(inputs.command, 'weathernext') && secrets.GCP_PROJECT_ID || '' }}
           COMMAND: ${{ inputs.command }}
           MODELS: ${{ inputs.models }}
           MINUTES: ${{ inputs.minutes }}

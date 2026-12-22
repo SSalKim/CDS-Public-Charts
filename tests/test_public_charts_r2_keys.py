@@ -283,6 +283,7 @@ class RegistryTests(unittest.TestCase):
         "state/manifest.json.gz": r2_keys.STATE("manifest.json"),
         "verify/stations-weathernext.json": r2_keys.VERIFY_STATIONS_WITH("weathernext"),
         "state/verify/weathernext/2026122200.json.gz": r2_keys.STATE_GUEST_FORECAST("weathernext", "2026122200"),
+        "state/meteogram/weathernext/2026122200.bin": r2_keys.STATE_GUEST_GRID("weathernext", "2026122200"),
         "status/releases.json": r2_keys.STATUS_RELEASES,
         "status/coordinator.json": r2_keys.STATUS_COORDINATOR,
         "status/schedule.json": r2_keys.STATUS_SCHEDULE,
