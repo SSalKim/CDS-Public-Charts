@@ -75,6 +75,8 @@ MANIFEST_INDEX = "manifest/index.json"
 MANIFEST_RUN = Kind("manifest/runs/{model}/{cycle}.{rev}.json", model=MODEL, cycle=CYCLE, rev=Field(r"[a-f0-9]{16}"))
 CHART_IMAGE = Kind("charts/{model}/{cycle}/{name}", model=MODEL, cycle=CYCLE, name=Field(r"[a-z0-9_]+\.webp"))
 STATE = Kind("state/{name}.gz", name=Field(r"state\.json|manifest\.json"))
+# Forecasts that may not be public before their time (verify/openmeteo.py). Private bucket only.
+STATE_GUEST_FORECAST = Kind("state/verify/{model}/{cycle}.json.gz", model=MODEL, cycle=CYCLE)
 
 # Small status files the viewer and the Worker poll.
 STATUS_RELEASES = "status/releases.json"
@@ -93,6 +95,7 @@ METEOGRAM_PACK = Kind("meteogram/station/{model}/{cycle}.{rev}.json", model=MODE
 VERIFY_INDEX = "verify/index.json"
 VERIFY_SUMMARY = "verify/summary.json"
 VERIFY_STATIONS = "verify/stations.json"
+VERIFY_STATIONS_WITH = Kind("verify/stations-{model}.json", model=MODEL)   # the same with a guest among the models
 VERIFY_OBS = Kind("verify/obs/{kind}/{day}.json.gz", kind=Field(r"asos|sonde|tastat"), day=DAY)
 VERIFY_FORECAST = Kind("verify/forecast/{day}.json.gz", day=DAY)
 VERIFY_DAILY = Kind("verify/daily/{day}.json.gz", day=DAY)

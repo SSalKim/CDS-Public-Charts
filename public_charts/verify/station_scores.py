@@ -16,12 +16,15 @@ temperature elements are scored both ways: ``t2m``/``extremes`` as the grid give
 - ``near`` marks the models that cannot be told from the best one: the difference is below the element's
   ``floor`` or inside the 95 % range of a delete-one-block jackknife. Neighbouring init dates verify
   against the same weather, so a block is ``BLOCK_DAYS`` init dates, not one case.
+- With a ``guest`` (``scores.GUESTS``, 12-22, user) it is one more model of every group, so only init dates that
+  it has count. That goes to a file of its own, which the guidance reads only where the guest is turned on; the
+  file above is the same with and without it.
 """
 from datetime import datetime, timedelta, timezone
 
 import numpy as np
 
-from . import archive, scores
+from . import archive, openmeteo, scores
 
 FORMAT = 1
 WINDOW_DAYS = 30
@@ -42,8 +45,15 @@ SCORED = {**{name: name for name in ELEMENTS}, **{name + CORRECTED: name for nam
 T975 = (12.71, 4.30, 3.18, 2.78, 2.57, 2.45, 2.36, 2.31, 2.26, 2.23)
 
 
-def group_models(high):
-    return [model for model in MODELS if scores.MODEL_MAX_LEAD[model] >= high]
+def group_models(high, guest=None):
+    return [model for model in MODELS if scores.MODEL_MAX_LEAD[model] >= high] + ([guest] if guest else [])
+
+
+def with_guest(record, guest, packs):
+    """``record`` with the guest's station forecasts beside the others. ``packs``: {hour: station pack}."""
+    cycles = {hour: {**models, guest: archive.model_record(record["date"] + hour, packs[hour], record["stations"])}
+              if hour in packs else models for hour, models in record["cycles"].items()}
+    return {**record, "cycles": cycles}
 
 
 class Observations:
@@ -103,16 +113,18 @@ def _shift(record, hour, models, elevations):
     return np.nan_to_num((terrain - elevations) * scores.LAPSE_RATE)
 
 
-def day_sums(record, low, high, observed, elevations):
+def day_sums(record, low, high, observed, elevations, guest=None):
     """{scored element: [model, station, sums]} of one init date, or None while it is not fully verified.
 
     Sums are [cases, sum |e|, sum e], for rain [hits, false alarms, misses, sum e]; ``rain_times`` holds
     the observed rain periods {station: {time}}."""
-    models = group_models(high)
+    models = group_models(high, guest)
     start = datetime.strptime(record["date"], "%Y%m%d").replace(tzinfo=timezone.utc)
     if any(model not in (record["cycles"].get(hour) or {}) for hour in scores.CYCLES for model in models):
         return None
-    if observed.last is None or observed.last < start + timedelta(hours=12 + high):
+    # A guest's values may be used only some time after their valid time.
+    settled = start + timedelta(hours=12 + high) + (openmeteo.PUBLIC_AFTER if guest else timedelta(0))
+    if observed.last is None or observed.last < settled:
         return None
     stations = len(record["stations"])
     result = {name: np.zeros((len(models), stations, 4 if name == "rain" else 3)) for name in SCORED}
@@ -199,10 +211,10 @@ def ready_date(eligible, high):
     return (final + archive.KST + timedelta(hours=12)).strftime("%Y%m%d")  # the run after its obs
 
 
-def build(records, observed, stations, *, generated_at):
+def build(records, observed, stations, *, generated_at, guest=None):
     """``records``: archive records of the window, oldest first; ``stations``: [{id, stn, elevation_m}] in the order
     of ``observed``. Stations the records do not hold are left out."""
-    models_of = {name: group_models(high) for name, _, high in GROUPS}
+    models_of = {name: group_models(high, guest) for name, _, high in GROUPS}
     elevations = np.array([np.nan if station.get("elevation_m") is None else station["elevation_m"]
                            for station in stations], dtype=float)
     out = {"format": FORMAT, "updated_at": generated_at, "window_days": WINDOW_DAYS, "min_days": MIN_DAYS,
@@ -213,7 +225,7 @@ def build(records, observed, stations, *, generated_at):
             if all(model in (record["cycles"].get(hour) or {}) for hour in scores.CYCLES for model in models):
                 eligible.append(record["date"])
             aligned = align(record, stations)
-            sums = day_sums(aligned, low, high, observed, elevations)
+            sums = day_sums(aligned, low, high, observed, elevations, guest)
             if sums is not None:
                 days.append((record["date"], sums))
         ready = len(days) >= MIN_DAYS

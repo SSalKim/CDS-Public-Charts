@@ -15,15 +15,17 @@ from .. import r2_keys, r2_refusals, sources as base
 from ..meteogram import collector as mg
 from ..r2 import R2Error
 from ..meteogram.sources import FIRST_FILE_DELAY_HOURS, MODELS as SURFACE_MODELS
-from . import archive, obs, scores, station_scores, upper
+from . import archive, obs, openmeteo, scores, station_scores, upper
 
 INDEX_KEY = r2_keys.VERIFY_INDEX
 SUMMARY_KEY = r2_keys.VERIFY_SUMMARY
 STATIONS_KEY = r2_keys.VERIFY_STATIONS
+stations_with_key = r2_keys.VERIFY_STATIONS_WITH   # (guest)
 day_key = r2_keys.VERIFY_OBS       # (kind, day)
 daily_key = r2_keys.VERIFY_DAILY   # (day)
 forecast_key = r2_keys.VERIFY_FORECAST   # (day)
 upper_key = r2_keys.VERIFY_UPPER   # (model, cycle, rev)
+guest_key = r2_keys.STATE_GUEST_FORECAST   # (model, cycle); private bucket
 KEEP_UPPER_DAYS = 14
 UPPER_LOOKBACK_HOURS = 36
 OBS_RECENT_DAYS = 2
@@ -68,6 +70,19 @@ class ReadThroughStorage:
         self.local.delete(key)
 
 
+class ReadOnlyStorage:
+    """A dry run's view of the private bucket: reads it, writes nothing anywhere."""
+
+    def __init__(self, remote):
+        self.remote = remote
+
+    def get(self, key):
+        return self.remote.get(key)
+
+    def put(self, key, body, *, cache_control, content_type):
+        pass
+
+
 def put_gz(storage, key, value, cache_control=FRESH):
     body = gzip.compress(obs.dumps(value).encode("utf-8"), compresslevel=6, mtime=0)
     storage.put(key, body, cache_control=cache_control, content_type="application/gzip")
@@ -81,8 +96,10 @@ def get_gz(storage, key):
 
 class Verifier:
     def __init__(self, storage, *, session=None, auth_key="", work="/tmp/verify-work", now=None, deadline=None,
-                 clock=time.monotonic, emit=None, upper_factory=None, max_dz=scores.MAX_DZ_M):
+                 clock=time.monotonic, emit=None, upper_factory=None, max_dz=scores.MAX_DZ_M, private=None):
+        """``private``: storage without a public address, for the guests' forecasts (None: they are not kept)."""
         self.storage, self.session, self.auth_key = storage, session, auth_key
+        self.private = private
         self.work = Path(work)
         self.now = now or datetime.now(timezone.utc)
         self.deadline, self.clock = deadline, clock
@@ -118,6 +135,11 @@ class Verifier:
                 self.fetch_ta_stats(index)
             except Exception as error:  # the daily statistics must never cost the hourly ASOS index
                 self.failed("obs", error, kind="tastat")
+        if "guests" in steps and not self.expired():
+            try:
+                self.fetch_guests(index)
+            except Exception as error:  # a guest must never cost the others anything
+                self.failed("guests", error)
         if "upper" in steps:
             deadline = self.deadline
             if deadline is not None:
@@ -144,6 +166,46 @@ class Verifier:
         record = {"step": step, **where, "error": type(error).__name__, "detail": str(error)[:200]}
         self.summary["errors"].append(record)
         self.emit({"event": "verify_failed", **record})
+
+    # --- guests ------------------------------------------------------------------------------
+    def fetch_guests(self, index):
+        """WeatherNext 3's newest 00/12 UTC run, once. ``index["guests"]`` lists the stored cycles, no values.
+        A dry run reads whichever run is the newest, to check the API and the private bucket."""
+        if self.session is None:
+            return
+        start, available = openmeteo.latest_run(self.session)
+        cycle, known = start.strftime("%Y%m%d%H"), index.setdefault("guests", {}).setdefault(openmeteo.MODEL, {})
+        dry = isinstance(self.private, ReadOnlyStorage)
+        if not dry and (cycle[8:] not in openmeteo.CYCLES or cycle in known or self.now < available + openmeteo.SETTLED):
+            return
+        if self.private is not None and (pack := get_gz(self.private, guest_key(openmeteo.MODEL, cycle))):
+            # Stored by a run that ended before it wrote the index.
+            known[cycle] = {"stations": len(pack["stations"]), "fetched_at": self.now.isoformat(timespec="seconds")}
+            return
+        stations = self.stations()
+        if not stations:
+            return
+        pack = openmeteo.fetch(self.session, stations, start)
+        event = {"event": "verify_guest", "model": openmeteo.MODEL, "cycle": cycle, "stations": len(pack["stations"]),
+                 "leads": len(pack["leads"]), "stored": self.private is not None and not dry}
+        if self.private is not None:
+            put_gz(self.private, guest_key(openmeteo.MODEL, cycle), pack, "private, no-store")
+            known[cycle] = {"stations": len(pack["stations"]), "fetched_at": self.now.isoformat(timespec="seconds")}
+        self.emit(event)
+
+    def guest_packs(self, index, day):
+        packs = {}
+        for model, cycles in index.get("guests", {}).items():
+            for hour in scores.CYCLES:
+                if self.private is not None and day + hour in cycles:
+                    try:
+                        pack = get_gz(self.private, guest_key(model, day + hour))
+                    except Exception as error:
+                        self.failed("guests", error, day=day)
+                        continue
+                    if pack:
+                        packs[model, day + hour] = pack
+        return packs
 
     # --- upper-air packs ---------------------------------------------------------------------
     def http_upper(self, model):
@@ -388,8 +450,9 @@ class Verifier:
                     continue
                 self.archive(index, day, packs, stations)
                 sums = scores.Sums()
-                scores.surface_scores(sums, packs, stations, obs.asos_lookup(self.obs_files(index, "asos", obs_days)),
-                                      max_dz=self.max_dz)
+                guests = self.guest_packs(index, day) if packs else {}
+                scores.surface_scores(sums, {**packs, **guests}, stations,
+                                      obs.asos_lookup(self.obs_files(index, "asos", obs_days)), max_dz=self.max_dz, now=self.now)
                 scores.upper_scores(sums, uppers, obs.sonde_lookup(self.obs_files(index, "sonde", obs_days)), positions)
             except Exception as error:
                 self.failed("score", error, day=day)
@@ -429,6 +492,11 @@ class Verifier:
             days.append({**scores.summarize_day(record, groups), "models": record.get("models", []),
                          "final": index["daily"][day].get("final", False),
                          "missing": sorted(set(groups["surface"]) - set(present["surface"]))})
+            with_guests = {guest: scores.summarize_day(sums, {"surface": [*groups["surface"], guest], "upper": []})
+                           for guest, sums in record.get("guests", {}).items()}
+            if with_guests:
+                days[-1]["guests"] = {guest: {name: found[name] for name in ("sums", "contingency", "ranked")}
+                                      for guest, found in with_guests.items()}
             if age <= LEAD_WINDOW_DAYS:
                 recent.append(record)
         summary = {"format": 1, "updated_at": self.now.isoformat(timespec="seconds"),
@@ -441,6 +509,13 @@ class Verifier:
                    "days": days,
                    "leads": {"days": LEAD_WINDOW_DAYS, "sums": scores.lead_sums(recent),
                              "contingency": scores.lead_sums(recent, table=True)}}
+        # The guests' forecasts wait in private storage; from the first collected cycle on, the page names them.
+        for guest, cycles in index.get("guests", {}).items():
+            own = [record["guests"][guest] for record in recent if guest in record.get("guests", {})]
+            if cycles:
+                summary.setdefault("guests", {})[guest] = {
+                    "from": min(cycles)[:8], "attribution": openmeteo.ATTRIBUTION, "elevation_corrected": False,
+                    "leads": {"sums": scores.lead_sums(own), "contingency": scores.lead_sums(own, table=True)}}
         mg.put_json(self.storage, SUMMARY_KEY, summary, FRESH)
 
     def write_stations(self, index):
@@ -461,3 +536,13 @@ class Verifier:
         records = [record for day in days if (record := get_gz(self.storage, forecast_key(day)))]
         mg.put_json(self.storage, STATIONS_KEY, station_scores.build(
             records, observed, stations, generated_at=self.now.isoformat(timespec="seconds")), FRESH)
+        for guest, cycles in index.get("guests", {}).items():
+            if self.private is None or not cycles:
+                continue
+            joined = []
+            for record in records:
+                packs = self.guest_packs({"guests": {guest: cycles}}, record["date"])
+                if packs:
+                    joined.append(station_scores.with_guest(record, guest, {cycle[8:]: pack for (_, cycle), pack in packs.items()}))
+            mg.put_json(self.storage, stations_with_key(guest), station_scores.build(
+                joined, observed, stations, generated_at=self.now.isoformat(timespec="seconds"), guest=guest), FRESH)
