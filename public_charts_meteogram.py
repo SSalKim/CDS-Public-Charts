@@ -170,7 +170,7 @@ def run_dem(args, storage):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("command", choices=("collect", "stations", "dem", "probe-kma-ecmwf", "probe-kma-kim", "watch-kma-ecmwf", "ecmwf-ingest", "probe-weathernext", "weathernext",
-                                            "weathernext-cloud-check", "weathernext-upper"))
+                                            "weathernext-cloud-check", "weathernext-upper", "weathernext-charts"))
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--out", default="meteogram-out")
     parser.add_argument("--work", default=os.environ.get("RUNNER_TEMP", "/tmp") + "/meteogram-work")
@@ -191,6 +191,10 @@ def main(argv=None):
         from public_charts import weathernext_cloud
         return weathernext_cloud.main(args.command, os.environ, emit, cycle=args.cycle,
                                       leads=[int(lead) for lead in args.leads.split(",") if lead])
+    if args.command == "weathernext-charts":
+        from public_charts import weathernext_charts
+        return weathernext_charts.main(os.environ, emit, cycle=args.cycle, folder=args.out, work=args.work,
+                                       leads=[int(lead) for lead in args.leads.split(",") if lead])
     if args.command == "weathernext":
         return run_weathernext(args)
     if args.command == "watch-kma-ecmwf":
