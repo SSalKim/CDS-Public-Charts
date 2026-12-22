@@ -92,9 +92,10 @@ test("nothing else in the bucket can be read, and other sites get no CORS header
   assert.equal((await ask("/weathernext/index.json", { headers: { Origin: "https://evil.example" } })).headers.get("Access-Control-Allow-Origin"), null);
 });
 
-test("the sign-in returns to the viewer only", async () => {
+test("the sign-in returns to the viewer only, and turns the forecasts on there", async () => {
   const back = async to => (await ask(`/login?back=${encodeURIComponent(to)}`)).headers.get("Location");
-  assert.equal(await back(`${VIEWER}/meteogram.html?wn3=1`), `${VIEWER}/meteogram.html?wn3=1`);
-  assert.equal(await back("https://evil.example/"), `${VIEWER}/meteogram.html`);
-  assert.equal(await back("javascript:alert(1)"), `${VIEWER}/meteogram.html`);
+  assert.equal(await back(`${VIEWER}/meteogram.html?a=1`), `${VIEWER}/meteogram.html?a=1&wn3=1`);
+  assert.equal(await back("https://evil.example/"), `${VIEWER}/?wn3=1`);
+  assert.equal(await back("javascript:alert(1)"), `${VIEWER}/?wn3=1`);
+  assert.equal((await ask("/login")).headers.get("Location"), `${VIEWER}/?wn3=1`);
 });

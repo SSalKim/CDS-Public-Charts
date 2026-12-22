@@ -41,6 +41,7 @@ FIELDS = {"station_head_temperature_2m_mean": ("K", "0p05"), "station_head_dewpo
           "mean_sea_level_pressure_mean": ("Pa", "0p1"), "total_precipitation_1hr_mean": ("m", "0p1"),
           "u_component_of_wind_10m_mean": ("m s**-1", "0p1"), "v_component_of_wind_10m_mean": ("m s**-1", "0p1"),
           "wind_speed_10m_mean": ("m s**-1", "0p1")}
+HEAD_FIELDS = ("t2m", "td2m")
 FIRST_HOURS = 6.4            # a run's folder appears about 6.5 h after its init time
 RECENT_HOURS = 30            # all four cycles this far back, for the guidance
 BACKFILL_DAYS = 12           # 00/12 UTC this far back, for the scores (verify.job.SCORE_DAYS)
@@ -202,7 +203,7 @@ def terrain_and_land(static, now, latitude, longitude):
 
 def collect(store, terrain, land, *, workers=WORKERS):
     """(GridSeries on the 0.1 deg box, station-head values [field, lead, lat, lon]), or NotReady: a run is
-    stored whole or not at all. The grid file holds the station head at its own points, every second one."""
+    stored whole or not at all."""
     for name in FIELDS:  # the last lead first: an unfinished run costs seven small answers, not a download
         if not store.bucket.list(f"{store.root}{name}/c/{LEADS[-1] - 1}/", None, 1)[1]:
             raise NotReady(f"{name} +{LEADS[-1]}h is not there yet")
@@ -210,7 +211,8 @@ def collect(store, terrain, land, *, workers=WORKERS):
     at = np.ix_(*(nearest(axis, wanted) for axis, wanted in ((fine.latitude, box.latitude), (fine.longitude, box.longitude))))
     series = grid.GridSeries(MODEL, store.cycle, box.latitude, box.longitude, LEADS, terrain, land,
                              meta={"attribution": ATTRIBUTION, "source": SOURCE, "tie_tolerance_m": grid.TIE_TOLERANCE_M,
-                                   "station_head": ["t2m", "td2m"],
+                                   "station_head": {"fields": list(HEAD_FIELDS), "lat": [round(float(v), 5) for v in fine.latitude],
+                                                    "lon": [round(float(v), 5) for v in fine.longitude]},
                                    "grid_note": "0.1 deg ensemble mean; terrain and land mask of ECMWF 0.1 deg"})
     heads = np.empty((2, len(LEADS), len(fine.latitude), len(fine.longitude)), dtype=np.float32)
     pool = ThreadPoolExecutor(workers)
@@ -221,6 +223,14 @@ def collect(store, terrain, land, *, workers=WORKERS):
     finally:
         pool.shutdown(cancel_futures=True)
     return series, heads
+
+
+def grid_file(series, heads):
+    """The other models' grid file, followed by the 0.05 deg station-head values: int16[fields][leads] per point
+    of the header's ``station_head`` axes. A reader of the plain format does not see them."""
+    scales = {field["name"]: field["scale"] for field in grid.FIELDS}
+    packed = np.stack([grid.quantize(values, scales[name]) for name, values in zip(HEAD_FIELDS, heads)])
+    return series.encode() + np.ascontiguousarray(packed.transpose(2, 3, 0, 1)).astype("<i2").tobytes()
 
 
 def nearest(axis, wanted):
@@ -291,7 +301,7 @@ def run(bucket, private, stations, static, *, now=None, deadline=None, dry_run=F
             event["difference_to_" + (held.get("source") or "openmeteo")] = difference(pack, held)
         if not dry_run:
             # The pack last: it is what marks the cycle as done.
-            private.put(r2_keys.STATE_GUEST_GRID(MODEL, cycle), series.encode(), cache_control=PRIVATE,
+            private.put(r2_keys.STATE_GUEST_GRID(MODEL, cycle), grid_file(series, heads), cache_control=PRIVATE,
                         content_type="application/octet-stream")
             private.put(pack_key, gzip.compress(json.dumps(pack, ensure_ascii=False, separators=(",", ":")).encode(), mtime=0),
                         cache_control=PRIVATE, content_type="application/gzip")

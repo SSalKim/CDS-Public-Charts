@@ -13,7 +13,7 @@
 
    Bindings: PRIVATE (R2, the private bucket). Variables: ACCESS_TEAM (https://NAME.cloudflareaccess.com),
    ACCESS_AUD (the application's audience tag). Read only: nothing here writes or lists anything else. */
-const VERSION = '20261223-private-v2';
+const VERSION = '20261223-private-v3';
 const VIEWERS = ['https://cds3.uzo1o1.party'];
 const PACKS = 'state/verify/weathernext/';
 const GRIDS = 'state/meteogram/weathernext/';
@@ -93,9 +93,12 @@ export default {
     if (request.method !== 'GET') return answer(405, { error: 'method' });
     if (!await signedIn(request, env)) return answer(403, { error: 'sign-in', version: VERSION });
     if (url.pathname === '/login') {
+      // wn3=1 is what makes a browser ask for the forecasts at all; without it the viewer shows no trace of them.
       let back = null;
-      try { back = new URL(url.searchParams.get('back')); } catch { /* below */ }
-      return Response.redirect(back && VIEWERS.includes(back.origin) ? back.href : `${VIEWERS[0]}/meteogram.html`, 302);
+      try { back = new URL(url.searchParams.get('back')); } catch {}
+      if (!back || !VIEWERS.includes(back.origin)) back = new URL(VIEWERS[0]);
+      back.searchParams.set('wn3', '1');
+      return Response.redirect(back.href, 302);
     }
     if (url.pathname === '/weathernext/index.json') {
       const [packs, grids] = await Promise.all([cyclesOf(env.PRIVATE, PACKS, '.json.gz'), cyclesOf(env.PRIVATE, GRIDS, '.bin')]);

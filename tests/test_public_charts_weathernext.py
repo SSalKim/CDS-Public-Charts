@@ -121,8 +121,16 @@ class CollectTests(unittest.TestCase):
                 # The mean speed (5) along the mean vector (0, 4).
                 self.assertEqual((series["u10"][0], series["v10"][0]), (0., 5.))
                 self.assertAlmostEqual(series["t2m"][0], 280 + 3.75 + .01 - 273.15, places=2)  # follows the latitude
-        stored = grid.GridSeries.decode(self.private.get(r2_keys.STATE_GUEST_GRID("weathernext", CYCLE)))
+        blob = self.private.get(r2_keys.STATE_GUEST_GRID("weathernext", CYCLE))
+        stored = grid.GridSeries.decode(blob)
         self.assertEqual(len(stored.filled()), 360)
+        # Behind the 0.1 deg points: temperature and dewpoint of every 0.05 deg point.
+        head = stored.meta["station_head"]
+        fine = np.frombuffer(blob[-len(head["lat"]) * len(head["lon"]) * 2 * 360 * 2:], "<i2").reshape(len(head["lat"]), len(head["lon"]), 2, 360)
+        j, i = head["lat"].index(37.5), head["lon"].index(127.)
+        scale = next(field["scale"] for field in grid.FIELDS if field["name"] == "t2m")
+        for f, name in enumerate(head["fields"]):
+            np.testing.assert_allclose(fine[j, i, f] * scale, series[name], atol=scale)
         again = FakeBucket()
         self.run_job(again)
         self.assertEqual(again.opened, [])
