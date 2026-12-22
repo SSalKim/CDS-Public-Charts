@@ -231,11 +231,17 @@ def prepare_lead(target, work):
     surface_started = None
     try:
         restored=input_cache.restore(work,target,root)
+        korea_only = policy.korea_only(target["model"], target["cycle"], target["hour"])
+        if korea_only:
+            from .apihub_ecmwf import stage_only
+            stage_only(root)
+            if korea_grid(target["model"], target["cycle"], root) is None:
+                raise NotReady("ECMWF Korea charts need the APIHUB cycle")
         arrays, metadata, statistics = collect(target["model"], target["cycle"], target["hour"], root,
                                                 include_precipitation=False,
                                                 upper_level=300 if "gph300" in policy.products(target["cycle"]) else 200,
-                                                deadline=started+180)
-        if korea_grid(target["model"], target["cycle"], root):
+                                                deadline=started+180, grid="asia" if korea_only else None)
+        if not korea_only and korea_grid(target["model"], target["cycle"], root):
             try:
                 # An APIHUB ECMWF Korea map is drawn from the 0.1 deg asia file (producer.korea_fields): read
                 # it here too. A lead the ECMWF ingest is still staging is read again by the render.
@@ -457,7 +463,9 @@ class LeadQueue:
 
     @_queue_locked
     def priority(self, target):
-        return (int(self.expected(target) <= self.published),-int(target["cycle"]))
+        # ECMWF Korea charts of KMA's leads come after every other chart: KMA's image is already there.
+        korea = policy.korea_only(target["model"],target["cycle"],target["hour"])
+        return (2 if korea else int(self.expected(target) <= self.published),-int(target["cycle"]))
 
     def _candidates(self, active, preparing,remote=False):
         if self.attempts >= self.max_leads * len(self.queues) * 4:
@@ -474,7 +482,8 @@ class LeadQueue:
             for target in self.queues[model]:
                 cycle, hour = target["cycle"], target["hour"]
                 identity = model, cycle, hour
-                if remote and (self.local_retry_until.get(identity,0)>now or identity in self.remote_excluded):
+                if remote and (self.local_retry_until.get(identity,0)>now or identity in self.remote_excluded
+                               or policy.korea_only(*identity)):
                     continue
                 if identity in self.issued:
                     continue

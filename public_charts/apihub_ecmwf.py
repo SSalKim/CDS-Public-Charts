@@ -105,6 +105,7 @@ def _directory(root):
 # run's work area; without it each client keeps its own cache, as before. The download lock lives there
 # too, so "one APIHUB download at a time" holds across the machine's leads, as intended (12-18).
 SHARED_ENV = "APIHUB_ECMWF_CACHE"
+STAGE_ONLY = "stage-only"
 SHARED_MAX_BYTES = 3 * 1024 ** 3
 
 
@@ -140,6 +141,14 @@ def use(model, cycle, root=None):
     if model != "ecmwf" or cycle[8:] not in ("00", "12") or not enabled() or not auth_key():
         return False
     return root is None or not (_directory(root) / f"fallback-{cycle}").exists()
+
+
+def stage_only(root):
+    """Mark a lead workspace: its fields come from the ingest's staged files, never from a download here.
+    The Korea-only leads (policy.korea_only) repeat what KMA already shows, so they are not worth 68 MB each."""
+    directory = _directory(Path(root) / "grib-cache")
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / STAGE_ONLY).touch()
 
 
 def tag(model, cycle, root=None):
@@ -257,6 +266,9 @@ class Files:
             self._save(path, staged)
             _trim(self.directory, path)
             return staged
+        if (_directory(self.client.root) / STAGE_ONLY).exists():
+            from .sources import NotReady
+            raise NotReady(f"ECMWF {grid} {cycle} +{hour}h is not staged; this lead does not download it")
         with _serial(self.directory, self.client.deadline):
             cached = self._load(path)
             if cached is not None:

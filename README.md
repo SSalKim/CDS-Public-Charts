@@ -53,6 +53,10 @@ The [CDS viewer](https://ssalkim.github.io/CDS/) and VTG remain in
 - From initialization `2026122212` winter leads save only the horizontal composites
   (`acptot`, `acrain`). The vertical ones (`acptot1`, `acrain1`) held the same panels, so
   the viewer now stacks the horizontal image for model comparison; earlier cycles keep both.
+- From initialization `2026122212` ECMWF 00/12 UTC also gets our own 0.1 deg Korea charts for 0-240 h,
+  the leads KMA draws at 0.25 deg (`policy.ECMWF_KOREA_CUTOVER`; `None` makes none). They use only the
+  asia files the ECMWF ingest staged on R2, run after every other chart on the main runner, and need
+  the viewer's own switch to be shown.
 - UKMO Asia longitude wrapping starts at initialization `2026111812`. Native
   -180..180 coordinates are converted to 0..360 and the 20..180 / 180..220 slabs
   are read separately, with values and terrain flags reordered together. The

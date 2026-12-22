@@ -10,6 +10,7 @@ import numpy as np
 from PIL import Image
 
 from . import policy
+from .apihub_ecmwf import stage_only
 from .chart_style import KIM_LAYOUT_COLORS, PUBLIC_PROFILE, kim_layout_enabled, winter_composite_size
 from .diagnostics import interpolate
 from .extended_sources import ExtraFields, winter_fields
@@ -211,7 +212,8 @@ def prepare_surface(model, cycle, hour, root, base, completed, force, checkpoint
     if hour or products:
         base, metadata, _ = collect(model, cycle, hour, root, include_precipitation=bool(hour),
                                    upper_level=upper_level(cycle),
-                                   deadline=started+INPUT_WORK_BUDGET_SECONDS, include_products=products)
+                                   deadline=started+INPUT_WORK_BUDGET_SECONDS, include_products=products,
+                                   grid="asia" if policy.korea_only(model, cycle, hour) else None)
     if not hour:
         base = {**base, "precipitation": np.zeros_like(base["pressure_msl"], dtype=np.float64)}
     selected = korea_fields(model, cycle, hour, root, base, include_precipitation=True, include_products=products,
@@ -288,10 +290,17 @@ def produce_lead(model, cycle, hour, root, existing, publish, *, force=False, ch
         return produce_ukmo(cycle,hour,root,existing,publish,force=force,checkpoint_root=checkpoint_root,progress=progress)
     root = Path(root)
     completed = set(existing)
+    korea_only = policy.korea_only(model, cycle, hour)
+    if korea_only:
+        stage_only(root)
+        if korea_grid(model, cycle, root) is None:
+            raise NotReady("ECMWF Korea charts need the APIHUB cycle")
     interval = accumulation_hours(model, hour) or 0
     timings = {"plot_seconds": 0., "encode_seconds": 0.}
 
     def done(product, domain):
+        if korea_only and domain == "asia":
+            return True
         return not force and policy.key(model, cycle, hour, product, domain) in completed
 
     def emit(product, domain, frame=None, alias_of=None):
@@ -332,7 +341,7 @@ def produce_lead(model, cycle, hour, root, existing, publish, *, force=False, ch
     started = time.monotonic()
     base, metadata, _ = collect(model, cycle, hour, root, include_precipitation=False,
                                upper_level=upper_level(cycle),
-                               deadline=started+INPUT_WORK_BUDGET_SECONDS)
+                               deadline=started+INPUT_WORK_BUDGET_SECONDS, grid="asia" if korea_only else None)
     if progress:
         progress("base", {"observed_at": datetime.now(timezone.utc).isoformat(),
                           "seconds": round(time.monotonic() - started, 3),

@@ -37,8 +37,9 @@ class PublishOrder:
                 continue
             model, cycle, hour = lead = row["model"], row["cycle"], row["hour"]
             present.add(lead)
+            # Our ECMWF Korea charts of KMA's leads never hold back the 252-360 h charts, which nobody else has.
             behind = [earlier for earlier,expected in unfinished.get((model,cycle),{}).items()
-                      if earlier < hour and (missing := f"{model}/{cycle}/{earlier:03}/{row['product']}/{row['domain']}")
+                      if earlier < hour and policy.korea_only(model,cycle,earlier) == policy.korea_only(model,cycle,hour) and (missing := f"{model}/{cycle}/{earlier:03}/{row['product']}/{row['domain']}")
                       in expected and missing not in rows]
             if not behind:
                 continue
