@@ -8,6 +8,11 @@ to 0.1-0.5 MB/s on 12-18), in lead order, waiting ``POLL_SECONDS`` when the next
 A run stays up to its time budget (GitHub's per-job limit is generous, the Worker keeps one run waiting
 behind the running one); a heartbeat in ``done.json`` tells consumers the ingest is alive.
 
+Hemisphere files (12-22, user): the charts' 0.25 deg nhem files (``stage.NHEM_LEADS``, 11 a cycle, 166 MB)
+are fetched here too, each as soon as the Asia file of its lead is staged, in the ~2 min before the next
+lead is published. Whatever goes wrong with one never fails or marks an Asia lead: after ``LEAD_ATTEMPTS``
+failures it is listed as given up and the chart run downloads it itself, as it did before.
+
 Writes only ``stage/ecmwf/`` keys, never meteogram/index.json, so it needs no lock with the collector.
 
 Connection failures (12-21, user: charts later than the open data): APIHUB often answers with connect
@@ -77,19 +82,24 @@ class Ingest:
         self.emit, self.upper_leads = emit, set(upper_leads)
         self.state = {}      # cycle -> {"leads": set, "failed": set}
         self.attempts = {}
+        self.nhem_attempts = {}
         self.last_beat = {}
         self.delay, self.deferrals = POLL_SECONDS, 0
         self.network_since = None   # clock() of the first connection failure in a row
         self.stuck = False
         self.progress = {}          # cycle -> datetime of the last staged lead
-        self.summary = {"staged": 0, "failed": 0, "cycles": []}
+        self.summary = {"staged": 0, "failed": 0, "cycles": [], "nhem": 0}
 
     # --- state ------------------------------------------------------------------------------
     def load(self, cycle):
         if cycle not in self.state:
             body = self.storage.get(stage.done_key(cycle))
             record = json.loads(body.decode("utf-8")) if body else {}
-            self.state[cycle] = {"leads": set(record.get("leads", ())), "failed": set()}
+            leads = set(record.get("leads", ()))
+            # A list written before the ingest collected nhem: the charts fetched those leads themselves.
+            given_up = record["nhem_failed"] if "nhem" in record else leads & set(stage.NHEM_LEADS)
+            self.state[cycle] = {"leads": leads, "failed": set(), "nhem": set(record.get("nhem", ())),
+                                 "nhem_failed": set(given_up)}
             try:
                 self.progress[cycle] = datetime.fromisoformat(record["progress"])
             except (KeyError, TypeError, ValueError):
@@ -99,7 +109,8 @@ class Ingest:
     def beat(self, cycle, complete=False):
         record = self.state[cycle]
         self.storage.put(stage.done_key(cycle), stage.state_body(cycle, record["leads"], record["failed"],
-                                                                  complete, self.now(), self.progress.get(cycle)),
+                                                                  complete, self.now(), self.progress.get(cycle),
+                                                                  record["nhem"], record["nhem_failed"]),
                          cache_control=stage.FRESH, content_type="application/json")
         self.last_beat[cycle] = self.clock()
 
@@ -139,10 +150,62 @@ class Ingest:
                        "error": type(error).__name__, "detail": str(error)[:160]})
             return None
 
+    def nhem_pending(self, cycle):
+        record = self.state[cycle]
+        return [lead for lead in stage.NHEM_LEADS if lead in record["leads"]
+                and lead not in record["nhem"] and lead not in record["nhem_failed"]]
+
+    def stage_nhem(self, cycle, deadline):
+        """Fetch the hemisphere files whose Asia lead is staged; never raises for a failed one."""
+        from .. import apihub_ecmwf
+        record = self.state[cycle]
+        for lead in self.nhem_pending(cycle):
+            if self.now() - parse(cycle) > timedelta(hours=GIVE_UP_HOURS):
+                self.give_up_nhem(cycle, lead, "late")
+                continue
+            if self.clock() >= deadline:
+                return
+            started = self.clock()
+            try:
+                path = self.files.get(cycle, lead, "nhem")
+                downloaded = self.clock()
+                try:
+                    size = os.path.getsize(path)
+                    blob = stage.pack(apihub_ecmwf.decode(path, "nhem", cycle, lead), cycle, lead)
+                finally:
+                    os.unlink(path)
+                self.storage.put(stage.lead_key("nhem", cycle, lead), blob, cache_control=stage.IMMUTABLE,
+                                 content_type="application/octet-stream", max_bytes=stage.MAX_BYTES)
+            except Exception as error:
+                if isinstance(error, base.NotReady) and not isinstance(error, base.SourceDeferred):
+                    return  # published in order, a little after the Asia file: ask again next pass
+                reason = str(getattr(error, "reason", error))[:160]
+                if reason.startswith(("kma_ecmwf_http_403", "kma_ecmwf_quota")):
+                    return  # the daily quota: the Asia leads wait for the reset the same way
+                count = self.nhem_attempts[cycle, lead] = self.nhem_attempts.get((cycle, lead), 0) + 1
+                self.emit({"event": "ecmwf_ingest_nhem_error", "cycle": cycle, "lead": lead, "attempt": count,
+                           "error": type(error).__name__, "detail": reason})
+                if count >= LEAD_ATTEMPTS:
+                    self.give_up_nhem(cycle, lead, reason)
+                return
+            record["nhem"].add(lead)
+            self.progress[cycle] = self.now()
+            self.summary["nhem"] += 1
+            self.beat(cycle)
+            self.emit({"event": "ecmwf_ingest_nhem", "cycle": cycle, "lead": lead, "bytes": size,
+                       "download_seconds": round(downloaded - started, 1),
+                       "process_seconds": round(self.clock() - downloaded, 1), "stage_bytes": len(blob)})
+
+    def give_up_nhem(self, cycle, lead, reason):
+        self.state[cycle]["nhem_failed"].add(lead)
+        self.emit({"event": "ecmwf_ingest_nhem_gave_up", "cycle": cycle, "lead": lead, "reason": reason})
+        self.beat(cycle)
+
     # --- loop -------------------------------------------------------------------------------
     def pass_cycle(self, cycle, deadline):
         """Stage every published lead of ``cycle`` in order; returns True when all are staged or given up."""
         record = self.load(cycle)
+        self.stage_nhem(cycle, deadline)
         for lead in mg.leads("ecmwf", cycle):
             if lead in record["leads"] or lead in record["failed"]:
                 continue
@@ -198,7 +261,9 @@ class Ingest:
             self.delay, self.deferrals = POLL_SECONDS, 0
             self.summary["staged"] += 1
             self.beat(cycle)
-        return True
+            if lead in stage.NHEM_LEADS:
+                self.stage_nhem(cycle, deadline)
+        return not self.nhem_pending(cycle)
 
     def run(self, deadline, order=None):
         order = order or cycles(self.now())
@@ -232,7 +297,7 @@ class Ingest:
     def done(self, cycle):
         """All leads staged already (a previous run finished the cycle)."""
         record = self.state[cycle]
-        return all(lead in record["leads"] for lead in mg.leads("ecmwf", cycle))
+        return all(lead in record["leads"] for lead in mg.leads("ecmwf", cycle)) and not self.nhem_pending(cycle)
 
     def cleanup(self):
         """Delete staged cycles older than KEEP_HOURS (their done.json lists what to remove)."""
@@ -244,11 +309,14 @@ class Ingest:
             if not body:
                 continue
             try:
-                leads = json.loads(body.decode("utf-8")).get("leads", [])
+                record = json.loads(body.decode("utf-8"))
             except ValueError:
-                leads = []
+                record = {}
+            leads = record.get("leads", [])
             for lead in leads:
                 for kind in ("mg", "asia"):
                     self.storage.delete(stage.lead_key(kind, cycle, lead))
+            for lead in record.get("nhem", []):
+                self.storage.delete(stage.lead_key("nhem", cycle, lead))
             self.storage.delete(stage.done_key(cycle))
             self.emit({"event": "ecmwf_ingest_expired", "cycle": cycle, "leads": len(leads)})

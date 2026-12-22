@@ -99,7 +99,7 @@ VERIFY_DAILY = Kind("verify/daily/{day}.json.gz", day=DAY)
 VERIFY_UPPER = Kind("verify/upper/{model}/{cycle}.{rev}.bin.gz", model=MODEL, cycle=CYCLE, rev=REV)
 
 # Decoded source fields one job hands to the next (deleted after a day or two).
-STAGE_ECMWF_LEAD = Kind("stage/ecmwf/{cycle}/{kind}-{lead}.npz", cycle=CYCLE, kind=Field(r"mg|asia"), lead=LEAD)
+STAGE_ECMWF_LEAD = Kind("stage/ecmwf/{cycle}/{kind}-{lead}.npz", cycle=CYCLE, kind=Field(r"mg|asia|nhem"), lead=LEAD)
 STAGE_ECMWF_DONE = Kind("stage/ecmwf/{cycle}/done.json", cycle=CYCLE)
 STAGE_GRIB = Kind("stage/grib/{model}/{cycle}/f{lead}.npz", model=MODEL, cycle=CYCLE, lead=LEAD)
 
