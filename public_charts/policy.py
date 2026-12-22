@@ -55,13 +55,17 @@ TITLES["ukmo"] = "UKMO (UM N1280 L70)"
 # ECMWF charts come from 0.1 deg files (Korea) and 0.25 deg files (Asia, 06/18Z low resolution). From this
 # cycle their title names the grid that was drawn, before the model's own grid in brackets (12-22, user).
 # Every other model keeps its one title.
-ECMWF_TITLE_GRID_CUTOVER = "2026122218"
+ECMWF_TITLE_GRID_CUTOVER = "2026122206"
+# CMC's title used the ring character for its degree sign; whole cycles change to the real one from here.
+CMC_DEGREE_SIGN_CUTOVER = "2026122300"
 ECMWF_GRID_TITLE = "ECMWF IFS {grid}\u00b0 (TCo1279 L137)"
 
 
 def chart_title(model, cycle, latitude):
     """The model name on a chart; ``latitude`` is the axis of the drawn fields, so a lead that fell back
     from the 0.1 deg to the 0.25 deg source names the grid it really used."""
+    if model == "cmc" and cycle < CMC_DEGREE_SIGN_CUTOVER:
+        return TITLES["cmc"].replace("\u00b0", "\u02da")
     if model not in {"ecmwf", ECMWF_FINE} or cycle < ECMWF_TITLE_GRID_CUTOVER:
         return TITLES[model]
     spacing = abs(float(latitude[-1]) - float(latitude[0])) / (len(latitude) - 1)

@@ -40,7 +40,10 @@ class PolicyTests(unittest.TestCase):
             self.assertEqual(policy.chart_title(model, CYCLE, fine), "ECMWF IFS 0.1\u00b0 (TCo1279 L137)")
         for latitude in (coarse, coarse[::-1]):
             self.assertEqual(policy.chart_title("ecmwf", "2026122218", latitude), "ECMWF IFS 0.25\u00b0 (TCo1279 L137)")
-        self.assertEqual(policy.chart_title("ecmwf", "2026122212", fine), "ECMWF IFS (TCo1279 L137)")
+        self.assertEqual(policy.chart_title("ecmwf01", "2026122206", fine), "ECMWF IFS 0.1\u00b0 (TCo1279 L137)")
+        self.assertEqual(policy.chart_title("ecmwf", "2026122200", coarse), "ECMWF IFS (TCo1279 L137)")
+        self.assertEqual(policy.chart_title("cmc", "2026122212", coarse), "CMC GDPS (GEM 0.135\u02da L84)")
+        self.assertEqual(policy.chart_title("cmc", "2026122300", coarse), policy.TITLES["cmc"])
         for model in set(policy.TITLES) - {"ecmwf", "ecmwf01"}:
             self.assertEqual(policy.chart_title(model, CYCLE, coarse), policy.TITLES[model])
             self.assertEqual(policy.TITLES[model], sources.MODELS[model]["name"])
