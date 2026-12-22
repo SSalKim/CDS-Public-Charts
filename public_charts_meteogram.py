@@ -170,7 +170,7 @@ def run_dem(args, storage):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("command", choices=("collect", "stations", "dem", "probe-kma-ecmwf", "probe-kma-kim", "watch-kma-ecmwf", "ecmwf-ingest", "probe-weathernext", "weathernext",
-                                            "weathernext-cloud-check"))
+                                            "weathernext-cloud-check", "weathernext-upper"))
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--out", default="meteogram-out")
     parser.add_argument("--work", default=os.environ.get("RUNNER_TEMP", "/tmp") + "/meteogram-work")
@@ -180,15 +180,17 @@ def main(argv=None):
     parser.add_argument("--poll-seconds", type=float, default=collector.POLL_SECONDS,
                         help="collect: wait this long and look again when a pass found no new lead")
     parser.add_argument("--no-poll", action="store_true", help="collect: one pass, then exit")
+    parser.add_argument("--cycle", default="", help="weathernext-upper: the run to average, YYYYMMDDHH")
+    parser.add_argument("--leads", default="", help="weathernext-upper: only these leads, comma separated")
     args = parser.parse_args(argv)
     if args.command.startswith("probe-kma-"):
         return run_probe(args, None)
     if args.command == "probe-weathernext":
         return run_weathernext_probe()
-    if args.command == "weathernext-cloud-check":
+    if args.command in ("weathernext-cloud-check", "weathernext-upper"):
         from public_charts import weathernext_cloud
-        return weathernext_cloud.run_check((os.environ.get("GCP_SA_KEY") or "").strip(),
-                                           (os.environ.get("GCP_PROJECT_ID") or "").strip(), emit)
+        return weathernext_cloud.main(args.command, os.environ, emit, cycle=args.cycle,
+                                      leads=[int(lead) for lead in args.leads.split(",") if lead])
     if args.command == "weathernext":
         return run_weathernext(args)
     if args.command == "watch-kma-ecmwf":

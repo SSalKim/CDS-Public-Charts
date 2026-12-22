@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       command:
-        description: collect = new model leads; stations = side-panel station list; dem = elevation file; probe-kma-ecmwf / probe-kma-kim = log APIHUB answers only; probe-weathernext = log the WeatherNext 3 buckets only; weathernext = store its new cycles in the private bucket (dry_run checks the newest ones and writes nothing); weathernext-cloud-check = log what the Google account may do; watch-kma-ecmwf = time arrivals of the current 00/12Z run (minutes = how long)
+        description: collect = new model leads; stations = side-panel station list; dem = elevation file; probe-kma-ecmwf / probe-kma-kim = log APIHUB answers only; probe-weathernext = log the WeatherNext 3 buckets only; weathernext = store its new cycles in the private bucket (dry_run checks the newest ones and writes nothing); weathernext-cloud-check = log whether Cloud Run is ready; weathernext-upper = average one cycle's members in Google's us-east1 (costs money; private bucket); watch-kma-ecmwf = time arrivals of the current 00/12Z run (minutes = how long)
         type: choice
-        options: [collect, stations, dem, probe-kma-ecmwf, probe-kma-kim, watch-kma-ecmwf, probe-weathernext, weathernext, weathernext-cloud-check]
+        options: [collect, stations, dem, probe-kma-ecmwf, probe-kma-kim, watch-kma-ecmwf, probe-weathernext, weathernext, weathernext-cloud-check, weathernext-upper]
         default: collect
       dry_run:
         description: Write to a run artifact instead of R2
@@ -20,6 +20,14 @@ on:
         description: Collection time budget (minutes)
         type: string
         default: '20'
+      cycle:
+        description: weathernext-upper only, the run to average (YYYYMMDDHH)
+        type: string
+        default: ''
+      leads:
+        description: weathernext-upper only, these leads instead of all chart leads (comma separated)
+        type: string
+        default: ''
 permissions:
   contents: read
 concurrency:
@@ -82,9 +90,9 @@ jobs:
           PUBLIC_CHARTS_R2_SECRET_ACCESS_KEY: ${{ secrets.PUBLIC_CHARTS_R2_SECRET_ACCESS_KEY }}
           PUBLIC_CHARTS_R2_BUCKET: ${{ secrets.PUBLIC_CHARTS_R2_BUCKET }}
           # Private bucket (WeatherNext forecasts only).
-          PUBLIC_CHARTS_R2_STATE_ACCESS_KEY_ID: ${{ inputs.command == 'weathernext' && secrets.PUBLIC_CHARTS_R2_STATE_ACCESS_KEY_ID || '' }}
-          PUBLIC_CHARTS_R2_STATE_SECRET_ACCESS_KEY: ${{ inputs.command == 'weathernext' && secrets.PUBLIC_CHARTS_R2_STATE_SECRET_ACCESS_KEY || '' }}
-          PUBLIC_CHARTS_R2_STATE_BUCKET: ${{ inputs.command == 'weathernext' && secrets.PUBLIC_CHARTS_R2_STATE_BUCKET || '' }}
+          PUBLIC_CHARTS_R2_STATE_ACCESS_KEY_ID: ${{ (inputs.command == 'weathernext' || inputs.command == 'weathernext-upper') && secrets.PUBLIC_CHARTS_R2_STATE_ACCESS_KEY_ID || '' }}
+          PUBLIC_CHARTS_R2_STATE_SECRET_ACCESS_KEY: ${{ (inputs.command == 'weathernext' || inputs.command == 'weathernext-upper') && secrets.PUBLIC_CHARTS_R2_STATE_SECRET_ACCESS_KEY || '' }}
+          PUBLIC_CHARTS_R2_STATE_BUCKET: ${{ (inputs.command == 'weathernext' || inputs.command == 'weathernext-upper') && secrets.PUBLIC_CHARTS_R2_STATE_BUCKET || '' }}
           KMA_APIHUB_AUTH_KEY: ${{ (inputs.command == 'stations' || startsWith(inputs.command, 'probe-kma-') || inputs.command == 'watch-kma-ecmwf' || (inputs.command == 'collect' && (contains(inputs.models, 'kim') || contains(inputs.models, 'ecmwf')))) && secrets.KMA_APIHUB_AUTH_KEY || '' }}
           KMA_APIHUB_AUTH_KEY_2: ${{ secrets.KMA_APIHUB_AUTH_KEY_2 }}
           GCP_SA_KEY: ${{ contains(inputs.command, 'weathernext') && secrets.GCP_SA_KEY || '' }}
@@ -92,10 +100,12 @@ jobs:
           COMMAND: ${{ inputs.command }}
           MODELS: ${{ inputs.models }}
           MINUTES: ${{ inputs.minutes }}
+          CYCLE: ${{ inputs.cycle }}
+          LEADS: ${{ inputs.leads }}
           DRY_RUN: ${{ inputs.dry_run }}
         run: |
           set -euo pipefail
-          args=("$COMMAND" --models "$MODELS" --minutes "$MINUTES" --work "$RUNNER_TEMP/meteogram-work")
+          args=("$COMMAND" --models "$MODELS" --minutes "$MINUTES" --work "$RUNNER_TEMP/meteogram-work" --cycle "$CYCLE" --leads "$LEADS")
           if [[ "$DRY_RUN" == true ]]; then
             args+=(--dry-run --out "$RUNNER_TEMP/meteogram-out")
           fi

@@ -79,6 +79,8 @@ STATE = Kind("state/{name}.gz", name=Field(r"state\.json|manifest\.json"))
 # Private bucket only: the station pack, and the Korea-box grid in the format of METEOGRAM_GRID.
 STATE_GUEST_FORECAST = Kind("state/verify/{model}/{cycle}.json.gz", model=MODEL, cycle=CYCLE)
 STATE_GUEST_GRID = Kind("state/meteogram/{model}/{cycle}.bin", model=MODEL, cycle=CYCLE)
+# The ensemble-mean fields its charts are drawn from (weathernext_upper.py), private for the same reason.
+STATE_CHART_FIELDS = Kind("state/charts/{model}/{cycle}/f{lead}.npz", model=MODEL, cycle=CYCLE, lead=LEAD)
 
 # Small status files the viewer and the Worker poll.
 STATUS_RELEASES = "status/releases.json"

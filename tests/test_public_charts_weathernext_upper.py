@@ -1,0 +1,178 @@
+import io
+import json
+import re
+import unittest
+from datetime import datetime, timezone
+
+import numpy as np
+import zstandard
+
+from public_charts import sources, weathernext_cloud as cloud, weathernext_upper as upper
+from public_charts.r2 import R2Client
+
+ROOT = "run/predictions.zarr/"
+
+
+class FakeSource:
+    """Each member's field is a constant plus the member number, so every mean is known."""
+    BASE = {"geopotential": 50000., "temperature": 270., "u_component_of_wind": 3., "v_component_of_wind": -4.,
+            "specific_humidity": .004}
+
+    def __init__(self):
+        self.names = []
+
+    def read(self, name):
+        self.names.append(name)
+        field, member, lead, level, *_ = re.fullmatch(r"run/predictions.zarr/(\w+)/c/(\d+)/(\d+)/(\d+)/0/0", name).groups()
+        scale = {"specific_humidity": 1e-5, "geopotential": 10.}.get(field, .1)
+        value = np.full(upper.SHAPE, self.BASE[field] + scale * int(member), dtype="<f4")
+        value[:, 0] = np.nan if member == "99" else value[0, 0]
+        return zstandard.ZstdCompressor(level=1).compress(value.tobytes())
+
+
+class UpperMeanTest(unittest.TestCase):
+    def test_means_and_objects(self):
+        source = FakeSource()
+        totals, size = upper.member_sums("project", ROOT, 12, [0, 2], source=source)
+        self.assertEqual(len(source.names), 2 * sum(map(len, upper.FIELDS.values())))
+        self.assertIn(ROOT + "geopotential/c/2/1/12/0/0", source.names)     # +12 h is index 1, 1000 hPa index 12
+        self.assertGreater(size, 0)
+        self.assertAlmostEqual(totals["temperature_850"].mean() / 2, 270.1, places=4)
+        # Not linear: averaged over the members, not computed from the averages.
+        members = [upper.theta_e(850, 270 + .1 * m, .004 + 1e-5 * m) for m in (0, 2)]
+        self.assertAlmostEqual(float(totals["theta_e_850"][0, 0]) / 2, float(np.mean(members)), places=4)
+        self.assertAlmostEqual(float(totals["wind_speed_300"][5, 5]) / 2, (5 + np.hypot(3.2, -3.8)) / 2, places=5)
+
+    def test_area_covers_the_map(self):
+        rows, columns, latitude, longitude = upper.area()
+        south, north, west, east = sources.BOUNDS
+        self.assertEqual((latitude[0], latitude[-1], longitude[0], longitude[-1]), (south, north, west, east))
+        self.assertEqual((rows.stop - rows.start, columns.stop - columns.start), (len(latitude), len(longitude)))
+
+    def test_fields_cover_the_winter_charts(self):
+        for name in sources.required_fields(upper_level=300) - {"pressure_msl"}:
+            family, level = name.rsplit("_", 1)
+            source = next(key for key, value in upper.NAMES.items() if value == family)
+            self.assertIn(int(level), upper.FIELDS[source], name)
+        self.assertEqual(set(upper.FIELDS["specific_humidity"]), set(sources.PW_LEVELS))
+
+    def test_theta_e_is_metpys(self):
+        import metpy.calc as mpcalc
+        from metpy.units import units
+        temperature, humidity = np.array([250., 285., 300.]), np.array([.0005, .008, .017])
+        dewpoint = mpcalc.dewpoint_from_specific_humidity(850 * units.hPa, humidity * units("kg/kg"))
+        expected = mpcalc.equivalent_potential_temperature(850 * units.hPa, temperature * units.K, dewpoint).to("K").m
+        np.testing.assert_allclose(upper.theta_e(850, temperature, humidity), expected, atol=1e-5)
+
+    def test_pack_round_trip(self):
+        latitude, longitude = np.arange(4.), np.arange(5.)
+        fields = {"geopotential_500": np.linspace(48000, 58000, 20).reshape(4, 5), "wind_u_500": np.zeros((4, 5))}
+        back, info = upper.unpack(upper.pack(fields, latitude, longitude, {"lead": 6}))
+        self.assertEqual(info, {"lead": 6})
+        np.testing.assert_allclose(back["geopotential_500"], fields["geopotential_500"], atol=.2)
+        np.testing.assert_array_equal(back["wind_u_500"], 0)
+
+    def test_layout_is_checked(self):
+        array = {"shape": [64, 60, 13, 721, 1440], "data_type": "float32", "codecs": [{"name": "bytes"}, {"name": "zstd"}],
+                 "chunk_grid": {"configuration": {"chunk_shape": [1, 1, 1, 721, 1440]}}}
+        meta = {name: dict(array) for name in upper.FIELDS}
+        upper.check_layout(meta)
+        meta["temperature"]["shape"] = [32, 60, 13, 721, 1440]
+        with self.assertRaises(ValueError):
+            upper.check_layout(meta)
+
+    def test_errors_hide_the_address(self):
+        class Http:
+            def get(self, url, **options):
+                raise OSError("https://storage/secret-project")
+        with self.assertRaises(RuntimeError) as caught:
+            upper.Source("secret-project", session=Http(), token="t", sleep=lambda _: None).read("x")
+        self.assertNotIn("secret-project", str(caught.exception))
+
+
+class Answer:
+    def __init__(self, body, status=200):
+        self.body, self.status_code = body, status
+
+    def json(self):
+        return self.body
+
+
+class FakeCloud:
+    """The few Cloud Run answers one execution needs."""
+
+    def __init__(self, failed=0):
+        self.calls, self.failed = [], failed
+
+    def request(self, method, url, **options):
+        path = url.split("/v2/")[1]
+        self.calls.append((method, path, options))
+        if method == "GET" and path.endswith("/jobs/weathernext-upper"):
+            return Answer({"error": {"message": "Job in project 123456789012 not found", "details": []}}, 404)
+        if path.endswith("/jobs"):
+            return Answer({"name": "operations/1", "done": True})
+        if path.endswith(":run"):
+            return Answer({"metadata": {"name": "executions/e1"}})
+        if path == "executions/e1/tasks":
+            return Answer({"tasks": [{"startTime": "2026-12-22T00:00:00.123456789Z", "completionTime": "2026-12-22T00:01:40Z"}] * 2})
+        return Answer({"completionTime": "x", "succeededCount": 2 - self.failed, "failedCount": self.failed})
+
+
+class CloudRunTest(unittest.TestCase):
+    def setUp(self):
+        self.stored = {}
+        client = R2Client("a" * 32, "key", "secret", "private")
+        test = self
+
+        class Storage:
+            signed_put = client.signed_put
+
+            def get(self, key, **options):
+                lead = int(key[-7:-4])
+                test.stored[key] = True
+                return upper.pack({"wind_u_500": np.ones((2, 2))}, np.arange(2.), np.arange(2.),
+                                  {"lead": lead, "seconds": 10, "objects": 1856, "gigabytes": 6.})
+        self.storage, self.events = Storage(), []
+
+    def cloud(self, http):
+        return cloud.CloudRun(http, "my-project", "robot@my-project.iam", lambda text: text.replace("my-project", "***"),
+                              sleep=lambda _: None)
+
+    def test_run_and_cost(self):
+        http = FakeCloud()
+        total = cloud.run(self.cloud(http), self.storage, "2026120712", "abc123", [240, 252], self.events.append)
+        self.assertEqual(sorted(self.stored), ["state/charts/weathernext/2026120712/f240.npz",
+                                               "state/charts/weathernext/2026120712/f252.npz"])
+        self.assertEqual((total["task_seconds"], total["share_to_240h"]), (200, .5))
+        self.assertAlmostEqual(total["cpu"], 200 * 4 * .000018, places=4)
+        body = next(options["json"] for method, path, options in http.calls if path.endswith(":run"))
+        env = {item["name"]: item["value"] for item in body["overrides"]["containerOverrides"][0]["env"]}
+        self.assertEqual([lead for lead, _ in json.loads(env["TARGETS"])], [240, 252])
+        self.assertNotIn("secret", json.dumps(body))
+        self.assertNotIn("X-Amz", json.dumps(self.events))
+
+    def test_all_leads_fit_one_variable(self):
+        targets = [[lead, self.storage.signed_put(f"state/charts/weathernext/2026120712/f{lead:03}.npz", 3600)]
+                   for lead in cloud.chart_leads()]
+        self.assertLess(len(json.dumps(targets)), 32000)        # Cloud Run's limit for a variable
+
+    def test_failure_stops(self):
+        with self.assertRaises(SystemExit):
+            cloud.run(self.cloud(FakeCloud(failed=1)), self.storage, "2026120712", "abc", [240, 252], self.events.append)
+
+    def test_project_number_is_hidden(self):
+        _, _, error = self.cloud(FakeCloud()).ask("GET", "projects/my-project/locations/us-east1/jobs/weathernext-upper")
+        self.assertEqual(error, "Job in project *** not found")
+
+    def test_leads_are_those_of_the_six_hourly_models(self):
+        self.assertEqual(cloud.chart_leads(), [hour for hour in sources.forecast_hours("aifs") if hour])
+
+    def test_signed_address(self):
+        # Checked against botocore's signer for the same request (12-23).
+        url = R2Client("a" * 32, "AKID", "SECRET", "private").signed_put(
+            "state/charts/weathernext/2026120712/f006.npz", 3600, now=datetime(2026, 12, 23, tzinfo=timezone.utc))
+        self.assertTrue(url.endswith("X-Amz-Signature=83a7fab25fcf7a34addf020dcc4234092b76f5d2ac1708af9eb2025b06b00e76"), url)
+
+
+if __name__ == "__main__":
+    unittest.main()
