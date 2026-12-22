@@ -94,8 +94,8 @@
 | 12-22 | 일기도 제목(사용자): ECMWF만 그린 자료의 격자를 적는다. "ECMWF IFS 0.1° (TCo1279 L137)", "ECMWF IFS 0.25° (TCo1279 L137)", 2026122206 사이클부터(`policy.chart_title`). 다른 모델 이름은 그대로 둔다 |
 | 12-18 | 수치모델 검증 1단계: `public_charts/verify/`(ASOS·존데 관측 파서, 상층 상자 추출, 점수 합계, 요약), `verify.yml`, Meteogram 지점표를 ASOS 전체로 확장(`panel:false`). 뷰어 `verify.html`(범프 차트·누적 점수표·리드 곡선, `?sample=1`) |
 | 12-21 | ECMWF 00/12Z 252~360h 한반도 일기도를 모두 asia 0.1° 원자료로 그림(사용자). 이전에는 누적 강수·적설과 겨울 3패널의 기온·강설만 asia였고 나머지는 nhem 0.25°(또는 그 보간)였다 |
-| 12-23 | 기상청 시간표 확인(`release_status.py`)을 dmdw.kma.go.kr 먼저, data.kma.go.kr 예비로 바꿈. data.kma.go.kr은 아무도 받지 않은 새 리드에 몇 초가 걸려 5초 시간 초과가 "아직 없음"으로 처리돼, 12-22 12Z에 RDAPS +96h·GDAPS +204h에서 멈췄다. 실패는 `kma_release_probe_failed`로 남기고 아무것도 결론 내지 않으며, 생산 중에는 60초마다 확인 |
 | 12-23 | 기상청 시간표 확인(`release_status.py`): 나왔는지는 dmdw.kma.go.kr에만 묻고(0.15초, 없으면 바로 404), 업로드 시각(Last-Modified)은 첫·마지막 리드만 data.kma.go.kr에 한 번에 하나씩 묻는다(실패하면 2→4→…30분 쉼, 사용자: data는 많이 물으면 차단, dmdw는 시각 안 줌). data.kma.go.kr만 묻고 5초 초과를 "아직 없음"으로 처리해 12-22 12Z에 RDAPS +96h·GDAPS +204h에서 멈췄다. 실패는 결론 없이 다음 확인에서 다시 묻고 `kma_release_requests`로 남긴다. 생산 중에는 60초마다. 일기도 KMA 게이트도 dmdw 먼저(data는 dmdw 실패 때만). 모의 계산: data 요청 하루 약 4,000→80건 |
+| 12-23 | UKMO 출처 문구(사용자): "Data sourced from UK Met Office (CC BY-SA 4.0)". 일기도와 Meteogram 모두, 저작권 문구는 넣지 않는다. `render_version`은 그대로라 이미 나온 그림은 다시 그리지 않는다 |
 
 ## 7. 앞으로 할 일
 기준: 실제 런, 비밀값, 브라우저 확인이 필요하면 **로컬**, 코드와 테스트로 끝나면 **클라우드**. 항목이 끝나면 그 PR에서 이 목록을 고친다.

@@ -126,6 +126,13 @@ class GridFileTest(unittest.TestCase):
             grid.box_slices(np.arange(34, 39, .25), lon)
 
 
+class AttributionTest(unittest.TestCase):
+    def test_ukmo_charts_and_meteogram_name_the_licence(self):
+        note = "Data sourced from UK Met Office (CC BY-SA 4.0)"
+        self.assertEqual(base.MODELS["ukmo"]["attribution"], note)
+        self.assertEqual(collector.ATTRIBUTION["ukmo"], note)
+
+
 class SelectPointTest(unittest.TestCase):
     lat = np.array([37.0, 37.25])
     lon = np.array([127.0, 127.25])
