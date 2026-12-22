@@ -27,10 +27,11 @@ SCHEMA = 2
 INDEX_KEY = r2_keys.MANIFEST_INDEX
 INDEX_CACHE = "public, max-age=15"
 IMMUTABLE_CACHE = "public, max-age=31536000, immutable"
-# Never above the coordinator's --publish-interval-seconds (15): a longer spacing defers every other
+# Never above the coordinator's --publish-interval-seconds (20): a longer spacing defers every other
 # snapshot. At 30 s, charts reached the page's index a median 35 s after their encode while the log said
-# 20 s (12-20/21, 18,147 charts).
-MIN_INDEX_SECONDS = 15
+# 20 s (12-20/21, 18,147 charts). 15 s until 12-22; 20 s writes about a fifth fewer index and fragment
+# objects (R2 Class A, free below 1 M a month) for ~3 s of median delay.
+MIN_INDEX_SECONDS = 20
 # The bucket's lifecycle rule deletes manifest/runs/ objects two days after upload, while a run whose
 # charts do not change keeps its revision for as long as it is retained (CMC: five 12-hourly cycles).
 # The index records when each listed fragment was last uploaded, and a fragment is uploaded again

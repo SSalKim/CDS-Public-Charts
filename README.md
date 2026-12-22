@@ -106,7 +106,7 @@ The [CDS viewer](https://ssalkim.github.io/CDS/) and VTG remain in
   Only the coordinator uploads to Drive, updates manifests, publishes Git commits,
   and plans cleanup. Completed images stream to the coordinator before the whole
   lead finishes. One shared queue fills three independent upload slots across leads.
-  Verified URLs are coalesced into publications every 15 seconds (plus the final
+  Verified URLs are coalesced into publications every 20 seconds (plus the final
   flush); the first image is published immediately. Aliases wait for their source
   image's verification, and staged files remain until all uploads drain.
   The upload executor also accepts a bounded lookahead of eight reserved files

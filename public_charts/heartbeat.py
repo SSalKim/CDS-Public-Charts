@@ -4,7 +4,7 @@ The coordinator runs in a GitHub concurrency group, so the next run waits until 
 When a hosted runner is lost, GitHub can take three quarters of an hour to fail the job (run
 2156 on 2026-12-15 went silent at about 22:35Z and was failed at 23:21Z), and charts wait that
 long. The main loop calls ``beat()`` on every pass; a background thread writes the time of the
-latest pass to ``status/coordinator.json`` on R2 every two minutes, so a slow R2 request never
+latest pass to ``status/coordinator.json`` on R2 every three minutes, so a slow R2 request never
 holds the loop. The scheduler cancels a run whose own heartbeat has not moved for eight minutes.
 """
 from datetime import datetime, timezone
@@ -17,7 +17,8 @@ from .r2_keys import STATUS_COORDINATOR
 KEY = STATUS_COORDINATOR
 CACHE_CONTROL = "no-store"
 SCHEMA = 1
-INTERVAL_SECONDS = 120
+# The Worker cancels a run whose loop_at is 8 minutes old, so one failed write in between is harmless.
+INTERVAL_SECONDS = 180
 
 
 def utcnow():

@@ -21,7 +21,7 @@ const STALE_UNSTARTED_MS = 2 * 60 * 60 * 1000;
 const EMPTY_QUEUED_CHART_RUN_IDS = new Set(["43883299059"]);
 // A hosted runner can be lost while its job still shows "in_progress"; GitHub then took about
 // 45 minutes to fail run 2156 (2026-12-15), and the next run waited behind it. The coordinator's
-// main loop writes its latest pass to status/coordinator.json on R2 every two minutes. A run
+// main loop writes its latest pass to status/coordinator.json on R2 every three minutes. A run
 // that has been going at least WATCHDOG_MIN_RUN_MS and whose own heartbeat is CANCEL_AFTER_MS
 // old is cancelled, and force-cancelled at FORCE_CANCEL_AFTER_MS, since a lost runner cannot
 // acknowledge an ordinary cancel. A run with no heartbeat of its own is never touched.

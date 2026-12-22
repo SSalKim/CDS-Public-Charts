@@ -347,10 +347,10 @@ def run(args, store=None):
     publication_dirty = order_recheck = False
     publication_metrics, pending_aliases, uploading_keys = {}, [], set()
     last_publication = 0.
-    publication_interval = getattr(args, "publish_interval_seconds", 15)
+    publication_interval = getattr(args, "publish_interval_seconds", 20)
     # Private Drive state and the Drive manifest copy are rewritten at most this often during a
     # run; the final snapshot always writes both before cleanup can run.
-    state_interval = getattr(args, "state_interval_seconds", 60)
+    state_interval = getattr(args, "state_interval_seconds", 180)
     last_drive_write, state_dirty, drive_manifest, written_manifest = None, False, None, None
     remote = None
     source_monitor = None
@@ -826,11 +826,12 @@ def main():
     parser.add_argument("--adaptive-rollover",action="store_true",
                         help="Extend one automatic batch for ready operational work, at most 30 minutes")
     parser.add_argument("--publish-incremental", action="store_true", help="Push each completed lead's verified manifest")
-    parser.add_argument("--publish-interval-seconds", type=float, default=15,
+    parser.add_argument("--publish-interval-seconds", type=float, default=20,
                         help="Coalesce completed-image URL publication without waiting for an entire lead")
     parser.add_argument("--refresh-seconds", type=float, default=60)
-    parser.add_argument("--state-interval-seconds", type=float, default=60,
-                        help="Minimum spacing of private Drive state writes; the final snapshot always writes")
+    parser.add_argument("--state-interval-seconds", type=float, default=180,
+                        help="Minimum spacing of private state writes (two R2 objects each); the final snapshot always "
+                             "writes. A run lost without one redraws at most this much")
     parser.add_argument("--no-source-monitor",dest="source_monitor",action="store_false",default=True,
                         help="Use validated preparation directly without background discovery")
     parser.add_argument("--max-bytes", type=int, default=policy.MAX_IMAGE_BYTES)
