@@ -1,16 +1,21 @@
+import io
 import json
 from pathlib import Path
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import patch
 
-from public_charts import policy
+import numpy as np
+
+from public_charts import npz,policy
+from public_charts.extended_sources import ExtraFields
 from public_charts.parallel import (SLOW_PREPARE_SECONDS,SURFACE_PREFETCH_EXCLUDED,YIELD_LIMIT_SECONDS,LeadQueue,child_path,
                                     execute_leads,last_worker_yielders,lead_workspace,prepare_lead,prepare_was_slow)
 from public_charts.producer import prefetch_surface
 from public_charts.resources import WorkerMemoryBudget
-from public_charts.sources import NotReady,SourceDeferred
+from public_charts.sources import Decoded,HttpCache,NotReady,SourceDeferred
 from test_public_charts_parallel import every_product_renderer
 
 CYCLE="2026120212"
@@ -188,5 +193,69 @@ class SurfacePrefetchTests(unittest.TestCase):
                               renderer=every_product_renderer,prefetch=True,prefetcher=slow_icon_prepare,
                               prepare_workers=2,memory_budget=budget)
             self.assertEqual(sorted(received),sorted((item["model"],item["hour"],None) for item in leads))
+
+
+
+class SharedCacheWriteTests(unittest.TestCase):
+    """12-22: a lead's surface fetch goes on in the background while another worker prepares the same lead
+    again. Both wrote the same field through one ``.tmp`` name, and the slower one lost its file
+    (FileNotFoundError; two production runs ended as failed)."""
+
+    def together(self,call):
+        """Run ``call`` in two threads; returns their errors."""
+        errors=[]
+        def run():
+            try:
+                call()
+            except Exception as error:
+                errors.append(error)
+        threads=[threading.Thread(target=run) for _ in range(2)]
+        for thread in threads: thread.start()
+        for thread in threads: thread.join(20)
+        self.assertFalse(any(thread.is_alive() for thread in threads))
+        return errors
+
+    def test_two_workers_can_save_the_same_surface_field(self):
+        written=threading.Barrier(2)
+        def save(stream,**arrays):
+            npz_save(stream,**arrays)
+            stream.flush()
+            written.wait(10)   # both temporary files exist before either is moved into place
+        npz_save=npz.save
+        field=Decoded(np.arange(6.).reshape(2,3),np.array([1.,2.]),np.array([3.,4.,5.]),{"endStep":108})
+        with tempfile.TemporaryDirectory() as work, patch("public_charts.npz.save",save):
+            extra=ExtraFields(work,"gfs",CYCLE)
+            path=extra.root/"108"/"temperature_2m.npz"
+            self.assertEqual(self.together(lambda:extra.save(path,field)),[])
+            with np.load(path) as data:
+                np.testing.assert_array_equal(data["values"],field.values)
+            self.assertEqual(json.loads(path.with_suffix(".json").read_text(encoding="utf-8"))["field"],{"endStep":108})
+            self.assertEqual(list(path.parent.glob("*.tmp")),[])
+
+    def test_two_workers_can_download_the_same_message(self):
+        written=threading.Barrier(2)
+        write_bytes=Path.write_bytes
+        def write(path,value):
+            count=write_bytes(path,value)
+            if path.suffix==".tmp":
+                written.wait(10)
+            return count
+        class Body(io.BytesIO):
+            def read1(self,size,decode_content=True): return super().read1(size)
+        class Response:
+            status_code=200
+            headers={}
+            def __init__(self): self.raw=Body(b"inventory")
+            def raise_for_status(self): pass
+            def close(self): pass
+        with tempfile.TemporaryDirectory() as work, patch.object(Path,"write_bytes",write):
+            caches=[HttpCache(work),HttpCache(work)]
+            for cache in caches: cache.session.get=lambda *args,**kwargs:Response()
+            results=[]
+            errors=self.together(lambda:results.append(caches.pop().get("https://example.test/field.idx")))
+            self.assertEqual(errors,[])
+            self.assertEqual(results,[b"inventory"]*2)
+            self.assertEqual(list(Path(work).rglob("*.tmp")),[])
+
 
 if __name__=="__main__": unittest.main()
