@@ -47,11 +47,27 @@ KOREA_FAST_PROBE_AFTER = timedelta(hours=5, minutes=35)
 ZERO_ACRAIN_CUTOVER = "2026111612"
 MODEL_START_CYCLE = {"ecmwf": "2026111606", ECMWF_FINE: "2026122218", "icon": "2026111612", "ukmo": "2026111800"}
 TITLES = {"aifs": "ECMWF AIFS-Single (N320)", "gfs": "NCEP GFS (C768 L127)",
-          "aigfs": "NCEP AIGFS (0.25\u00b0)", "cmc": "CMC GDPS (GEM 0.135\u02da L84)",
+          "aigfs": "NCEP AIGFS (0.25\u00b0)", "cmc": "CMC GDPS (GEM 0.135\u00b0 L84)",
           "ecmwf": "ECMWF IFS (TCo1279 L137)"}
 TITLES[ECMWF_FINE] = TITLES["ecmwf"]
 TITLES["icon"] = "DWD ICON (R03B07 L120)"
 TITLES["ukmo"] = "UKMO (UM N1280 L70)"
+# ECMWF charts come from 0.1 deg files (Korea) and 0.25 deg files (Asia, 06/18Z low resolution). From this
+# cycle their title names the grid that was drawn, before the model's own grid in brackets (12-22, user).
+# Every other model keeps its one title.
+ECMWF_TITLE_GRID_CUTOVER = "2026122218"
+ECMWF_GRID_TITLE = "ECMWF IFS {grid}\u00b0 (TCo1279 L137)"
+
+
+def chart_title(model, cycle, latitude):
+    """The model name on a chart; ``latitude`` is the axis of the drawn fields, so a lead that fell back
+    from the 0.1 deg to the 0.25 deg source names the grid it really used."""
+    if model not in {"ecmwf", ECMWF_FINE} or cycle < ECMWF_TITLE_GRID_CUTOVER:
+        return TITLES[model]
+    spacing = abs(float(latitude[-1]) - float(latitude[0])) / (len(latitude) - 1)
+    return ECMWF_GRID_TITLE.format(grid=f"{spacing:.2f}".rstrip("0"))
+
+
 MAX_IMAGE_BYTES = 14_000_000_000
 PIPELINE_VERSION = 7
 WINTER_DIAGNOSTIC_CUTOVER = "2026111800"

@@ -61,6 +61,9 @@ The [CDS viewer](https://ssalkim.github.io/CDS/) and VTG remain in
   own, `ecmwf01` (`policy.ECMWF_FINE`), beside the 0.25 deg `ecmwf` charts. The input is ECMWF's 0.1 deg open
   data, published 2 h after the 0.25 deg files. The charts stage its messages for the weekly guidance, which
   reads the same files, so neither downloads them twice (`meteogram.sources.charts_stage`).
+- From initialization `2026122218` the ECMWF charts' title names the grid that was drawn: "ECMWF IFS 0.1° (TCo1279
+  L137)" or "ECMWF IFS 0.25° (TCo1279 L137)" (`policy.chart_title`). Other models keep their titles, and earlier
+  images are not redrawn.
 - UKMO Asia longitude wrapping starts at initialization `2026111812`. Native
   -180..180 coordinates are converted to 0..360 and the 20..180 / 180..220 slabs
   are read separately, with values and terrain flags reordered together. The

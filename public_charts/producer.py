@@ -325,7 +325,7 @@ def produce_lead(model, cycle, hour, root, existing, publish, *, force=False, ch
         if progress:
             progress("product_started", {"product": product, "domain": domain})
         frame = render(arrays, cycle, hour, product, domain, None, accumulation,
-                      model_name=MODELS[model]["name"], precipitation_hours=interval,
+                      model_name=policy.chart_title(model, cycle, arrays["latitude"]), precipitation_hours=interval,
                       precipitation_field="precipitation", source_note=MODELS[model]["attribution"],
                       pressure_only=pressure_only, upper_level_override=200 if product == "gph200" else None,
                       physical_barb_spacing=True, profile=PUBLIC_PROFILE, model_id=model,

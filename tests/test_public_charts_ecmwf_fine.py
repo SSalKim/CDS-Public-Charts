@@ -34,6 +34,17 @@ class PolicyTests(unittest.TestCase):
         self.assertTrue({"ecmwf01/2026122306", "ecmwf01/2026122218"} <= runs)
         self.assertNotIn("ecmwf01/2026122206", runs)
 
+    def test_the_title_names_the_grid_that_was_drawn(self):
+        fine, coarse = np.arange(28, 46.05, .1, dtype=np.float32), np.arange(-5, 85.1, .25)
+        for model in ("ecmwf", "ecmwf01"):
+            self.assertEqual(policy.chart_title(model, CYCLE, fine), "ECMWF IFS 0.1\u00b0 (TCo1279 L137)")
+        for latitude in (coarse, coarse[::-1]):
+            self.assertEqual(policy.chart_title("ecmwf", "2026122218", latitude), "ECMWF IFS 0.25\u00b0 (TCo1279 L137)")
+        self.assertEqual(policy.chart_title("ecmwf", "2026122212", fine), "ECMWF IFS (TCo1279 L137)")
+        for model in set(policy.TITLES) - {"ecmwf", "ecmwf01"}:
+            self.assertEqual(policy.chart_title(model, CYCLE, coarse), policy.TITLES[model])
+            self.assertEqual(policy.TITLES[model], sources.MODELS[model]["name"])
+
 
 class SourceTests(unittest.TestCase):
     def test_two_files_cut_to_korea_and_the_smaller_height_field(self):
