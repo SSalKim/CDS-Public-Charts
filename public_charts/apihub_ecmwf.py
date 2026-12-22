@@ -271,10 +271,11 @@ class Files:
             return fields
 
     def _staged(self, grid, cycle, hour, ext):
-        """The Korea (asia) fields the ECMWF ingest job already decoded (ecmwf_stage), if staged. A lead
-        the ingest is still fetching raises NotReady; any other miss means download it here."""
+        """The fields the ECMWF ingest job already decoded (ecmwf_stage), if staged. A lead the ingest is
+        still fetching raises NotReady; any other miss means download it here."""
         from . import ecmwf_stage
-        if grid != "asia" or ext or not ecmwf_stage.chart_lead(hour) or os.environ.get("ECMWF_STAGE") == "off":
+        staged = ecmwf_stage.chart_lead(hour) if grid == "asia" else hour in ecmwf_stage.NHEM_LEADS
+        if ext or not staged or os.environ.get("ECMWF_STAGE") == "off":
             return None
         try:
             from . import r2
@@ -282,7 +283,7 @@ class Files:
             if reader is None:
                 reader = self.client._stage_reader = ecmwf_stage.StageReader(
                     ecmwf_stage.public_get(r2.PUBLIC_BASE), stall_seconds=ecmwf_stage.STALL_SECONDS)
-            fields = reader.fields("asia", cycle, hour)
+            fields = reader.fields(grid, cycle, hour)
         except Exception as error:
             from .sources import NotReady
             if isinstance(error, NotReady):

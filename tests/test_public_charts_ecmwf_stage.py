@@ -23,8 +23,16 @@ def decoded(value, shape=(5, 6)):
 class FakeFiles:
     def __init__(self, work, ready_until=360):
         self.work, self.ready_until, self.calls = work, ready_until, []
+        self.nhem_calls, self.nhem_answer = [], None   # an exception to raise, or None for a file
 
-    def get(self, cycle, lead):
+    def get(self, cycle, lead, grid="asia"):
+        if grid == "nhem":
+            self.nhem_calls.append(lead)
+            if self.nhem_answer is not None:
+                raise self.nhem_answer
+            path = f"{self.work}/nhem{lead}.gb1"
+            open(path, "wb").close()
+            return path
         self.calls.append(lead)
         if lead > self.ready_until:
             raise base.NotReady("not yet")
@@ -321,6 +329,98 @@ class IngestTest(unittest.TestCase):
             self.assertIsNone(storage.get(stage.lead_key("mg", "2026121300", 0)))
             self.assertIsNotNone(storage.get(stage.done_key("2026121412")))
 
+    def nhem_run(self, answer=None, leads=(234, 240, 246, 252, 258), hours=19, state=None, passes=4):
+        """(job, files, events, storage) after some passes over the last leads of a cycle."""
+        now = datetime(2026, 12, 13, 12, 0, tzinfo=timezone.utc) + timedelta(hours=hours - 12)
+        work, out = tempfile.TemporaryDirectory(), tempfile.TemporaryDirectory()
+        self.addCleanup(work.cleanup)
+        self.addCleanup(out.cleanup)
+        storage = collector.LocalStorage(out.name)
+        if state is not None:
+            storage.put(stage.done_key(CYCLE), json.dumps(state).encode(), cache_control="x",
+                        content_type="application/json")
+        job, files, events = self.run_ingest(work.name, storage, 360, now)
+        files.nhem_answer = answer
+        tick = [0.0]
+        job.clock, job.sleep = lambda: tick[0], lambda seconds: tick.__setitem__(0, tick[0] + seconds)
+        with mock.patch.object(mg, "leads", lambda model, cycle: list(leads)), \
+                mock.patch.object(apihub_ecmwf, "decode",
+                                  side_effect=lambda path, grid, cycle, lead: {f"{grid}_{lead}": decoded(float(lead))}):
+            job.run(deadline=passes * ecmwf_ingest.POLL_SECONDS - 1, order=[CYCLE])
+        return job, files, events, storage
+
+    def test_hemisphere_files_are_staged_after_their_asia_lead(self):
+        job, files, events, storage = self.nhem_run()
+        self.assertEqual(files.nhem_calls, [240, 252])          # drawn leads and the one 12 h before, once each
+        state = json.loads(storage.get(stage.done_key(CYCLE)))
+        self.assertEqual((state["nhem"], state["nhem_failed"], state["complete"]), ([240, 252], [], True))
+        fields = stage.unpack(storage.get(stage.lead_key("nhem", CYCLE, 252)), CYCLE, 252)
+        self.assertEqual(float(fields["nhem_252"].values[0, 0]), 252.0)
+        order = [(event["event"], event["lead"]) for event in events if "lead" in event]
+        self.assertLess(order.index(("ecmwf_ingest_lead", 252)), order.index(("ecmwf_ingest_nhem", 252)))
+        self.assertLess(order.index(("ecmwf_ingest_nhem", 252)), order.index(("ecmwf_ingest_lead", 258)))
+
+    def test_an_unpublished_hemisphere_file_is_asked_again_and_holds_no_asia_lead(self):
+        job, files, _, storage = self.nhem_run(base.NotReady("not yet"))
+        state = json.loads(storage.get(stage.done_key(CYCLE)))
+        self.assertEqual(state["leads"], [234, 240, 246, 252, 258])
+        self.assertEqual((state["nhem"], state["nhem_failed"], state["complete"]), ([], [], False))
+        self.assertGreater(len(files.nhem_calls), 3)
+        self.assertEqual(set(files.nhem_calls), {240})
+
+    def test_a_failing_hemisphere_file_is_left_to_the_chart_run(self):
+        for answer in (base.SourceDeferred("kma_ecmwf_ConnectTimeout"), ValueError("bad file")):
+            job, files, events, storage = self.nhem_run(answer, passes=8)
+            state = json.loads(storage.get(stage.done_key(CYCLE)))
+            self.assertEqual(state["leads"], [234, 240, 246, 252, 258])
+            self.assertEqual((state["failed"], state["nhem"], state["nhem_failed"]), ([], [], [240, 252]))
+            self.assertTrue(state["complete"])
+            self.assertEqual(files.nhem_calls.count(240), ecmwf_ingest.LEAD_ATTEMPTS)
+
+    def test_a_spent_quota_does_not_give_the_hemisphere_file_up(self):
+        _, _, _, storage = self.nhem_run(base.SourceDeferred("kma_ecmwf_http_403"), passes=8)
+        state = json.loads(storage.get(stage.done_key(CYCLE)))
+        self.assertEqual((state["nhem"], state["nhem_failed"], state["complete"]), ([], [], False))
+
+    def test_hemisphere_files_of_older_lists_and_late_cycles_are_not_fetched(self):
+        # Collected before the ingest took nhem (no "nhem" in the list): the charts already fetched them.
+        old = {"cycle": CYCLE, "leads": [234, 240, 246], "failed": [], "complete": False}
+        _, files, _, storage = self.nhem_run(state=old)
+        self.assertEqual(files.nhem_calls, [252])
+        self.assertEqual(json.loads(storage.get(stage.done_key(CYCLE)))["nhem_failed"], [240])
+        done = {"cycle": CYCLE, "leads": [234, 240, 246, 252, 258], "failed": [], "complete": True}
+        self.assertEqual(self.nhem_run(state=done)[1].nhem_calls, [])
+        # A cycle nobody waits for any more costs no 166 MB files.
+        _, files, _, storage = self.nhem_run(hours=12 + ecmwf_ingest.GIVE_UP_HOURS + 1)
+        self.assertEqual(files.nhem_calls, [])
+        self.assertEqual(json.loads(storage.get(stage.done_key(CYCLE)))["nhem_failed"], [240, 252])
+        # A lead given up stays given up in the next run.
+        kept = {**old, "nhem": [], "nhem_failed": [240]}
+        self.assertEqual(self.nhem_run(state=kept)[1].nhem_calls, [252])
+
+    def test_hemisphere_download_uses_its_own_file_and_size_limit(self):
+        from public_charts.meteogram.ecmwf_kma import MAX_BYTES, NHEM_MAX_BYTES, KmaEcmwfFiles
+        with tempfile.TemporaryDirectory() as work:
+            files = KmaEcmwfFiles(mock.Mock(), "secret", work)
+            with mock.patch.object(files, "_download", return_value=(4, b"GRIB")) as download:
+                files.get(CYCLE, 252, "nhem")
+                files.get(CYCLE, 252)
+            (nhem, _, large), (asia, _, small) = (call.args for call in download.call_args_list)
+        self.assertEqual(nhem["file"], apihub_ecmwf.file_path("nhem", CYCLE, 252))
+        self.assertEqual(asia["file"], apihub_ecmwf.file_path("asia", CYCLE, 252))
+        self.assertEqual((large, small), (NHEM_MAX_BYTES, MAX_BYTES))
+
+    def test_cleanup_removes_the_hemisphere_files(self):
+        now = datetime(2026, 12, 15, 6, 0, tzinfo=timezone.utc)
+        with tempfile.TemporaryDirectory() as out, tempfile.TemporaryDirectory() as work:
+            storage = collector.LocalStorage(out)
+            storage.put(stage.done_key("2026121300"), stage.state_body("2026121300", [240], [], True, nhem=[240]),
+                        cache_control="x", content_type="application/json")
+            key = stage.lead_key("nhem", "2026121300", 240)
+            storage.put(key, b"x", cache_control="x", content_type="application/octet-stream")
+            self.run_ingest(work, storage, 0, now)[0].cleanup()
+            self.assertIsNone(storage.get(key))
+
     def test_cycles_window(self):
         now = datetime(2026, 12, 19, 5, 40, tzinfo=timezone.utc)
         self.assertEqual(ecmwf_ingest.cycles(now), ["2026121900", "2026121812"])
@@ -346,6 +446,30 @@ class ChartStageTest(unittest.TestCase):
                     files.fields("asia", CYCLE, 108)
                 with self.assertRaises(AssertionError):   # not a chart lead: never waits on the stage
                     files.fields("asia", CYCLE, 101)
+
+    def test_files_use_the_staged_hemisphere_fields(self):
+        now = datetime.now(timezone.utc)
+        objects = {stage.lead_key("nhem", CYCLE, 240): stage.pack({"temperature_850": decoded(280.0)}, CYCLE, 240)}
+
+        def state(**nhem):
+            objects[stage.done_key(CYCLE)] = stage.state_body(CYCLE, [240, 252], [], False, now, now, **nhem)
+        with tempfile.TemporaryDirectory() as root:
+            client = mock.Mock(root=root, hits=0, deadline=None)
+            reader = client._stage_reader = stage.StageReader(objects.get, state_ttl=0)
+            files = apihub_ecmwf.Files(client)
+            with mock.patch.object(files, "_download", side_effect=AssertionError("downloaded")):
+                self.assertEqual(float(files.fields("nhem", CYCLE, 240)["temperature_850"].values[0, 0]), 280.0)
+                state(nhem=[240])
+                self.assertFalse(reader.announced(CYCLE, 252))       # the ingest is still fetching nhem 252
+                with self.assertRaises(base.NotReady):
+                    files.fields("nhem", CYCLE, 252)
+                state(nhem=[240, 252])
+                self.assertTrue(reader.announced(CYCLE, 252))
+                for given_up in ({"nhem": [240], "nhem_failed": [252]}, {}):   # {}: an older ingest
+                    state(**given_up)
+                    self.assertTrue(reader.announced(CYCLE, 252))
+                    with self.assertRaises(AssertionError):          # downloaded here, as before
+                        files.fields("nhem", CYCLE, 252)
 
 
 class AuxAccountTest(unittest.TestCase):

@@ -43,6 +43,7 @@ METEOGRAM_UPPER = {("t", 925): "temperature_925", ("u", 925): "wind_u_925", ("v"
                    ("t", 850): "temperature_850", ("u", 850): "wind_u_850", ("v", 850): "wind_v_850",
                    ("t", 700): "temperature_700", ("gh", 500): "geopotential_height_500"}
 MAX_BYTES = 160 * 1024 * 1024
+NHEM_MAX_BYTES = 400 * 1024 * 1024   # the 0.25 deg hemisphere file is ~166 MB
 ATTEMPTS = 3
 STATIC_LOOKBACK_CYCLES = 5
 
@@ -77,18 +78,24 @@ class KmaEcmwfFiles:
         self.blocked_until = None
         self.now = lambda: datetime.now(timezone.utc)
 
-    def get(self, cycle, lead):
+    def get(self, cycle, lead, grid="asia"):
+        """``grid``: "asia" (0.1 deg, the default) or "nhem" (0.25 deg, the charts' hemisphere file)."""
         if not self.auth_key:
             raise KmaEcmwfError("KMA_APIHUB_AUTH_KEY is not set")
         if self.blocked_until is not None:
             if self.now() < self.blocked_until:
                 raise base.SourceDeferred("kma_ecmwf_quota_wait")
             self.blocked_until = None
-        params = {"file": file_path(cycle, lead), "authKey": self.auth_key}
+        if grid == "nhem":
+            from ..apihub_ecmwf import file_path as chart_path
+            path, limit = chart_path("nhem", cycle, lead), NHEM_MAX_BYTES
+        else:
+            path, limit = file_path(cycle, lead), MAX_BYTES
+        params = {"file": path, "authKey": self.auth_key}
         handle, target = tempfile.mkstemp(suffix=".gb1", dir=self.work)
         os.close(handle)
         try:
-            size, head = self._download(params, target)
+            size, head = self._download(params, target, limit)
         except BaseException:
             os.unlink(target)
             raise
@@ -101,7 +108,7 @@ class KmaEcmwfFiles:
         self.bytes += size
         return target
 
-    def _download(self, params, target):
+    def _download(self, params, target, limit=MAX_BYTES):
         from ..apihub_ecmwf import READ_TIMEOUT, check_rate
         for attempt in range(ATTEMPTS):
             try:
@@ -124,7 +131,7 @@ class KmaEcmwfFiles:
                             if len(head) < 200:
                                 head += chunk[:200 - len(head)]
                             size += len(chunk)
-                            if size > MAX_BYTES:
+                            if size > limit:
                                 raise KmaEcmwfError("KMA ECMWF file larger than expected")
                             stream.write(chunk)
                             # A trickling transfer is cut and asked again (apihub_ecmwf.SLOW_AFTER_SECONDS).

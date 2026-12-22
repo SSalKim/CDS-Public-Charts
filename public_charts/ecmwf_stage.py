@@ -9,6 +9,9 @@ collector and the chart pipeline no longer download the same ~68 MB file:
 * ``asia-{lead}``  the chart decode (``apihub_ecmwf.decode(..., "asia")``) for every lead the Korea
                    diagnostics read (``CHART_LEADS``), read back by ``apihub_ecmwf.Files`` before it
                    downloads.
+* ``nhem-{lead}``  the chart decode of the 0.25 deg hemisphere file (166 MB) for ``NHEM_LEADS`` (12-22):
+                   the chart runs downloaded it themselves, 18-22 times a cycle for 11 files, and on
+                   12-22 00Z could not connect to APIHUB at all while the ingest could.
 * ``done.json``    which leads are staged, which the ingest gave up on, and a heartbeat. A consumer
                    that finds no object waits while the heartbeat is fresh and downloads itself
                    otherwise, so a dead ingest costs nothing but the old duplicate download. The
@@ -32,6 +35,10 @@ CROP = (31.0, 41.0, 122.0, 134.5)
 # runner downloaded ~40 asia files (0-141 h, ~2.6 GB) one at a time before the first 252 h chart
 # (12-20 00Z: 07:31-08:00 UTC, first chart 17:01 KST, later than the open data).
 CHART_LEADS = frozenset(range(0, 145, 3)) | frozenset(range(150, 361, 6))
+# Hemisphere files of the self-made 252-360 h charts: each drawn lead and the one 12 h before it (the
+# 12 h precipitation window).
+NHEM_WINDOW = 12
+NHEM_LEADS = tuple(range(240, 361, NHEM_WINDOW))
 FRESH_SECONDS = 360
 # A chart consumer stops waiting for a lead when the ingest has staged nothing for this long although
 # its heartbeat is fresh (stuck on connection timeouts: 12-21 00Z it heartbeat for 55 min without a lead).
@@ -96,13 +103,16 @@ def unpack(blob, cycle, lead):
                              item["m"]) for key, item in header["fields"].items()}
 
 
-def state_body(cycle, leads, failed, complete, now=None, progress=None):
-    """``progress``: when the ingest last staged a lead of this cycle (None before the first)."""
+def state_body(cycle, leads, failed, complete, now=None, progress=None, nhem=None, nhem_failed=()):
+    """``progress``: when the ingest last staged a lead of this cycle (None before the first).
+    ``nhem``: the staged hemisphere leads (None: an ingest that does not collect them)."""
     now = now or datetime.now(timezone.utc)
     record = {"cycle": cycle, "leads": sorted(leads), "failed": sorted(failed), "complete": bool(complete),
               "updated": now.isoformat(timespec="seconds")}
     if progress is not None:
         record["progress"] = progress.isoformat(timespec="seconds")
+    if nhem is not None:
+        record["nhem"], record["nhem_failed"] = sorted(nhem), sorted(nhem_failed)
     return json.dumps(r2_refusals.mark(record), separators=(",", ":")).encode("utf-8")
 
 
@@ -148,11 +158,19 @@ class StageReader:
             return self.clock() - progress <= self.stall_seconds
         return True
 
+    def nhem_pending(self, cycle, lead):
+        """The ingest collects this hemisphere lead and has neither staged it nor given it up."""
+        state = self.state(cycle) or {}
+        return (lead in NHEM_LEADS and state.get("nhem") is not None
+                and lead not in state["nhem"] and lead not in state.get("nhem_failed", ()))
+
     def announced(self, cycle, lead):
-        """True once the ingest has staged this lead, False while it is alive and has not, else None
-        (no ingest, stuck, finished without the lead): the caller looks elsewhere."""
+        """True once the ingest has staged what a chart of this lead reads, False while it is alive and
+        has not, else None (no ingest, stuck, finished without the lead): the caller looks elsewhere.
+        A hemisphere file the ingest gave up does not hold the lead: the chart run downloads that one."""
         state = self.state(cycle)
-        if state and lead in state.get("leads", ()):
+        if state and lead in state.get("leads", ()) and not any(
+                self.nhem_pending(cycle, needed) for needed in (lead - NHEM_WINDOW, lead)):
             return True
         return False if self.alive(cycle, lead) else None
 
@@ -163,7 +181,7 @@ class StageReader:
                 return unpack(blob, cycle, lead)
         except Exception:
             pass
-        if self.alive(cycle, lead):
+        if self.alive(cycle, lead) and (kind != "nhem" or self.nhem_pending(cycle, lead)):
             from .sources import NotReady
             raise NotReady(f"ECMWF {cycle} +{lead}h is not staged yet")
         return None
