@@ -81,6 +81,8 @@ def main(argv=None):
         verifier = job.Verifier(storage, session=session, auth_key=key, work=args.work, emit=emit, max_dz=max_dz, private=private,
                                 deadline=time.monotonic() + args.minutes * 60)
         verifier.run(steps, upper_models=models)
+    if verifier.unreachable:
+        print("::warning::KMA APIHUB did not answer this runner; stored observations are unchanged and the next hourly run asks again")
     errors = verifier.summary["errors"]
     return 1 if errors and not (verifier.summary["upper_leads"] or verifier.summary["obs_days"] or verifier.summary["scored"]) else 0
 
