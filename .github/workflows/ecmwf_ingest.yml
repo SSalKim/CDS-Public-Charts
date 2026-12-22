@@ -13,6 +13,8 @@ on:
         default: '55'
 permissions:
   contents: read
+  # ecmwf_ingest.successor_queued: a run stuck on connection failures leaves only if another is queued.
+  actions: read
 concurrency:
   # One ingest at a time; the Worker keeps one more waiting behind the running one.
   group: cds-ecmwf-ingest
@@ -52,6 +54,7 @@ jobs:
           PUBLIC_CHARTS_R2_SECRET_ACCESS_KEY: ${{ secrets.PUBLIC_CHARTS_R2_SECRET_ACCESS_KEY }}
           PUBLIC_CHARTS_R2_BUCKET: ${{ secrets.PUBLIC_CHARTS_R2_BUCKET }}
           KMA_APIHUB_AUTH_KEY: ${{ secrets.KMA_APIHUB_AUTH_KEY }}
+          GITHUB_TOKEN: ${{ github.token }}
           MINUTES: ${{ inputs.minutes }}
           DRY_RUN: ${{ inputs.dry_run }}
         run: |
