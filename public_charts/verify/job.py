@@ -107,7 +107,8 @@ class Verifier:
         self.upper_factory = upper_factory or self.http_upper
         self.max_dz = max_dz
         self.summary = {"upper_leads": 0, "obs_days": [], "scored": [], "errors": []}
-        self.unreachable = False  # KMA APIHUB does not answer this runner (fetch_obs)
+        self.unreachable = False  # no hour of a day came back, so the other KMA calls are skipped (fetch_obs)
+        self.no_answer = False    # ... because no request got an HTTP answer; another runner may get through
         self._json_cache = {}
 
     def expired(self):
@@ -336,6 +337,7 @@ class Verifier:
                         # Nothing came back at all: the host is unreachable from here, so the sonde and daily
                         # statistics calls and older days would only repeat the timeouts. The next run tries again.
                         self.unreachable = True
+                        self.no_answer = bool(value.get("no_answer"))
                         self.emit({"event": "verify_obs_unreachable", "day": day})
                         return
                 if kind == "asos" and not count:

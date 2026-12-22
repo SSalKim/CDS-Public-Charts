@@ -82,7 +82,11 @@ def main(argv=None):
                                 deadline=time.monotonic() + args.minutes * 60)
         verifier.run(steps, upper_models=models)
     if verifier.unreachable:
-        print("::warning::KMA APIHUB did not answer this runner; stored observations are unchanged and the next hourly run asks again")
+        print("::warning::No observations from KMA APIHUB; the stored ones are unchanged and a later run asks again")
+    if verifier.no_answer and not args.dry_run and os.environ.get("GITHUB_OUTPUT"):
+        # verify.yml then asks again from a new runner after a few minutes.
+        with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+            output.write("no_answer=true\n")
     errors = verifier.summary["errors"]
     return 1 if errors and not (verifier.summary["upper_leads"] or verifier.summary["obs_days"] or verifier.summary["scored"]) else 0
 
