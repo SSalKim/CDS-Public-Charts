@@ -12,6 +12,12 @@ CYCLE_STEP = {"aifs": 6, "gfs": 6, "aigfs": 6, "cmc": 12, "ecmwf": 6, "icon": 6,
 # KMA ECMWF images, which stop at 240 h.
 EXTENSION_CUTOVER = "2026112212"
 ECMWF_EXTENSION_HOURS = tuple(range(252, 361, 12))
+# From this cycle ECMWF 00/12Z also gets our own Korea charts for KMA's leads (0-240 h), drawn from the
+# 0.1 deg asia files the ingest already stages (ecmwf_stage), so nothing more is downloaded. KMA's own
+# Korea images are 0.25 deg; the viewer lets the reader choose. No Asia charts: KMA's stay in use.
+# None makes none.
+ECMWF_KOREA_CUTOVER = "2026122212"
+ECMWF_KOREA_HOURS = tuple(range(0, 85, 3)) + (90, 96) + tuple(range(108, 241, 12))
 SOURCE_CHECK_DELAY = timedelta(hours=3)
 MODEL_SOURCE_CHECK_DELAY = {"icon": timedelta(hours=2, minutes=30)}
 # Until shortly before a model's usual first input a cycle is probed every 10 minutes, not every
@@ -30,6 +36,8 @@ FAST_PROBE_AFTER = {**{(model, hour): timedelta(hours=h, minutes=m) for model, (
 # after the cycle (12-18: h252 16:00 KST, h360 16:36 KST), half an hour before the open data, so the
 # 1-minute probing starts at 6:45 instead of 7:20 (12-20 00Z: first seen only at 07:30 UTC).
 APIHUB_FAST_PROBE_AFTER = timedelta(hours=6, minutes=45)
+# The ingest stages its first lead about 5 h 50 min after the cycle; the Korea-only leads follow its list.
+KOREA_FAST_PROBE_AFTER = timedelta(hours=5, minutes=35)
 ZERO_ACRAIN_CUTOVER = "2026111612"
 MODEL_START_CYCLE = {"ecmwf": "2026111606", "icon": "2026111612", "ukmo": "2026111800"}
 TITLES = {"aifs": "ECMWF AIFS-Single (N320)", "gfs": "NCEP GFS (C768 L127)",
@@ -162,6 +170,12 @@ def ukmo_full_catalog(cycle,hour):
     return parse_cycle(cycle).hour in (6,18) or hour>144
 
 
+def korea_only(model, cycle, hour):
+    """ECMWF 00/12Z leads KMA also draws: our Korea charts only, from the ingest's staged asia files."""
+    return (model == "ecmwf" and ECMWF_KOREA_CUTOVER is not None and cycle >= ECMWF_KOREA_CUTOVER
+            and hour <= 240 and parse_cycle(cycle).hour in (0, 12))
+
+
 def ukmo_gate_hour(cycle,hour):
     return None if parse_cycle(cycle).hour in (6,18) else min(hour,144)
 
@@ -201,7 +215,7 @@ def hours(model, cycle=None):
     if model in {"aifs", "aigfs", "gfs"} and extended(cycle):
         maximum = 360
     if model == "ecmwf" and cycle and parse_cycle(cycle).hour in (0, 12):
-        return ECMWF_EXTENSION_HOURS
+        return (ECMWF_KOREA_HOURS if korea_only(model, cycle, 0) else ()) + ECMWF_EXTENSION_HOURS
     if model=="ukmo":
         if cycle and parse_cycle(cycle).hour in (6,18):
             return tuple(range(0,70,3))
@@ -298,7 +312,7 @@ def source_check_delay(model=None):
     return MODEL_SOURCE_CHECK_DELAY.get(model, SOURCE_CHECK_DELAY)
 
 
-def source_probe_wait(model, cycle, now):
+def source_probe_wait(model, cycle, now, hour=None):
     """Extra wait before re-probing a missing input: up to 10 minutes before the usual window, else 0."""
     if now.tzinfo is None:
         raise ValueError("Timezone-aware time required")
@@ -307,7 +321,8 @@ def source_probe_wait(model, cycle, now):
     if model == "ecmwf" and start.hour in (0, 12):
         from . import apihub_ecmwf
         if apihub_ecmwf.use(model, cycle):
-            offset = APIHUB_FAST_PROBE_AFTER
+            offset = (KOREA_FAST_PROBE_AFTER if hour is not None and korea_only(model, cycle, hour)
+                      else APIHUB_FAST_PROBE_AFTER)
     remaining = 0 if offset is None else (start + offset - now).total_seconds()
     return min(SLOW_PROBE_SECONDS, max(0, remaining))
 
@@ -394,14 +409,16 @@ def key(model, cycle, hour, product, domain):
 def expected_keys(model, cycle, hour):
     if model=="ukmo" and not ukmo_full_catalog(cycle,hour):
         return {key(model,cycle,hour,product,"hkor") for product in precipitation_products(model,cycle,hour)}
+    domains = ("hkor",) if korea_only(model, cycle, hour) else ("asia", "hkor")
     keys = {key(model, cycle, hour, product, domain)
-            for product in products(cycle) for domain in ("asia", "hkor")}
-    keys.add(key(model, cycle, hour, "surfce", "asia"))
+            for product in products(cycle) for domain in domains}
+    if "asia" in domains:
+        keys.add(key(model, cycle, hour, "surfce", "asia"))
     # Korea's rain-only aliases share one physical file.
     for product in ("surfce", *precipitation_products(model, cycle, hour)):
         keys.add(key(model, cycle, hour, product, "hkor"))
     keys |= {key(model, cycle, hour, product, domain)
-             for product in surface_products(cycle) for domain in ("asia", "hkor")}
+             for product in surface_products(cycle) for domain in domains}
     return keys
 
 

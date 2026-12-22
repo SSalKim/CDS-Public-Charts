@@ -118,7 +118,8 @@ def probe_source(target):
                 "source_host":urlsplit(r2.PUBLIC_BASE).hostname,"probe_kind":"stage",
                 "request_started_at":requested,"detected_at":datetime.now(timezone.utc).isoformat(),
                 "last_modified":None,"retry_after":60}
-    if announced is False:
+    if announced is False or policy.korea_only(*identity(target)):
+        # Korea-only leads are drawn from staged files alone: without the ingest they simply wait.
         # The ingest asks APIHUB for this lead every few seconds; asking again from here only adds load.
         return {"available":False,"retry_after":STAGE_INTERVAL_SECONDS,"error":None}
     urls=probe_sources(target)
@@ -232,7 +233,7 @@ class SourceMonitor:
         if status is True:
             self.flowing.add(key[:2])
         elif key[:2] not in self.flowing:
-            retry=max(retry,policy.source_probe_wait(target["model"],target["cycle"],self.wall()))
+            retry=max(retry,policy.source_probe_wait(target["model"],target["cycle"],self.wall(),target["hour"]))
         elif (status is False and not result.get("rate_limited") and not _apihub(target)
               and target["model"] not in SLOW_PROBE_MODELS):
             retry=min(retry,FLOWING_INTERVAL_SECONDS)
