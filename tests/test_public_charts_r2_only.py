@@ -1,4 +1,5 @@
 import argparse
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import os
@@ -38,8 +39,8 @@ class DriveStore(FakeStore):
         return {**record, "file_id": file_id, "url": r2.DRIVE_URL.format(file_id)}
 
 
-def produce(root, store, client, hours=(0,)):
-    args = argparse.Namespace(models=["gfs"], cycle=CYCLE, hours=list(hours), start_cycle=None, dry_run=False,
+def produce(root, store, client, hours=(0,), model="gfs", cycle=CYCLE):
+    args = argparse.Namespace(models=[model], cycle=cycle, hours=list(hours), start_cycle=None, dry_run=False,
                               workdir=root / "work", local=False, max_leads=1, force=False, workers=1, cache_root=None,
                               max_bytes=1_000_000, manifest=root / "manifest.json", publish_incremental=True, fail_fast=True)
     publisher = r2.R2Publisher(client, emit=lambda item: None)
@@ -77,6 +78,22 @@ class R2OnlyRunTests(unittest.TestCase):
             status, again = produce(root, store, client)
             self.assertEqual(status, 0)
             self.assertEqual({r["file_id"] for r in again["charts"]}, {r["file_id"] for r in manifest["charts"]})
+
+    def test_every_model_reaches_the_public_index(self):
+        """ecmwf01 stopped all production on 12-23: its images had no valid R2 name."""
+        now = datetime.now(timezone.utc)
+        for model in policy.RETENTION:
+            cycle = next(name for name in ((now - timedelta(hours=hours)).strftime("%Y%m%d%H") for hours in range(6, 60))
+                         if int(name[8:]) % 6 == 0 and policy.supports_cycle(model, name))
+            hour = policy.hours(model, cycle)[0]
+            with self.subTest(model), tempfile.TemporaryDirectory() as directory, \
+                    patch.dict(policy.MODEL_START_CYCLE, {model: "2026010100"}), \
+                    patch.object(policy, "KMA_GATED_MODELS", frozenset()):
+                store, client = DriveStore(), Client()
+                status, manifest = produce(Path(directory), store, client, (hour,), model, cycle)
+                self.assertEqual((status, store.uploads), (0, []))
+                self.assertTrue(manifest["charts"])
+                self.assertIn(f"{model}/{cycle}", json.loads(client.objects[r2.INDEX_KEY])["runs"])
 
     def test_a_failed_r2_upload_falls_back_to_drive(self):
         with tempfile.TemporaryDirectory() as directory:

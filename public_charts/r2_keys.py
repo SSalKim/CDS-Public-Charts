@@ -64,7 +64,7 @@ class Kind:
         return key
 
 
-MODEL = Field(r"[a-z]+")
+MODEL = Field(r"[a-z]+[0-9]*")                                 # ecmwf01 is a model too
 CYCLE = Field(r"\d{10}")                                        # YYYYMMDDHH
 DAY = Field(r"\d{8}")
 LEAD = Field(r"\d{3}", lambda hour: f"{int(hour):03}")
