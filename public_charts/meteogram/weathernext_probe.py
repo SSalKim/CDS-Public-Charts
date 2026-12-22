@@ -121,10 +121,6 @@ def arrays(bucket, root, emit):
 
 def decode_chunk(bucket, root, name, meta, cap):
     """Mean, min and max of the first stored chunk of an array (a whole object, at most ``cap`` bytes)."""
-    import asyncio
-    import numpy as np
-    import zarr
-    from zarr.core.buffer import default_buffer_prototype
     objects = sorted((item for item in bucket.list(f"{root}{name}/c/", None, 1)[1]), key=lambda item: item[0])
     if not objects:
         raise ProbeError("no chunk objects")
@@ -132,6 +128,11 @@ def decode_chunk(bucket, root, name, meta, cap):
     started = time.monotonic()
     body = bucket.read(first, cap)
     seconds = time.monotonic() - started
+    # Not in the chart requirements; the workflow installs zarr for this command only.
+    import asyncio
+    import numpy as np
+    import zarr
+    from zarr.core.buffer import default_buffer_prototype
     store = zarr.storage.MemoryStore()
     prototype = default_buffer_prototype()
 
@@ -141,7 +142,6 @@ def decode_chunk(bucket, root, name, meta, cap):
     asyncio.run(fill())
     index = [int(part) for part in first.rsplit("/c/", 1)[1].split("/")]
     outer = layout(meta)[0]
-    # One inner row is enough to prove the decode; the chunk itself is already here.
     where = tuple(slice(i * n, min((i + 1) * n, size)) for i, n, size in zip(index, outer, meta["shape"]))
     values = np.asarray(zarr.open_array(store, mode="r")[where], dtype="float64")
     return {"object": first[len(root):], "bytes": len(body), "seconds": round(seconds, 2),

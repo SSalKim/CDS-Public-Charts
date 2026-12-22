@@ -9,7 +9,7 @@
 - **도메인**: 뷰어는 `cds3.uzo1o1.party`, R2 이미지는 `cds.uzo1o1.party`(버킷 cds-public-charts). cds4와 github.io는 12월 중순까지 레거시로 유지한다.
 - **스케줄러**: Cloudflare Worker(`cloudflare/worker.js`)가 1분마다 생산 런을 dispatch한다. **GitHub push로는 배포되지 않는다.** 사용자가 대시보드에 코드를 붙여 넣어 배포한다.
 - **멈춤 알림(12-22, 사용자)**: 별도 Worker `cloudflare/watch.js`가 10분마다 R2 공개 상태 파일만 읽어 일기도 생산 멈춤·모델별 지연·ECMWF 수신 멈춤·관측 멈춤·R2 저장 거절을 사용자 디스코드로 한 번씩만 알린다(풀리면 조용히 한 번). 모델별 기준 시각은 `public_charts/watch_targets.py`에 있고 생산 심장박동(`status/coordinator.json`의 `due`)으로 전달되므로, 바꿀 때 Worker를 다시 배포하지 않는다. 저장 거절은 `r2_refusals.py`가 모아 각 작업의 상태 파일 `refused`에 싣는다. 새 모델을 넣으면 `LIMITS`에도 넣는다. 설치는 `cloudflare/README.md`.
-- **Meteogram**: `meteogram.yml`(GitHub 호스팅, 수동 dispatch, `dry_run` 기본 true, 명령 collect/stations/dem/probe-kma-ecmwf/probe-kma-kim)이 R2 `meteogram/`에 쓴다. 생산 런과 분리되어 있다. 결정 사항은 8장.
+- **Meteogram**: `meteogram.yml`(GitHub 호스팅, 수동 dispatch, `dry_run` 기본 true, 명령 collect/stations/dem/probe-kma-ecmwf/probe-kma-kim/probe-weathernext)이 R2 `meteogram/`에 쓴다. 생산 런과 분리되어 있다. 결정 사항은 8장.
 - **검증**: `verify.yml`(GitHub 호스팅, 하루 4번 cron `35 2,8,14,20 * * *` 실제 실행 + 매시 관측만(`obs`, Meteogram OBS용) + 수동 dispatch는 `dry_run` 기본 true, 명령 run/obs/probe-kma-obs/probe-kma-kim-upper)이 R2 `verify/`에 쓴다. 지상 예보는 Meteogram 지점 묶음을 그대로 쓴다. 뷰어는 CDS `verify.html`. 결정 사항은 9장.
   - 매시 관측은 GitHub cron `10 * * * *`만으로는 자주 빠져서(12-19 밤 8번 중 2번만 실행, OBS가 10KST에 멈춤) Worker가 meteogram 트리거의 14분 틱에 `verify.yml`을 `command: obs`로 dispatch한다(대상 `verify-obs`, 미완료 verify 런이 있으면 건너뜀, Cron Trigger 추가 없음). GitHub cron은 예비로 남긴다.
   - 전체 검증(12-22, 사용자): GitHub가 하루 4번 예약을 몇 시간씩 늦추거나 빼먹어서, 예약 시각(02:35·08:35·14:35·20:35 UTC)이 지난 뒤 처음 도는 자동 실행(Worker의 매시 `obs` 포함)이 전체 검증을 하고, 나머지는 관측만 받는다. 마지막 전체 실행은 공개 `verify/summary.json`의 `updated_at`으로 안다(`public_charts/verify/due.py`). Worker 재배포는 필요 없다.
@@ -153,6 +153,7 @@
    - 뷰어(CDS #40 후속): index 사이클 항목의 `grid_note`·`variant`로 출처(ECMWF 00/12Z APIHUB 0.1°, 06/18Z open data 0.1°)를 표시하고, `estimated`(AIGFS `td2m`)는 점선과 "추정"으로 그린다.
 5. **Meteogram 뷰어 후속 (CDS, 낮은 우선순위)**: 지도 클릭으로 위경도 선택, 관측값 겹치기(보류 중), 다중모델 평균·범위.
 6. **검증 후속**: 전운량, 지점별 BIAS 지도(월별 지점 합계), Meteogram에 관측값 겹치기(`verify/obs/asos` 재사용)와 지점별 최근 BIAS 표시.
+7. **WeatherNext 3 GCS 후속 (12-23)**: 접속은 확인했다(8장). 어디에 붙일지는 사용자 결정 대기. 시크릿 `GCP_PROJECT_ID`는 프로젝트 ID 형식이 아니라 구글이 거절한다(사용자가 고칠 것).
 
 ## 8. Meteogram 결정 사항 (12-13)
 - 영역 33.0~38.7N, 124.5~132.0E. 모델마다 공개 자료 중 가장 촘촘한 원래 격자를 그대로 자른다. GFS는 sflux 가우시안(약 0.117°)이고, 해면기압만 pgrb2 0.25°를 이중선형 보간한다.
@@ -172,6 +173,10 @@
 - 순서(12-19 핫픽스): 모델별 최신 사이클을 한 묶음(tier)으로 두고, 그 묶음이 다 찰 때까지(시간 조각 단위로 돌려가며) 먼저 채운 뒤에야 이전 사이클로 넘어간다. 이전에는 한 조각(240초)만 채우고 오래된 사이클들을 다 돌아서 ECMWF·UKMO 최신 사이클이 런당 8~12리드씩만 늘었다.
 - 시간 조각(12-18): collect는 모델·사이클 하나를 최대 240초(`SLICE_SECONDS`)만 채우고 다음으로 넘어가며, 덜 찬 사이클은 한 바퀴 뒤에 다시 이어 받는다. 첫 실제 런에서 ECMWF APIHUB(리드당 약 60초)가 20분 예산을 다 써서 ICON·UKMO·AIGFS·KIM이 멈췄기 때문이다.
 - 지연 단축(12-19, 사용자): 측정해 보니 00Z 기준 GFS·CMC·ICON·AIGFS는 원자료 뒤 중앙값 5~7분(최대 14~20분)이었고, 원인은 10분 Cron, 런이 끝날 때만 index 저장, UKMO 구간 읽기였다. 그래서 (1) 사이클을 게시할 때마다 index를 저장하고, 예외가 나도 저장한다. 바뀐 옛 객체는 index 저장 뒤에 지운다. (2) collect 런은 20분 예산 동안 머물며, 새 리드가 없으면 60초(`--poll-seconds`) 뒤 다시 본다. 격자는 런 안에서 메모리에 둔다. (3) Worker가 일기도처럼 실행 중인 런 뒤에 대기 런 하나를 세운다(실행 1 + 대기 1). (4) UKMO는 Meteogram에서만 파일을 통째로 받는다(`NativeReader(whole_file=True)`, 약 7~8 MB, 필드당 약 1초, 구간 읽기는 약 3초에 h5py 전역 잠금으로 직렬화됨). 박스만 Range로 읽는 방식은 요청 수가 그대로라 빨라지지 않았다.
+- **WeatherNext 3 GCS(12-23 확인, `probe-weathernext`)**: 승인된 서비스 계정(시크릿 `GCP_SA_KEY`)으로 두 버킷이 열린다. 폴더는 `.../2026_to_present/{YYYYMMDD}_{HH}hr_01_preds/predictions.zarr`(Zarr v3)이고 2026-01-01 00Z부터 매시 런이 남아 있다. 12-22 12Z 런은 18:28Z에 생기고 통계는 18:40~19:30Z(사이클 후 7.5시간)에 다 올라왔다.
+  - 통계 `weathernext3_statistics_spatial`(읽기 무료): 지상만, 평균·p10~p90, 1~360h 1시간 간격, 0.1°(지점용 기온·이슬점은 0.05°). 조각이 전 지구 1리드(요소당 약 18~24 MB)라 한반도만 받을 수 없다: 가이던스 6요소 360h면 사이클당 약 43 GB.
+  - 멤버 `weathernext3_spatial`(요청자 부담, us-east1): 64멤버. 등압면은 0.25°·6시간·13층(기온·고도·바람·비습·연직속도), 조각은 멤버·리드·층마다 약 3 MB. 한 요소·층·리드의 평균에 약 200 MB가 들어 버킷 밖으로 내려받지 말고 us-east1 안에서 평균을 낸 뒤 아시아만 내보낸다.
+  - **약관(2026-09-03판)**: 대상 시각이 1시간 지나지 않은 값은 한국 거주자·한국 내 사용을 구글의 서면(이메일) 동의 없이는 금하고, 색칠·자르기만 한 그림도 원자료로 보아 공개를 금한다. 1시간 지난 값은 CC BY 4.0이라 자유롭다. 동의를 확인하기 전에는 코드가 지난 값만 읽는다.
 - 보관 기본 14일(`METEOGRAM_KEEP_DAYS`). index.json이 유일한 상태이고, 격자·묶음은 rev가 붙은 immutable 객체다.
 - 뷰어(12-13, CDS #40): `meteogram.html` + `meteogram-core.js`(형식 해석·격자 선택, `grid.py`와 같은 결과를 픽스처 테스트로 확인) + `meteogram.js`. 모델마다 선택한 사이클 이하의 최신 사이클을 쓴다(CMC 06/18 없음). 강수 기본은 6시간 합(구간이 다 차야 표시). 바람깃은 kt. 시각은 KST. 격자 형식이나 선택 규칙을 바꾸면 `meteogram-core.js`와 CDS `tests/fixtures`도 함께 바꾼다.
 - 최고·최저기온(12-18, 사용자): Meteogram 기온 그래프에 2 m 최고·최저기온을 함께 그린다(돌풍은 쓰지 않음, AIFS·AIGFS는 자료가 없어 제외). 격자·묶음에 선택 요소 `tmax`·`tmin`과 헤더 `extreme_start`(리드별 구간 시작 시각)를 더했고, 구간은 원자료 그대로다: ECMWF 3시간(144h 뒤 6시간, `mx2t3`/`mx2t6`), GFS sflux 6시간 묶음(`TMAX`/`TMIN`, 18-19…18-24h), UKMO 1·3·6시간 파일, CMC `AirTemp-Max/Min`·ICON `TMAX_2M/TMIN_2M`은 GRIB 구간, KIM은 영역 API `tmax`/`tmin`(직전 리드부터로 가정, API로는 미확인). 없거나 이상하면 그 리드만 빠지고 나머지는 게시된다. 이전 6요소 격자 파일도 읽힌다. 뷰어는 겹치는 GFS 중간 구간을 빼고, 구간 끝 기온보다 낮은 최고(높은 최저)는 그 기온까지 넓혀 그린다.

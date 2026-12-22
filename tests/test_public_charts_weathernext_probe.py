@@ -65,6 +65,7 @@ class WeatherNextProbe(unittest.TestCase):
         chunks = [params["prefix"] for _, _, params in google.calls if "/c/" in params.get("prefix", "")]
         self.assertTrue(chunks)
         read = [path for _, path, params in google.calls if params.get("alt") and "/c/" in path]
+        self.assertTrue(read)
         self.assertTrue(all("20261130_00hr" in path for path in read))
         array = next(event for event in events if event["event"] == "weathernext_array")
         self.assertEqual((array["inner"], array["codecs"]), ([1, 100, 100], ["sharding_indexed", "zstd"]))
