@@ -28,6 +28,11 @@ def family(key):
     return "/".join(str(key).split("/")[:2])[:60]
 
 
+def chart_family(model):
+    """The family of a model's chart images, for a refusal that never had a key."""
+    return "/".join(("charts", str(model)))
+
+
 def reason(error):
     status = (getattr(error, "details", None) or {}).get("http_status")
     if status is not None:
@@ -37,8 +42,12 @@ def reason(error):
 
 def note(key, error, *, now=None, file=None):
     """Never raises: the caller is already handling ``error``."""
+    note_reason(family(key), reason(error), now=now, file=file)
+
+
+def note_reason(name, why, *, now=None, file=None):
     try:
-        line = json.dumps({"family": family(key), "reason": reason(error),
+        line = json.dumps({"family": name, "reason": why,
                            "at": (now or datetime.now(timezone.utc)).isoformat(timespec="seconds")})
         with open(file or path(), "a", encoding="utf-8") as stream:
             stream.write(line + "\n")
@@ -46,7 +55,7 @@ def note(key, error, *, now=None, file=None):
         pass
 
 
-def _transient(value):
+def transient(value):
     return value == "transport" or value in ("http 429", "http 500", "http 502", "http 503", "http 504")
 
 
@@ -66,7 +75,7 @@ def summary(*, file=None):
         except (ValueError, KeyError, TypeError):
             continue   # a line another process is still writing
     kept = [{"family": name, "reason": why, "count": count, "last": last}
-            for (name, why), (count, last) in groups.items() if count >= TRANSIENT_MIN or not _transient(why)]
+            for (name, why), (count, last) in groups.items() if count >= TRANSIENT_MIN or not transient(why)]
     return sorted(kept, key=lambda item: (-item["count"], item["family"], item["reason"]))[:MAX_ITEMS]
 
 

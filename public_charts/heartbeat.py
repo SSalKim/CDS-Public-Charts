@@ -12,6 +12,7 @@ import json
 import threading
 import time
 
+from . import r2_refusals
 from .r2_keys import STATUS_COORDINATOR
 
 KEY = STATUS_COORDINATOR
@@ -85,3 +86,5 @@ class CoordinatorHeartbeat:
         self.stop.set()
         if self.thread is not None:
             self.thread.join(timeout=timeout)
+            if r2_refusals.summary():   # a short run may end before the next write, and the stall alert reads this
+                self.write()

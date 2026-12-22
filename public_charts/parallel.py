@@ -437,6 +437,8 @@ class LeadQueue:
         self.source_ready_at = {}
         self.attempts = 0
         self.retry_after = {}
+        # Models whose images R2 refuses rest until this time (storage_failures.py).
+        self.resting = {}
         self.local_retry_until = {}
         # Leads the helper already failed or let expire stay with the GitHub runner for this run.
         self.remote_excluded = set()
@@ -472,6 +474,8 @@ class LeadQueue:
             return
         now = time.monotonic()
         for index,model in enumerate(self.order):
+            if self.resting.get(model,0) > now:
+                continue
             active_count = sum(item == model if isinstance(item,str) else item[0] == model for item in active)
             limit = self.model_parallel_limit
             if preparing:
@@ -603,7 +607,7 @@ class LeadQueue:
                 for target in targets:
                     model,cycle,hour = identity = target["model"],target["cycle"],target["hour"]
                     if (identity not in self.source_ready or identity in self.blocked
-                            or (model,cycle) in self.blocked
+                            or (model,cycle) in self.blocked or self.resting.get(model,0) > now
                             or max(self.retry_after.get((model,cycle),0),self.retry_after.get(identity,0)) > now):
                         continue
                     expected = self.expected(target)
@@ -654,6 +658,23 @@ class LeadQueue:
                 self.blocked.add(cycle_key)
 
     @_queue_locked
+    def rest(self, name, seconds):
+        """Leave a model ("gfs") or one lead ("gfs/2026122212/048") alone for a while."""
+        model,*lead = name.split("/")
+        until = time.monotonic()+seconds
+        if lead:
+            self.retry_after[model,lead[0],int(lead[1])] = until
+        else:
+            self.resting[model] = until
+
+    @_queue_locked
+    def not_stored(self, target, keys):
+        """Drawn, but R2 did not take these images: the lead is still to do."""
+        self.existing.difference_update(keys)
+        identity = target["model"],target["cycle"],target["hour"]
+        self.retry_after[identity] = max(self.retry_after.get(identity,0),time.monotonic()+self.retry_seconds)
+
+    @_queue_locked
     def prefer_local_retry(self,target,*,seconds=None):
         if seconds is not None or target["model"]=="icon":
             self.local_retry_until[target["model"],target["cycle"],target["hour"]]=time.monotonic()+(seconds or 180)
@@ -669,10 +690,12 @@ class LeadQueue:
 
     @_queue_locked
     def monitor_targets(self, lookahead=4):
-        groups = {}
+        groups, now = {}, time.monotonic()
         for targets in self.queues.values():
             for target in targets:
                 model,cycle,hour = target["model"],target["cycle"],target["hour"]
+                if self.resting.get(model,0) > now:
+                    continue
                 key = model,cycle,hour
                 if (key in self.issued or key in self.source_ready or key in self.blocked
                         or (model,cycle) in self.blocked

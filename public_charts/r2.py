@@ -264,6 +264,14 @@ def image_key(model, cycle, name):
     return r2_keys.CHART_IMAGE(model, cycle, name)
 
 
+class ImageNotStored(RuntimeError):
+    """R2 did not take one chart image and there is no other place for it."""
+
+    def __init__(self, chart_key, reason):
+        super().__init__(f"R2 did not store a chart image ({reason})")
+        self.chart_key, self.reason = chart_key, reason
+
+
 class ImageMirror:
     """Copy each uploaded chart to R2 from the upload threads.
 
@@ -283,7 +291,8 @@ class ImageMirror:
             self.local.client = self.client_factory()
         return self.local.client
 
-    def mirror(self, path, chart_key, sha256):
+    def mirror(self, path, chart_key, sha256, *, only=False):
+        """The R2 name, or ``None`` after a failure; with ``only`` a failure raises ImageNotStored."""
         match = policy.KEY_PATTERN.fullmatch(chart_key or "")
         try:
             if not match:
@@ -301,6 +310,10 @@ class ImageMirror:
                 self.failures += 1
             self.emit({"event": "r2_image_failed", "key": chart_key, "error": type(error).__name__,
                        "message": str(error)[:200], **(error.details if isinstance(error, R2Error) else {})})
+            if not isinstance(error, R2Error):   # refused before R2Client.put could note it
+                r2_refusals.note_reason(r2_refusals.chart_family(str(chart_key).split("/")[0]), r2_refusals.reason(error))
+            if only:
+                raise ImageNotStored(chart_key, r2_refusals.reason(error)) from error
             return None
         with self.lock:
             self.writes += 1
