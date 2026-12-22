@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 import numpy as np
 import zstandard
 
-from public_charts import sources, weathernext_cloud as cloud, weathernext_upper as upper
+from public_charts import producer, sources, weathernext_cloud as cloud, weathernext_upper as upper
 from public_charts.r2 import R2Client
 
 ROOT = "run/predictions.zarr/"
@@ -33,8 +33,9 @@ class FakeSource:
 class UpperMeanTest(unittest.TestCase):
     def test_means_and_objects(self):
         source = FakeSource()
-        totals, size, _ = upper.member_sums("project", ROOT, 12, [0, 2], source=source)
-        self.assertEqual(len(source.names), 2 * sum(map(len, upper.FIELDS.values())))
+        totals, size, _ = upper.member_sums("project", ROOT, "2026120700", 12, [0, 2], source=source)
+        self.assertEqual(len(source.names), 2 * (sum(map(len, upper.FIELDS.values())) + 2))
+        self.assertEqual(set(upper.wanted("2026120700", 12)) - set(upper.wanted("2026120700", 18)), {("u_component_of_wind", 250), ("v_component_of_wind", 250)})
         self.assertIn(ROOT + "geopotential/c/2/1/12/0/0", source.names)     # +12 h is index 1, 1000 hPa index 12
         self.assertGreater(size, 0)
         self.assertAlmostEqual(totals["temperature_850"].mean() / 2, 270.1, places=4)
@@ -49,11 +50,13 @@ class UpperMeanTest(unittest.TestCase):
         self.assertEqual((latitude[0], latitude[-1], longitude[0], longitude[-1]), (south, north, west, east))
         self.assertEqual((rows.stop - rows.start, columns.stop - columns.start), (len(latitude), len(longitude)))
 
-    def test_fields_cover_the_winter_charts(self):
-        for name in sources.required_fields(upper_level=300) - {"pressure_msl"}:
-            family, level = name.rsplit("_", 1)
-            source = next(key for key, value in upper.NAMES.items() if value == family)
-            self.assertIn(int(level), upper.FIELDS[source], name)
+    def test_fields_cover_the_charts_of_every_month(self):
+        for month in range(1, 13):
+            cycle = f"2027{month:02}0100"
+            self.assertEqual(upper.top_level(cycle), producer.upper_level(cycle))
+            wanted = {f"{upper.NAMES[name]}_{level}" for name, level in upper.wanted(cycle, 12)}
+            self.assertLessEqual(sources.required_fields(upper_level=upper.top_level(cycle)) - {"pressure_msl"}, wanted)
+            self.assertEqual(len(wanted), 31)       # the same cost all year
         self.assertEqual(set(upper.FIELDS["specific_humidity"]), set(sources.PW_LEVELS))
 
     def test_theta_e_is_metpys(self):
@@ -66,10 +69,14 @@ class UpperMeanTest(unittest.TestCase):
 
     def test_pack_round_trip(self):
         latitude, longitude = np.arange(4.), np.arange(5.)
-        fields = {"geopotential_500": np.linspace(48000, 58000, 20).reshape(4, 5), "wind_u_500": np.zeros((4, 5))}
+        fields = {"geopotential_500": np.linspace(48000, 58000, 20).reshape(4, 5), "wind_u_500": np.zeros((4, 5)),
+                  "temperature_850": np.linspace(300, 230, 20).reshape(4, 5), "wind_v_300": np.linspace(-90, 90, 20).reshape(4, 5),
+                  "specific_humidity_300": np.geomspace(1e-6, 5e-4, 20).reshape(4, 5), "theta_e_925": np.full((4, 5), 333.3)}
         back, info = upper.unpack(upper.pack(fields, latitude, longitude, {"lead": 6}))
         self.assertEqual(info, {"lead": 6})
-        np.testing.assert_allclose(back["geopotential_500"], fields["geopotential_500"], atol=.2)
+        self.assertEqual(set(back), {*fields, "latitude", "longitude"})
+        for name, value in fields.items():
+            np.testing.assert_allclose(back[name], value, atol=upper.step_of(name) * .51 + 5e-3 * (name[0] == "g"), err_msg=name)
         np.testing.assert_array_equal(back["wind_u_500"], 0)
 
     def test_layout_is_checked(self):

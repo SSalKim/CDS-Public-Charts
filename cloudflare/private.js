@@ -7,14 +7,18 @@
    GET /weathernext/index.json      {"cycles": {"2026122300": {"grid": true}, ...}}
    GET /weathernext/{cycle}.json    station pack       (state/verify/weathernext/{cycle}.json.gz)
    GET /weathernext/{cycle}.bin     Korea-box grid, Range allowed (state/meteogram/weathernext/{cycle}.bin)
+   GET /weathernext/charts/index.json                   {"cycles": {"2026122300": {"6": ["gph500_asia", ...], ...}}}
+   GET /weathernext/charts/{cycle}/{lead}_{chart}.webp  (state/charts/weathernext/{cycle}/{lead}_{chart}.webp)
    GET /login?back=URL              Access asks for the sign-in, then this returns to the viewer
 
    Bindings: PRIVATE (R2, the private bucket). Variables: ACCESS_TEAM (https://NAME.cloudflareaccess.com),
    ACCESS_AUD (the application's audience tag). Read only: nothing here writes or lists anything else. */
-const VERSION = '20261223-private-v1';
+const VERSION = '20261223-private-v3';
 const VIEWERS = ['https://cds3.uzo1o1.party'];
 const PACKS = 'state/verify/weathernext/';
 const GRIDS = 'state/meteogram/weathernext/';
+const CHARTS = 'state/charts/weathernext/';
+const CHART = /^\/weathernext\/charts\/(\d{10}\/\d{3}_[a-z0-9]+_(?:asia|hkor)\.webp)$/;
 const OBJECT = /^\/weathernext\/(\d{10})\.(json|bin)$/;
 const KEYS_TTL_MS = 3600e3;
 let keys = { at: 0, team: '', list: [] };
@@ -89,13 +93,30 @@ export default {
     if (request.method !== 'GET') return answer(405, { error: 'method' });
     if (!await signedIn(request, env)) return answer(403, { error: 'sign-in', version: VERSION });
     if (url.pathname === '/login') {
+      // wn3=1 is what makes a browser ask for the forecasts at all; without it the viewer shows no trace of them.
       let back = null;
-      try { back = new URL(url.searchParams.get('back')); } catch { /* below */ }
-      return Response.redirect(back && VIEWERS.includes(back.origin) ? back.href : `${VIEWERS[0]}/meteogram.html`, 302);
+      try { back = new URL(url.searchParams.get('back')); } catch {}
+      if (!back || !VIEWERS.includes(back.origin)) back = new URL(VIEWERS[0]);
+      back.searchParams.set('wn3', '1');
+      return Response.redirect(back.href, 302);
     }
     if (url.pathname === '/weathernext/index.json') {
       const [packs, grids] = await Promise.all([cyclesOf(env.PRIVATE, PACKS, '.json.gz'), cyclesOf(env.PRIVATE, GRIDS, '.bin')]);
       return answer(200, { version: VERSION, cycles: Object.fromEntries(packs.sort().map(cycle => [cycle, { grid: grids.includes(cycle) }])) });
+    }
+    if (url.pathname === '/weathernext/charts/index.json') {
+      const object = await env.PRIVATE.get(`${CHARTS}index.json`);
+      const { cycles } = object ? await object.json() : { cycles: {} };
+      return answer(200, { version: VERSION, cycles: Object.fromEntries(Object.entries(cycles)
+        .filter(([, entry]) => Object.keys(entry.charts).length).map(([cycle, entry]) => [cycle, entry.charts])) });
+    }
+    const chart = CHART.exec(url.pathname);
+    if (chart) {
+      const object = await env.PRIVATE.get(CHARTS + chart[1]);
+      if (!object) return answer(404, { error: 'chart' });
+      // The browser of the person who signed in may keep a chart for a day; nothing in between may.
+      return new Response(object.body, { headers: headers(request, {
+        'Content-Type': 'image/webp', 'Content-Length': String(object.size), 'Cache-Control': 'private, max-age=86400' }) });
     }
     const match = OBJECT.exec(url.pathname);
     if (!match) return answer(404, { error: 'path' });

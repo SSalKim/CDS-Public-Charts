@@ -162,7 +162,7 @@ of open alerts. Test offline with `node --test tests/test_watch.mjs`; it sends n
 
 ## Signed-in forecasts (private.js)
 
-[private.js](private.js) is a third Worker. It gives the WeatherNext 3 forecasts in the **private** R2 bucket to
+[private.js](private.js) is a third Worker. It gives the WeatherNext 3 forecasts and charts in the **private** R2 bucket to
 people who signed in, because Google's terms do not allow publishing them. Cloudflare Access asks for the sign-in;
 the Worker checks Access's token again and refuses everything when a setting is missing.
 
@@ -172,10 +172,15 @@ Setup, once:
 2. Its Settings, Bindings: add an **R2 bucket** binding named `PRIVATE` to the private bucket (the one in the GitHub
    secret `PUBLIC_CHARTS_R2_STATE_BUCKET`, not the public chart bucket).
 3. Its Settings, Domains & Routes: add the custom domain `wn.uzo1o1.party`, and turn the `workers.dev` address off.
-4. Zero Trust, Access, Applications: add a **self-hosted** application for `wn.uzo1o1.party` with one Allow policy
-   that lists the e-mail addresses. "One-time PIN" as the login method needs no further account.
-5. Copy the application's **Audience (AUD) tag**. In the Worker's Settings, Variables: add `ACCESS_AUD` with it, and
+4. Zero Trust, Integrations, Identity providers: add **One-time PIN** (new accounts do not have it). Then Access
+   controls, Applications: add a **self-hosted** application for `wn.uzo1o1.party` with the One-time PIN login and one
+   Allow policy that lists the e-mail addresses. The session duration may be up to a month.
+5. Copy the application's **AUD tag** (Additional settings). In the Worker's Settings, Variables: add `ACCESS_AUD` with it, and
    `ACCESS_TEAM` with the team address, for example `https://NAME.cloudflareaccess.com`.
 
 Check: `https://wn.uzo1o1.party/weathernext/index.json` asks for the sign-in and then lists the cycles. In a private
-window, without signing in, it must show only the sign-in page. Test offline with `node --test tests/test_private.mjs`.
+window, without signing in, it must show only the sign-in page.
+
+To use it: open `https://wn.uzo1o1.party/login` once in each browser. After the sign-in it leads to the viewer, where
+WeatherNext 3 is now one more model on the chart, guidance and verification pages. Everyone else sees no sign of it.
+When the sign-in expires, that browser is offered to sign in again; `?wn3=0` makes it forget. Test offline with `node --test tests/test_private.mjs`.

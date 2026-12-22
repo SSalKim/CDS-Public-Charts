@@ -1,0 +1,223 @@
+"""WeatherNext 3 charts of every 00/12 UTC run to 240 h, for people who signed in (12-23, user).
+
+One pass per start: a run whose data are complete gets its member averages once (a Cloud Run job in Google's
+us-east1, the only part that costs money), then its charts are drawn here and stored in the private bucket.
+Everything is kept per lead, so a later pass continues where one stopped and pays for nothing twice.
+
+The user agreed to about 3 USD a month, 5 at most. usage.json counts what each run used, planned before it starts, and no run
+starts that could take the month over MONTH_LIMIT_USD. The amounts are list prices after the free compute time;
+Google's bill is the reference.
+"""
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
+import json
+import multiprocessing
+from pathlib import Path
+import tempfile
+import time
+
+from . import r2_keys, weathernext_charts, weathernext_cloud, weathernext_upper
+from .gcs import GcsError
+from .meteogram import weathernext
+from .verify import upper as verify_upper
+
+MODEL = weathernext_cloud.MODEL
+LAST_LEAD = 240
+RECENT_HOURS = 20               # the newest run, or the one before it until its data are there; never older ones (user)
+KEEP_DAYS = 7
+KEEP_UPPER_DAYS = 14            # verification scores a run for 12 days
+TRIES = 2                       # paid starts per run
+TASKS = 14                      # two leads each: half the start-up time of one each, five minutes in all
+MONTH_LIMIT_USD = 5.             # user, 12-23
+LEAD_SECONDS, LEAD_BYTES = 170, 10_000_000      # planned per lead, on the high side (measured 137 s, 8 MB)
+LEAD_OBJECTS = weathernext_upper.MEMBERS * len(weathernext_upper.wanted("2026122300", 12))
+WORKERS = 4                     # drawing processes: the runner's CPUs
+INDEX_SECONDS = 60
+PRIVATE = "private, no-store"
+PRIVATE_IMAGE = "private, max-age=86400"
+
+
+def daily_leads():
+    return [lead for lead in weathernext_cloud.chart_leads() if lead <= LAST_LEAD]
+
+
+def candidate_cycles(now):
+    """Newest first."""
+    return [cycle for cycle in weathernext.candidate_cycles(now) if cycle[8:] in ("00", "12")
+            and now - datetime.strptime(cycle, "%Y%m%d%H").replace(tzinfo=timezone.utc) <= timedelta(hours=RECENT_HOURS)]
+
+
+def load(storage, key):
+    body = storage.get(key)
+    return json.loads(body) if body else {}
+
+
+def put_private_json(storage, key, value):
+    storage.put(key, json.dumps(value, separators=(",", ":")).encode(), cache_control=PRIVATE)
+
+
+def check_members(bucket, cycle):
+    """The last objects of a few members exist: a gap would only show in a task that is already paid for."""
+    root = f"{weathernext_upper.BASE}{cycle[:8]}_{cycle[8:]}hr_01_preds/predictions.zarr/"
+    level = len(weathernext_upper.LEVELS) - 1
+    for name in weathernext_upper.FIELDS:
+        for member in (0, weathernext_upper.MEMBERS - 1):
+            folder = f"{root}{name}/c/{member}/{LAST_LEAD // 6 - 1}/{level}/"
+            if not bucket.list(folder, delimiter=None)[1]:
+                raise weathernext.NotReady(f"{name} of member {member} is missing")
+
+
+def check_surface(store):
+    """The statistics of the last chart hour exist."""
+    for name in (*weathernext_charts.SURFACE, weathernext_charts.RAIN):
+        folder = f"{store.root}{name}/c/{LAST_LEAD - 1}/"
+        if not store.bucket.list(folder, delimiter=None)[1]:
+            raise weathernext.NotReady(f"{name} is missing")
+
+
+def average(cloud, storage, usage, cycle, commit, emit, now):
+    """Pays for the averages that are not stored yet. False when the month's limit or the tries are used up."""
+    missing = [lead for lead in daily_leads() if storage.get(r2_keys.STATE_CHART_FIELDS(MODEL, cycle, lead), max_bytes=100_000_000) is None]
+    if not missing:
+        return True
+    month = usage.setdefault(now.strftime("%Y-%m"), {})
+    before = month.get(cycle, {"tries": 0, "task_seconds": 0, "objects": 0, "bytes": 0})
+    plan = {"tries": before["tries"] + 1, "task_seconds": before["task_seconds"] + LEAD_SECONDS * len(missing),
+            "objects": before["objects"] + LEAD_OBJECTS * len(missing), "bytes": before["bytes"] + LEAD_BYTES * len(missing)}
+    usd = weathernext_cloud.month_cost([*(run for name, run in month.items() if name != cycle), plan])
+    if plan["tries"] > TRIES or usd > MONTH_LIMIT_USD:
+        emit({"event": "charts_not_paid", "cycle": cycle, "tries": before["tries"], "month_usd": round(usd, 2)})
+        return False
+    month[cycle] = plan         # stays when the run fails: then its use is unknown
+    put_private_json(storage, r2_keys.STATE_CHART_USAGE(MODEL), usage)
+    total = weathernext_cloud.run(cloud, storage, cycle, commit, missing, emit, tasks=TASKS)
+    month[cycle] = {"tries": plan["tries"], **{name: before[name] + total[name] for name in ("task_seconds", "objects", "bytes")}}
+    put_private_json(storage, r2_keys.STATE_CHART_USAGE(MODEL), usage)
+    emit({"event": "charts_month", "runs": len(month), "month_usd": round(weathernext_cloud.month_cost(list(month.values())), 2)})
+    return True
+
+
+def store_upper(storage, cycle):
+    """The box around the Korean sondes, for verification: the other models' pack, but in the private bucket."""
+    pack = None
+    leads = [lead for lead in daily_leads() if lead % 12 == 0]
+    for lead in leads:
+        fields, _ = weathernext_upper.unpack(storage.get(r2_keys.STATE_CHART_FIELDS(MODEL, cycle, lead), max_bytes=100_000_000))
+        rows, columns = verify_upper.box_slices(fields["latitude"], fields["longitude"], verify_upper.BOX)
+        if pack is None:
+            pack = verify_upper.UpperPack(MODEL, cycle, fields["latitude"][rows], fields["longitude"][columns], leads)
+        pack.set_lead(lead, verify_upper.physical({name: fields[name][rows, columns] for name in verify_upper.SOURCE_KEYS}))
+    storage.put(r2_keys.STATE_GUEST_UPPER(MODEL, cycle), pack.encode(), cache_control=PRIVATE, content_type="application/gzip")
+
+
+def draw(cycle, lead, asia, korea, totals, folder):
+    """In a drawing process: [(chart name without model and run, file)]."""
+    names = weathernext_charts.draw_lead(cycle, lead, asia, korea, totals, folder, weathernext_charts.REAL_TIME)
+    return [(name.removeprefix(f"{MODEL}_{cycle}_").removesuffix(".webp"), str(Path(folder) / name)) for name in names]
+
+
+def publish(storage, frames, cycle, index, emit, *, pool, clock=time.monotonic):
+    """Draws and stores the leads of ``frames``; the index follows about once a minute."""
+    entry = index["cycles"][cycle]
+    written, waiting = clock(), []
+
+    def upload(item):
+        name, path = item
+        storage.put(r2_keys.STATE_CHART_IMAGE(MODEL, cycle, name), Path(path).read_bytes(),
+                    cache_control=PRIVATE_IMAGE, content_type="image/webp")
+        Path(path).unlink()
+
+    def store_first():
+        nonlocal written
+        lead, job = waiting.pop(0)
+        charts = job.result()
+        list(uploads.map(upload, charts))
+        entry["charts"][str(lead)] = [name.split("_", 1)[1] for name, _ in charts]
+        emit({"event": "charts_lead", "cycle": cycle, "lead": lead, "charts": len(charts)})
+        if clock() - written >= INDEX_SECONDS:
+            put_private_json(storage, r2_keys.STATE_CHART_INDEX(MODEL), index)
+            written = clock()
+
+    with tempfile.TemporaryDirectory() as folder, ThreadPoolExecutor(8) as uploads:
+        for lead, *fields in frames:
+            waiting.append((lead, pool.submit(draw, cycle, lead, *fields, folder)))
+            while len(waiting) > WORKERS:       # each waiting lead holds its fields in memory
+                store_first()
+        while waiting:
+            store_first()
+
+
+def delete_fields(storage, cycle):
+    for lead in weathernext_cloud.chart_leads():
+        storage.delete(r2_keys.STATE_CHART_FIELDS(MODEL, cycle, lead))
+
+
+def expire(storage, index, now):
+    """Forgets old runs in the index first, so that nobody is sent to an image that is gone."""
+    last = (now - timedelta(days=KEEP_UPPER_DAYS)).replace(hour=0)
+    for back in range(8):       # four days' worth, so that a few days without a run leave nothing behind
+        storage.delete(r2_keys.STATE_GUEST_UPPER(MODEL, (last - timedelta(hours=12 * back)).strftime("%Y%m%d%H")))
+    first = (now - timedelta(days=KEEP_DAYS)).strftime("%Y%m%d%H")
+    old = {cycle: index["cycles"].pop(cycle) for cycle in sorted(index["cycles"]) if cycle < first}
+    if not old:
+        return
+    put_private_json(storage, r2_keys.STATE_CHART_INDEX(MODEL), index)
+    for cycle, entry in old.items():
+        for lead, charts in entry["charts"].items():
+            for chart in charts:
+                storage.delete(r2_keys.STATE_CHART_IMAGE(MODEL, cycle, f"{int(lead):03}_{chart}"))
+        if not entry.get("complete"):
+            delete_fields(storage, cycle)
+
+
+def run(cloud, storage, members, statistics, terrain, commit, emit, *, now=None, pool=None, cycles=None):
+    """``members``, ``statistics``: the two Google buckets; ``terrain``: a function. Returns the exit status."""
+    now = now or datetime.now(timezone.utc)
+    index = {"cycles": {}, **load(storage, r2_keys.STATE_CHART_INDEX(MODEL))}
+    usage, failed, ground = load(storage, r2_keys.STATE_CHART_USAGE(MODEL)), False, None
+    for cycle in cycles or candidate_cycles(now):
+        entry = index["cycles"].get(cycle)
+        if entry and entry.get("complete"):
+            continue
+        started = time.monotonic()
+        try:
+            store = weathernext.Store(statistics, cycle)
+            check_surface(store)
+            check_members(members, cycle)
+            entry = index["cycles"].setdefault(cycle, {"charts": {}})      # before anything is stored, for expire()
+            if not average(cloud, storage, usage, cycle, commit, emit, now):
+                continue
+            if not entry.get("upper"):
+                store_upper(storage, cycle)
+                entry["upper"] = True
+            leads = [lead for lead in daily_leads() if str(lead) not in entry["charts"]]
+            if leads:
+                ground = ground or terrain()
+                frames = weathernext_charts.lead_fields(storage, store, ground, cycle, leads, emit)
+                publish(storage, frames, cycle, index, emit, pool=pool)
+            entry["complete"] = True
+            put_private_json(storage, r2_keys.STATE_CHART_INDEX(MODEL), index)
+            delete_fields(storage, cycle)
+            emit({"event": "charts_cycle", "cycle": cycle, "leads": len(entry["charts"]), "seconds": round(time.monotonic() - started)})
+        except weathernext.NotReady as missing:
+            emit({"event": "charts_waiting", "cycle": cycle, "detail": str(missing)})
+        except (Exception, SystemExit) as error:
+            failed = True
+            known = isinstance(error, (GcsError, ValueError, SystemExit))
+            emit({"event": "charts_failed", "cycle": cycle, "error": type(error).__name__, "detail": str(error)[:300] if known else ""})
+            if cycle in index["cycles"]:
+                put_private_json(storage, r2_keys.STATE_CHART_INDEX(MODEL), index)     # the leads drawn so far
+    expire(storage, index, now)
+    return 1 if failed else 0
+
+
+def main(env, emit, *, work, cycle=None):
+    from . import gcs, r2
+    info = gcs.key_info((env.get("GCP_SA_KEY") or "").strip())
+    cloud = weathernext_cloud.cloud_from_env(env)
+    connection = gcs.session(info, weathernext.WORKERS)
+    members = gcs.Bucket(connection, weathernext_upper.BUCKET, cloud.project, cloud.scrub)
+    statistics = gcs.Bucket(connection, weathernext.BUCKET, None, cloud.scrub)
+    with ProcessPoolExecutor(WORKERS, mp_context=multiprocessing.get_context("spawn")) as pool:
+        return run(cloud, r2.state_client_from_env(env), members, statistics, lambda: weathernext_charts.terrain(work),
+                   env["GITHUB_SHA"], emit, pool=pool, cycles=[cycle] if cycle else None)

@@ -1,4 +1,4 @@
-"""Sample charts of the WeatherNext 3 ensemble mean, drawn as the other models' (12-23, user: a trial).
+"""Charts of the WeatherNext 3 ensemble mean, drawn as the other models' (12-23, user).
 
 Pressure levels come from the member averages of weathernext_upper.py (private bucket), surface fields from
 Google's free statistics bucket (0.1 deg ensemble means, hourly rain summed over each chart's window). The Asia
@@ -7,8 +7,9 @@ map is drawn on the 0.25 deg grid, the Korea map on 0.1 deg with the pressure le
 The model publishes no surface pressure and no terrain: the pressure follows from MSLP, 2 m temperature and the
 ECMWF terrain. Snow is the KMA rule applied to the *mean* rain, temperature and humidity, so it is an estimate.
 
-Only leads that are more than an hour past may be drawn here (Google's terms: CC BY 4.0 from then on), because
-the images leave as a public run artifact.
+weathernext_daily.py draws the current runs into the private bucket. ``main`` here draws samples of an old run as
+a public run artifact, so it takes only leads that are more than an hour past (Google's terms: CC BY 4.0 from
+then on).
 """
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
@@ -20,8 +21,11 @@ import numpy as np
 from . import policy, r2_keys, weathernext_upper
 from .weathernext_cloud import MODEL, chart_leads
 
-TITLE = "Google WeatherNext 3 ENS Mean (0.25\u00b0)"
-ATTRIBUTION = "Data sourced from Google WeatherNext 3 (CC BY 4.0)"
+TITLE = "Google DeepMind (WeatherNext3 Mean)"        # user, 12-23
+# User, 12-23. The licence is CC BY 4.0 only from an hour after the valid time; before that Google's terms forbid naming
+# other conditions. The copyright line and the link to the terms that they ask for stand on the viewer's page.
+ATTRIBUTION = "Data sourced from Google DeepMind (CC BY 4.0)"
+REAL_TIME = "Data sourced from Google DeepMind"
 SURFACE = {"mean_sea_level_pressure_mean": "pressure_msl", "temperature_2m_mean": "temperature_2m",
            "dewpoint_temperature_2m_mean": "dewpoint_2m", "u_component_of_wind_10m_mean": "wind_u_10m",
            "v_component_of_wind_10m_mean": "wind_v_10m"}
@@ -136,8 +140,8 @@ def current_style(cycle):
                 setattr(module, name, cycle)
 
 
-def draw_lead(cycle, lead, asia, korea, totals, folder):
-    """Every winter chart of the lead as WebP files; returns their names."""
+def draw_lead(cycle, lead, asia, korea, totals, folder, note=ATTRIBUTION):
+    """Every chart of the lead as WebP files; returns their names."""
     from .diagnostics import wet_bulb_psychrometric
     from .moisture import product_arrays
     from .plotter import PUBLIC_PROFILE, render
@@ -148,7 +152,7 @@ def draw_lead(cycle, lead, asia, korea, totals, folder):
     def draw(arrays, product, domain, *, accumulation=None, panel=False):
         arrays = display_fields(arrays, cycle, domain, model_id=MODEL)
         return render(arrays, cycle, lead, product, domain, None, accumulation, model_name=TITLE, precipitation_hours=hours,
-                      precipitation_field="precipitation", source_note=ATTRIBUTION, physical_barb_spacing=True,
+                      precipitation_field="precipitation", source_note=note, physical_barb_spacing=True,
                       profile=PUBLIC_PROFILE, model_id=MODEL, contour_filter=closed_contour_predicate(arrays, cycle),
                       diagnostic_snowfall=True, diagnostic_label="Diagnostic", return_frame=True, panel=panel)
 
@@ -165,6 +169,10 @@ def draw_lead(cycle, lead, asia, korea, totals, folder):
         for product in policy.SURFACE_PRODUCTS:
             save(draw(moist, product, domain), product, domain)
     save(draw(asia, "surfce", "asia"), "surfce", "asia")
+    if not policy.winter(MODEL, cycle):         # one panel each, as producer.py draws the other models
+        save(draw(korea, "surfce", "hkor"), "acptot", "hkor")
+        save(draw(korea, "acrain", "hkor", accumulation=totals["total_rain"]), "acrain", "hkor")
+        return names
     winter = {**korea, "wet_bulb_2m": wet_bulb_psychrometric(korea["temperature_2m"], korea["dewpoint_2m"], korea["surface_pressure"]),
               "snowfall_water_equivalent": totals["snow"], "snowfall_depth_diagnostic": totals["depth"],
               "total_snowfall_water_equivalent": totals["total_snow"], "total_snowfall_depth_diagnostic": totals["total_depth"]}
@@ -175,17 +183,14 @@ def draw_lead(cycle, lead, asia, korea, totals, folder):
     return names
 
 
-def run(storage, store, terrain_field, cycle, leads, folder, emit, *, now=None):
-    """Draws ``leads``. The averages of every earlier chart lead must be stored too: snow totals need their 850 hPa."""
-    now = now or datetime.now(timezone.utc)
-    if not all(past(cycle, lead, now) for lead in leads):
-        raise SystemExit("Only leads that are more than an hour past may be drawn as samples")
-    current_style(cycle)
+def lead_fields(storage, store, terrain_field, cycle, leads, emit):
+    """(lead, Asia fields, Korea fields, winter totals) of each of ``leads``, in order. The averages of every
+    earlier chart lead must be stored too: the snow totals need their 850 hPa temperature."""
     started = time.monotonic()
     ends = [lead for lead in chart_leads() if lead <= max(leads)]
     surface = Surface(store)
     fields, rain = surface.collect(ends)
-    emit({"event": "sample_surface", "leads": len(ends), "seconds": round(time.monotonic() - started), "gigabytes": round(store.bytes / 1e9, 1)})
+    emit({"event": "chart_surface", "leads": len(ends), "seconds": round(time.monotonic() - started), "gigabytes": round(store.bytes / 1e9, 1)})
     terrain = (terrain_field.values, terrain_field.latitude, terrain_field.longitude)
     south, north, west, east = KOREA
     j = np.flatnonzero((surface.latitude >= south - 1e-6) & (surface.latitude <= north + 1e-6))
@@ -201,29 +206,41 @@ def run(storage, store, terrain_field, cycle, leads, folder, emit, *, now=None):
                   "total_depth": totals.get("total_depth", zero) + depth,
                   "total_rain": totals.get("total_rain", zero) + korea["precipitation"]}
         if lead in leads:
-            at = time.monotonic()
             asia = Lead(upper, fields[lead], rain[lead], terrain[0],
                         (upper["latitude"], upper["longitude"], *terrain[1:], surface.latitude, surface.longitude)).fields
-            names = draw_lead(cycle, lead, asia, korea, totals, folder)
-            emit({"event": "sample_lead", "lead": lead, "charts": len(names), "seconds": round(time.monotonic() - at)})
+            yield lead, asia, korea, totals
         del fields[lead], rain[lead]
 
 
+def run(storage, store, terrain_field, cycle, leads, folder, emit, *, now=None):
+    """Draws ``leads`` as samples."""
+    now = now or datetime.now(timezone.utc)
+    if not all(past(cycle, lead, now) for lead in leads):
+        raise SystemExit("Only leads that are more than an hour past may be drawn as samples")
+    current_style(cycle)
+    for lead, *fields in lead_fields(storage, store, terrain_field, cycle, leads, emit):
+        at = time.monotonic()
+        names = draw_lead(cycle, lead, *fields, folder)
+        emit({"event": "sample_lead", "lead": lead, "charts": len(names), "seconds": round(time.monotonic() - at)})
+
+
+def terrain(work):
+    """The ECMWF terrain. It does not change: any recent open-data run will do."""
+    from . import sources
+    provider, now = sources.Provider("ecmwf", sources.HttpCache(Path(work) / "static")), datetime.now(timezone.utc)
+    for back in range(2, 8):
+        at = (now - timedelta(hours=12 * back)).replace(hour=0)
+        try:
+            return provider.fetch(at.strftime("%Y%m%d%H"), 0, {"terrain_height"})["terrain_height"]
+        except sources.NotReady:
+            continue
+    raise SystemExit("No ECMWF terrain")
+
+
 def main(env, emit, *, cycle, leads, folder, work):
-    from . import gcs, r2, sources
+    from . import gcs, r2
     from .meteogram import weathernext
     info = gcs.key_info((env.get("GCP_SA_KEY") or "").strip())
     bucket = gcs.Bucket(gcs.session(info, weathernext.WORKERS), weathernext.BUCKET, None, gcs.scrubber(info, ""))
-    provider = sources.Provider("ecmwf", sources.HttpCache(Path(work) / "static"))
-    now, terrain = datetime.now(timezone.utc), None
-    for back in range(2, 8):       # terrain does not change: any recent open-data run will do
-        at = (now - timedelta(hours=12 * back)).replace(hour=0)
-        try:
-            terrain = provider.fetch(at.strftime("%Y%m%d%H"), 0, {"terrain_height"})["terrain_height"]
-            break
-        except sources.NotReady:
-            continue
-    if terrain is None:
-        raise SystemExit("No ECMWF terrain")
-    run(r2.state_client_from_env(env), weathernext.Store(bucket, cycle), terrain, cycle, leads, folder, emit)
+    run(r2.state_client_from_env(env), weathernext.Store(bucket, cycle), terrain(work), cycle, leads, folder, emit)
     return 0

@@ -28,6 +28,7 @@ TASK_SECONDS = 600              # with one retry this bounds a runaway run to ab
 CPU_PRICE, MEMORY_PRICE = 0.000018, 0.000002
 READ_PRICE = 0.0004 / 1000      # per object read of the requester-pays bucket
 EGRESS_PRICE = 0.12             # per GiB leaving Google
+FREE_CPU_SECONDS, FREE_GIB_SECONDS = 240_000, 450_000
 TIMEOUT = (15, 60)
 DONE = ("SUCCEEDED", "FAILED", "CANCELLED")
 SETUP = ("pip install -q --root-user-action=ignore numpy==2.3.1 requests==2.32.4 zstandard==0.26.0 && "
@@ -146,24 +147,31 @@ def cost(tasks, infos, stored_bytes):
             "usd": round(sum(parts.values()), 3)}
 
 
+def month_cost(runs):
+    """USD of a month's runs (each with task_seconds, objects and bytes) after the free compute time."""
+    seconds, objects, size = (sum(run[name] for run in runs) for name in ("task_seconds", "objects", "bytes"))
+    return (max(0, seconds * CPUS - FREE_CPU_SECONDS) * CPU_PRICE + max(0, seconds * MEMORY_GIB - FREE_GIB_SECONDS) * MEMORY_PRICE
+            + objects * READ_PRICE + size / 2 ** 30 * EGRESS_PRICE)
+
+
 def check(cloud, emit):
     status, body, error = cloud.ask("GET", f"{cloud.parent}/jobs")
     emit({"event": "cloud_check", "status": status, "error": error, "jobs": len(body.get("jobs", [])) if status == 200 else None})
     return status == 200
 
 
-def run(cloud, storage, cycle, commit, leads, emit, *, minutes=30):
+def run(cloud, storage, cycle, commit, leads, emit, *, minutes=30, tasks=TASKS):
     """One cycle's averages, stored privately. Returns the cost record. No value is printed."""
     from . import weathernext_upper
     started = time.monotonic()
     keys = {lead: r2_keys.STATE_CHART_FIELDS(MODEL, cycle, lead) for lead in leads}
     targets = [[lead, storage.signed_put(key, minutes * 60 + 600)] for lead, key in keys.items()]
     name = cloud.prepare()
-    count = min(TASKS, len(leads))
+    count = min(tasks, len(leads))
     execution = cloud.start(name, cycle, commit, targets, count)
     state = cloud.finish(execution, emit, minutes * 60)
-    tasks = cloud.tasks(execution)
-    for task in tasks:
+    ran = cloud.tasks(execution)
+    for task in ran:
         result = task.get("lastAttemptResult", {})
         if result.get("exitCode") or result.get("status", {}).get("message"):
             emit({"event": "upper_task_failed", "exit": result.get("exitCode"),
@@ -180,18 +188,23 @@ def run(cloud, storage, cycle, commit, leads, emit, *, minutes=30):
         stored += len(body)
         emit({"event": "upper_lead", **infos[-1], "megabytes": round(len(body) / 1e6, 1)})
     total = {"event": "upper_cost", "cycle": cycle, "leads": len(leads), "minutes": round((time.monotonic() - started) / 60, 1),
-             "gigabytes": round(sum(info["gigabytes"] for info in infos), 1), **cost(tasks, infos, stored)}
+             "gigabytes": round(sum(info["gigabytes"] for info in infos), 1), **cost(ran, infos, stored),
+             "objects": sum(info["objects"] for info in infos), "bytes": stored}
     seconds = sum(info["seconds"] for info in infos)
     total["share_to_240h"] = round(sum(info["seconds"] for info in infos if info["lead"] <= 240) / seconds, 3)
     emit(total)
     return total
 
 
-def main(command, env, emit, *, cycle=None, leads=None):
-    from . import r2
+def cloud_from_env(env):
     info = gcs.key_info((env.get("GCP_SA_KEY") or "").strip())
     project = (env.get("GCP_PROJECT_ID") or "").strip() or info["project_id"]
-    cloud = CloudRun(session(info), project, info["client_email"], gcs.scrubber(info, project))
+    return CloudRun(session(info), project, info["client_email"], gcs.scrubber(info, project))
+
+
+def main(command, env, emit, *, cycle=None, leads=None):
+    from . import r2
+    cloud = cloud_from_env(env)
     if command == "weathernext-cloud-check":
         return 0 if check(cloud, emit) else 1
     if not re.fullmatch(r"\d{8}(00|06|12|18)", cycle or ""):
