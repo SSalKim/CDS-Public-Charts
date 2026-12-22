@@ -50,6 +50,9 @@ The [CDS viewer](https://ssalkim.github.io/CDS/) and VTG remain in
   aliases from earlier cycles are accepted at their published revisions and are
   not rebuilt for these changes. Missing older products may still be completed;
   nothing already published is rolled back or deleted for a style update.
+- From initialization `2026122212` winter leads save only the horizontal composites
+  (`acptot`, `acrain`). The vertical ones (`acptot1`, `acrain1`) held the same panels, so
+  the viewer now stacks the horizontal image for model comparison; earlier cycles keep both.
 - UKMO Asia longitude wrapping starts at initialization `2026111812`. Native
   -180..180 coordinates are converted to 0..360 and the 20..180 / 180..220 slabs
   are read separately, with values and terrain flags reordered together. The

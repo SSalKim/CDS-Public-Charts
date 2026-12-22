@@ -356,6 +356,24 @@ def winter(model, cycle):
     return (model != "aigfs" or cycle >= AIGFS_WINTER_CUTOVER) and int(cycle[4:6]) in (10, 11, 12, 1, 2, 3, 4)
 
 
+# The vertical composites (acptot1/acrain1) hold the same three panels as the horizontal ones. From this
+# cycle only the horizontal image is made; the viewer stacks its panels for model comparison
+# (SSalKim/CDS chart-utils.js "#stack3"). Saves about 1,800 R2 writes a day.
+VERTICAL_COMPOSITE_END_CUTOVER = "2026122212"
+
+
+def winter_suffixes(cycle):
+    """Name endings of the winter composites to make: "" horizontal, "1" vertical."""
+    return ("",) if cycle >= VERTICAL_COMPOSITE_END_CUTOVER else ("", "1")
+
+
+def precipitation_products(model, cycle, hour):
+    """Korea precipitation products of a lead, without surfce. Outside winter the ...1 names are aliases."""
+    names = ("acptot", "acrain") if supports_acrain(cycle, hour) else ("acptot",)
+    suffixes = winter_suffixes(cycle) if winter(model, cycle) else ("", "1")
+    return tuple(name + suffix for name in names for suffix in suffixes)
+
+
 def supports_acrain(cycle, hour):
     return hour > 0 or cycle >= ZERO_ACRAIN_CUTOVER
 
@@ -375,17 +393,13 @@ def key(model, cycle, hour, product, domain):
 
 def expected_keys(model, cycle, hour):
     if model=="ukmo" and not ukmo_full_catalog(cycle,hour):
-        names=("acptot","acptot1","acrain","acrain1") if supports_acrain(cycle,hour) else ("acptot","acptot1")
-        return {key(model,cycle,hour,product,"hkor") for product in names}
+        return {key(model,cycle,hour,product,"hkor") for product in precipitation_products(model,cycle,hour)}
     keys = {key(model, cycle, hour, product, domain)
             for product in products(cycle) for domain in ("asia", "hkor")}
     keys.add(key(model, cycle, hour, "surfce", "asia"))
     # Korea's rain-only aliases share one physical file.
-    for product in ("surfce", "acptot", "acptot1"):
+    for product in ("surfce", *precipitation_products(model, cycle, hour)):
         keys.add(key(model, cycle, hour, product, "hkor"))
-    if supports_acrain(cycle, hour):
-        for product in ("acrain", "acrain1"):
-            keys.add(key(model, cycle, hour, product, "hkor"))
     keys |= {key(model, cycle, hour, product, domain)
              for product in surface_products(cycle) for domain in ("asia", "hkor")}
     return keys
