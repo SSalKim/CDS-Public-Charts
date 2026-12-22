@@ -74,12 +74,14 @@ class Box:
     """The Korea box on one of the store's global grids; axes come out south to north."""
 
     def __init__(self, latitude, longitude):
+        # float32 axes: without rounding, 38.7 can fall short of the box edge and cost one more row.
+        latitude, longitude = np.round(latitude, 4), np.round(longitude, 4)
         self.shape = (len(latitude), len(longitude))
         self.flip = latitude[0] > latitude[-1]
         rows, self.columns = grid.box_slices(latitude[::-1] if self.flip else latitude, longitude)
         self.rows = slice(self.shape[0] - rows.stop, self.shape[0] - rows.start) if self.flip else rows
-        self.latitude = np.round(np.sort(latitude[self.rows]), 4)
-        self.longitude = np.round(longitude[self.columns], 4)
+        self.latitude = np.sort(latitude[self.rows])
+        self.longitude = longitude[self.columns]
 
 
 class Store:
@@ -187,10 +189,10 @@ def terrain_and_land(static, now, latitude, longitude):
         except base.NotReady as missing:
             error = missing
             continue
-        if not (lat.shape == latitude.shape and lon.shape == longitude.shape
-                and np.allclose(lat, latitude, atol=1e-3) and np.allclose(lon, longitude, atol=1e-3)):
+        rows, columns = (np.abs(axis[:, None] - wanted).argmin(axis=0) for axis, wanted in ((lat, latitude), (lon, longitude)))
+        if not (np.allclose(lat[rows], latitude, atol=1e-3) and np.allclose(lon[columns], longitude, atol=1e-3)):
             raise ValueError("the ECMWF 0.1 deg grid is not the WeatherNext grid")
-        return terrain, land
+        return terrain[np.ix_(rows, columns)], land[np.ix_(rows, columns)]
     raise error
 
 
