@@ -902,6 +902,19 @@ class GuestTest(unittest.TestCase):
         self.assertEqual(set(index["guests"]["weathernext"]["2026122200"]), {"stations", "fetched_at"})
         self.assertEqual({key for event in self.events for key in event}, {"event", "model", "cycle", "stations", "leads", "stored"})
 
+    def test_a_run_from_googles_bucket_replaces_open_meteo(self):
+        now = self.START + timedelta(hours=10)
+        index = {}
+        self.verifier(FakeOpenMeteo(self.START), now).fetch_guests(index)
+        self.assertNotIn("source", index["guests"]["weathernext"]["2026122200"])
+        for cycle in ("2026122200", "2026121912"):  # the second one Open-Meteo no longer has
+            job.put_gz(self.private, job.guest_key("weathernext", cycle), {"source": "gcs", "stations": {"47108": {}}, "leads": [6]})
+        session = FakeOpenMeteo(self.START)
+        self.verifier(session, now + timedelta(hours=1)).fetch_guests(index)
+        self.assertEqual({cycle: entry["source"] for cycle, entry in index["guests"]["weathernext"].items()},
+                         {"2026122200": "gcs", "2026121912": "gcs"})
+        self.assertEqual(len(session.calls), 1)  # the run is known, so Open-Meteo is not asked for it
+
     def test_06_and_18_utc_runs_are_left_alone(self):
         index = {}
         start = self.START + timedelta(hours=6)

@@ -192,6 +192,22 @@ class R2Client:
                 pass
             raise
 
+    def signed_put(self, key, seconds, *, now=None):
+        """An address that stores exactly this object for ``seconds``, for a worker that holds no R2 key."""
+        r2_keys.check(key, "put")
+        now = now or datetime.now(timezone.utc)
+        path = "/" + quote(self.bucket) + "/" + quote(key, safe="/-_.~")
+        amz_date, day = now.strftime("%Y%m%dT%H%M%SZ"), now.strftime("%Y%m%d")
+        scope = f"{day}/auto/s3/aws4_request"
+        query = "&".join(f"{name}={quote(value, safe='-_.~')}" for name, value in (
+            ("X-Amz-Algorithm", "AWS4-HMAC-SHA256"), ("X-Amz-Credential", f"{self.access_key}/{scope}"),
+            ("X-Amz-Date", amz_date), ("X-Amz-Expires", str(int(seconds))), ("X-Amz-SignedHeaders", "host")))
+        canonical = "\n".join(["PUT", path, query, f"host:{self.host}", "", "host", "UNSIGNED-PAYLOAD"])
+        text = "\n".join(["AWS4-HMAC-SHA256", amz_date, scope, hashlib.sha256(canonical.encode()).hexdigest()])
+        secret = _hmac(_hmac(_hmac(_hmac(("AWS4" + self.secret_key).encode(), day), "auto"), "s3"), "aws4_request")
+        signature = hmac.new(secret, text.encode(), hashlib.sha256).hexdigest()
+        return f"https://{self.host}{path}?{query}&X-Amz-Signature={signature}"
+
     def delete(self, key):
         self._request("DELETE", key)
 

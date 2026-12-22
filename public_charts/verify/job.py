@@ -39,6 +39,8 @@ METEOGRAM_UPPER = ("ecmwf", "gfs", "aifs", "aigfs", "cmc", "icon", "ukmo", "kim"
 FALLBACK_HOURS = 24
 FALLBACK_HOURS_BY_MODEL = {"icon": 14, "cmc": 18}
 UPPER_RESERVE_S = 360
+GUEST_SOURCE = "gcs"                 # meteogram/weathernext.py
+GUEST_FIRST = timedelta(hours=6)     # no run is there earlier
 FRESH = "no-cache"
 IMMUTABLE = mg.IMMUTABLE
 
@@ -171,9 +173,29 @@ class Verifier:
         self.emit({"event": "verify_failed", **record})
 
     # --- guests ------------------------------------------------------------------------------
+    def adopt_guests(self, index):
+        """Note the runs meteogram/weathernext.py stored from Google's own bucket since (12-23, user). They replace
+        an Open-Meteo pack of the same run; the days they belong to are scored again anyway."""
+        if self.private is None:
+            return
+        known = index.setdefault("guests", {}).setdefault(openmeteo.MODEL, {})
+        today = self.now.replace(hour=0, minute=0, second=0, microsecond=0)
+        for back in range(SCORE_DAYS + 1):
+            for hour in openmeteo.CYCLES:
+                cycle = (today - timedelta(days=back)).strftime("%Y%m%d") + hour
+                if (known.get(cycle) or {}).get("source") == GUEST_SOURCE or self.now < datetime.strptime(
+                        cycle, "%Y%m%d%H").replace(tzinfo=timezone.utc) + GUEST_FIRST:
+                    continue
+                pack = get_gz(self.private, guest_key(openmeteo.MODEL, cycle))
+                if pack and pack.get("source") == GUEST_SOURCE:
+                    known[cycle] = {"stations": len(pack["stations"]), "source": GUEST_SOURCE,
+                                    "fetched_at": self.now.isoformat(timespec="seconds")}
+
     def fetch_guests(self, index):
-        """WeatherNext 3's newest 00/12 UTC run, once. ``index["guests"]`` lists the stored cycles, no values.
+        """WeatherNext 3's newest 00/12 UTC run from Open-Meteo, once, unless Google's own bucket gave it earlier
+        (``adopt_guests``). ``index["guests"]`` lists the stored cycles, no values.
         A dry run reads whichever run is the newest, to check the API and the private bucket."""
+        self.adopt_guests(index)
         if self.session is None:
             return
         start, available = openmeteo.latest_run(self.session)
