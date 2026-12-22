@@ -148,7 +148,62 @@ def _integrate(x0, y0, fields, maxds, maxlength, sign):
 SEED_BATCHES = 2
 
 
-def streamlines(x, y, u, v, *, density=1.0, minlength=.1, maxlength=4.0, step_scale=1.0):
+LOOP_STRIDE = 4   # every 4th point of a path is enough to see it turn
+
+
+def _loop_start(path):
+    """Index in ``path`` (points from its seed outward) where it first goes all the way round a centre, or None.
+
+    A loop is a full turn of the line's direction that also comes back near where it began; a line that only
+    bends a full turn on its way across the map is not one."""
+    points = path[::LOOP_STRIDE]
+    if len(points) < 8:
+        return None
+    steps = np.diff(points, axis=0)
+    keep = np.hypot(steps[:, 0], steps[:, 1]) > 1e-9
+    where = np.flatnonzero(keep)
+    if len(where) < 7:
+        return None
+    turned = np.unwrap(np.arctan2(steps[keep, 1], steps[keep, 0]))
+    if np.ptp(turned) < 2 * np.pi:
+        return None
+    for end in range(1, len(turned)):
+        starts = np.flatnonzero(np.abs(turned[end] - turned[:end]) >= 2 * np.pi)
+        if len(starts):
+            first, last = where[starts[-1]], where[end]
+            loop = points[first:last + 1]
+            if np.hypot(*(loop[-1] - loop[0])) < .5 * np.hypot(*np.ptp(loop, axis=0)):
+                return int(first) * LOOP_STRIDE
+    return None
+
+
+def _trim_loops(path, taken, cells):
+    """``path`` until its loops run into a line already drawn, or into their own earlier turns."""
+    start = _loop_start(path)
+    if start is None:
+        return path
+    index = np.rint(path[:, ::-1] * cells).astype(int)
+    moved = np.concatenate(([True], np.any(np.diff(index, axis=0) != 0, axis=1)))
+    own = set(map(tuple, index[:start][moved[:start]]))
+    for number in range(start, len(path)):
+        if not moved[number]:
+            continue
+        cell = tuple(index[number])
+        if taken[cell] or cell in own:
+            return path[:number]
+        own.add(cell)
+    return path
+
+
+def _length(path, shape):
+    """Length of a grid path in axes units, as matplotlib measures minlength."""
+    if len(path) < 2:
+        return 0.
+    steps = np.diff(path, axis=0) / (shape[1] - 1, shape[0] - 1)
+    return float(np.hypot(steps[:, 0], steps[:, 1]).sum())
+
+
+def streamlines(x, y, u, v, *, density=1.0, minlength=.1, maxlength=4.0, step_scale=1.0, loop_gap=None):
     """Return trajectories as (n, 2) arrays in data coordinates, in matplotlib's seed order.
 
     step_scale < 1 shortens matplotlib's longest integration step, so curves get more vertices
@@ -157,6 +212,11 @@ def streamlines(x, y, u, v, *, density=1.0, minlength=.1, maxlength=4.0, step_sc
     Seeds go in batches in matplotlib's spiral order. Acceptance depends only on lines accepted
     earlier in that order, so skipping seeds already covered before integrating them gives the
     same lines as integrating every seed.
+
+    ``loop_gap`` (a fraction of the mask cell): once a line circles a centre it ends where it comes this
+    close to a line already drawn or to its own earlier turns. Otherwise every line drawn into a low or a
+    high keeps circling and they fill it with solid colour. Lines that do not circle are never cut, so
+    those gathering along a convergence zone stay.
     """
     x, y = np.asarray(x, float), np.asarray(y, float)
     if x.ndim == 2:  # meshgrid input, as matplotlib's Grid accepts
@@ -178,6 +238,9 @@ def streamlines(x, y, u, v, *, density=1.0, minlength=.1, maxlength=4.0, step_sc
     seeds = np.array([(xm * to_grid_x, ym * to_grid_y) for xm, ym in order])
     occupied = np.zeros((mask_ny, mask_nx), bool)
     result = []
+    if loop_gap:
+        cells = np.array([(mask_ny - 1) / (ny - 1), (mask_nx - 1) / (nx - 1)]) / loop_gap
+        taken = np.zeros(tuple(np.ceil(np.array([ny - 1, nx - 1]) * cells).astype(int) + 1), bool)
     size = -(-len(order) // SEED_BATCHES)
     for start in range(0, len(order), size):
         batch = [index for index in range(start, min(start + size, len(order)))
@@ -197,11 +260,21 @@ def streamlines(x, y, u, v, *, density=1.0, minlength=.1, maxlength=4.0, step_sc
                 continue
             if backward[1][local] + forward[1][local] <= minlength:
                 continue
+            back, ahead = backward[0][local], forward[0][local]
             steps = np.concatenate((backward[2][local], forward[2][local]))
+            if loop_gap:
+                trimmed = [_trim_loops(part, taken, cells) for part in (back, ahead)]
+                if len(trimmed[0]) < len(back) or len(trimmed[1]) < len(ahead):
+                    if sum(_length(part, (ny, nx)) for part in trimmed) <= minlength:
+                        continue
+                    back, ahead = trimmed
+                    steps = np.concatenate((back, ahead))
+                for part in (back, ahead):
+                    taken[tuple(np.rint(part[:, ::-1] * cells).astype(int).T)] = True
             occupied[ym, xm] = True
             if len(steps):
                 # np.rint rounds halves to even, like Python's round in matplotlib's DomainMap.
                 occupied[np.rint(steps[:, 1] * to_mask_y).astype(int), np.rint(steps[:, 0] * to_mask_x).astype(int)] = True
-            path = np.concatenate((backward[0][local][::-1], forward[0][local][1:]))
+            path = np.concatenate((back[::-1], ahead[1:]))
             result.append(np.column_stack((x[0] + path[:, 0] * dx, y[0] + path[:, 1] * dy)))
     return result
