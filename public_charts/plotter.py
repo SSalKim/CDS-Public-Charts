@@ -261,6 +261,13 @@ STREAM_STEP_SCALE = .25
 # Thin pure-blue lines antialias to pale blue; a darker blue reads like KMA's at this width.
 STREAM_LINE_WIDTH = .35
 STREAM_COLOR = KMA_BLUE
+# From this cycle a streamline circling a low or a high ends where it comes this close (in density cells)
+# to another line or to its own earlier turns, so centres are no longer filled solid. Lines gathering
+# along convergence zones are untouched (user 12-22: some gathering, as on KMA's KIM charts, is wanted).
+STREAM_LOOP_CUTOVER = "2026122212"
+STREAM_LOOP_GAP = .15
+
+
 # Delaunay triangulations of the streamline source grids, one per domain and map extent, kept for
 # the life of the render process: the grid never changes between charts.
 _STREAM_TRIANGULATIONS = {}
@@ -1137,7 +1144,8 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
                 gx,gy,gu,gv=regrid_vectors(x,y,ru,rv,[int(30*density)*STREAM_REGRID_FACTOR]*2,ax.get_extent(projection))
                 paths=fast_streamlines(gx,gy,np.ma.filled(np.ma.masked_invalid(gu),np.nan),
                                        np.ma.filled(np.ma.masked_invalid(gv),np.nan),
-                                       density=density,minlength=.08,maxlength=8,step_scale=STREAM_STEP_SCALE)
+                                       density=density,minlength=.08,maxlength=8,step_scale=STREAM_STEP_SCALE,
+                                       loop_gap=STREAM_LOOP_GAP if cycle>=STREAM_LOOP_CUTOVER else None)
                 lines=LineCollection(paths,colors=STREAM_COLOR,linewidths=STREAM_LINE_WIDTH,zorder=6,transform=ax.transData,
                                     joinstyle="round",capstyle="round")
                 ax.add_collection(lines,autolim=False)
