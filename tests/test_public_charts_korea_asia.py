@@ -42,6 +42,8 @@ class KoreaAsiaTest(unittest.TestCase):
         self.assertIsNone(sources.korea_grid("ecmwf", "2026121806", self.root))
         self.assertIsNone(sources.korea_grid("gfs", CYCLE, self.root))
         apihub.fallback(self.root / "grib-cache", CYCLE, "test")
+        self.assertEqual(sources.korea_grid("ecmwf", CYCLE, self.root), "asia", "The base alone changes its source")
+        apihub._mark(self.root / "grib-cache", f"coarse-{CYCLE}", "test")
         self.assertIsNone(sources.korea_grid("ecmwf", CYCLE, self.root))
         with self.assertRaises(ValueError):
             sources.collect("gfs", CYCLE, 252, self.root, grid="asia")

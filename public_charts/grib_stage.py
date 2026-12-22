@@ -88,8 +88,8 @@ def model_of(path):
         return "gfs"
     if path.startswith("/aigfs."):
         return "aigfs"
-    if "/ifs/0p1/" in path:
-        return "ecmwf"  # 06/18Z; nothing reads the 0.25 deg files' fields any more (12-22), so they are not staged
+    if "/06z/ifs/0p1/" in path or "/18z/ifs/0p1/" in path:
+        return "ecmwf"  # the guidance has 00/12Z from the ingest; nothing reads the 0.25 deg files' fields any more (12-22), so they are not staged
     if "/aifs-single/" in path:
         return "aifs"
     if "_MSC_GDPS_" in name:

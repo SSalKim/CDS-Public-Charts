@@ -21,7 +21,7 @@ from queue import Queue, Empty, Full
 from threading import Event, Thread, RLock
 from urllib.parse import urlsplit
 
-from . import policy
+from . import apihub_ecmwf, policy
 from .resources import WorkerMemoryBudget
 from . import input_cache
 
@@ -487,7 +487,7 @@ class LeadQueue:
                 cycle, hour = target["cycle"], target["hour"]
                 identity = model, cycle, hour
                 if remote and (self.local_retry_until.get(identity,0)>now or identity in self.remote_excluded
-                               or policy.korea_only(*identity)):
+                               or policy.korea_only(*identity) or apihub_ecmwf.covers(model,cycle)):
                     continue
                 if identity in self.issued:
                     continue
