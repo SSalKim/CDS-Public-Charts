@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       command:
-        description: collect = new model leads; stations = side-panel station list; dem = elevation file; probe-kma-ecmwf / probe-kma-kim = log APIHUB answers only; probe-weathernext = log the WeatherNext 3 buckets only; watch-kma-ecmwf = time arrivals of the current 00/12Z run (minutes = how long)
+        description: collect = new model leads; stations = side-panel station list; dem = elevation file; probe-kma-ecmwf / probe-kma-kim = log APIHUB answers only; probe-weathernext = log the WeatherNext 3 buckets only; weathernext = store its new cycles in the private bucket (dry_run checks the newest ones and writes nothing); watch-kma-ecmwf = time arrivals of the current 00/12Z run (minutes = how long)
         type: choice
-        options: [collect, stations, dem, probe-kma-ecmwf, probe-kma-kim, watch-kma-ecmwf, probe-weathernext, weathernext, weathernext-heads]
+        options: [collect, stations, dem, probe-kma-ecmwf, probe-kma-kim, watch-kma-ecmwf, probe-weathernext, weathernext]
         default: collect
       dry_run:
         description: Write to a run artifact instead of R2
@@ -24,7 +24,7 @@ permissions:
   contents: read
 concurrency:
   # One writer of meteogram/index.json at a time; a queued dispatch waits instead of cancelling.
-  # The WeatherNext probe writes nothing, so it does not take a place in that queue.
+  # The WeatherNext commands write only their own private objects, so they do not wait in that queue.
   group: ${{ contains(inputs.command, 'weathernext') && 'cds-weathernext' || 'cds-meteogram' }}
   cancel-in-progress: false
 jobs:

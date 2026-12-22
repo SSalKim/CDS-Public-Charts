@@ -1,0 +1,18 @@
+name: WeatherNext schedule
+# Starts `Meteogram weathernext` after each run's data is complete (about 7.5 h after 00/06/12/18 UTC), and
+# once more an hour later. GitHub may start these late or never: the data stay in Google's bucket and the job
+# takes every cycle it has not stored yet, so the next start catches up. Without a new cycle it ends in a minute.
+on:
+  schedule:
+    - cron: '55 1,2,7,8,13,14,19,20 * * *'
+permissions:
+  actions: write
+jobs:
+  start:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Start the collector
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run meteogram.yml --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME" -f command=weathernext -f dry_run=false -f minutes=50

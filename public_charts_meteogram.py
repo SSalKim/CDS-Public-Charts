@@ -102,7 +102,7 @@ def run_weathernext_probe():
 def run_weathernext(args):
     """WeatherNext 3 cycles the private bucket does not hold yet (meteogram/weathernext.py)."""
     from public_charts import gcs, sources as chart_sources
-    from public_charts.meteogram import weathernext, weathernext_heads
+    from public_charts.meteogram import weathernext
     from public_charts.meteogram.sources import MeteogramSource
     from public_charts_verify import private_storage
     key = (os.environ.get("GCP_SA_KEY") or "").strip()
@@ -111,13 +111,14 @@ def run_weathernext(args):
     info = gcs.key_info(key)
     bucket = gcs.Bucket(gcs.session(info, weathernext.WORKERS), weathernext.BUCKET, None, gcs.scrubber(info, ""))
     static = MeteogramSource("ecmwf", chart_sources.HttpCache(os.path.join(args.work, "static")), "0p1").static
-    if args.command == "weathernext-heads":
-        return weathernext_heads.run(bucket, static, emit)
     private = private_storage()
     if private is None:
         raise SystemExit("The private bucket is not set up")
     stations = collector.load_json(collector.R2Storage(r2.client_from_env()), collector.STATIONS_KEY)["stations"]
+    # A dry run times the two newest cycles that Open-Meteo may have given too, and compares them with its packs.
+    cycles = [cycle for cycle in weathernext.candidate_cycles(datetime.now(timezone.utc)) if cycle[8:] in ("00", "12")][:2]
     failed = weathernext.run(bucket, private, stations, static, dry_run=args.dry_run, emit=emit,
+                             cycles=cycles if args.dry_run else None,
                              deadline=time.monotonic() + args.minutes * 60)
     return 1 if failed else 0
 
@@ -168,7 +169,7 @@ def run_dem(args, storage):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("command", choices=("collect", "stations", "dem", "probe-kma-ecmwf", "probe-kma-kim", "watch-kma-ecmwf", "ecmwf-ingest", "probe-weathernext", "weathernext", "weathernext-heads"))
+    parser.add_argument("command", choices=("collect", "stations", "dem", "probe-kma-ecmwf", "probe-kma-kim", "watch-kma-ecmwf", "ecmwf-ingest", "probe-weathernext", "weathernext"))
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--out", default="meteogram-out")
     parser.add_argument("--work", default=os.environ.get("RUNNER_TEMP", "/tmp") + "/meteogram-work")
@@ -183,7 +184,7 @@ def main(argv=None):
         return run_probe(args, None)
     if args.command == "probe-weathernext":
         return run_weathernext_probe()
-    if args.command in ("weathernext", "weathernext-heads"):
+    if args.command in ("weathernext"):
         return run_weathernext(args)
     if args.command == "watch-kma-ecmwf":
         return run_watch(args)

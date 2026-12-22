@@ -1,16 +1,22 @@
 """WeatherNext 3 surface forecasts for the weekly guidance and the verification (12-23, user).
 
-Source: the ensemble means in Google's free statistics bucket: 0.1 deg, hourly to 360 h, complete about
-7.5 h after the init time and kept since 2026-01-01, so a cycle missed by one run is taken by the next.
-Every object is one field and lead of the whole globe (~20 MB zstd) and cannot be read in part, but rows
-run in latitude order, so a download stops behind the last row of the Korea box.
+Source: the ensemble means in Google's free statistics bucket, hourly to 360 h, complete about 7.5 h after
+the init time and kept since 2026-01-01, so a cycle missed by one run is taken by the next. Every object is
+one field and lead of the whole globe (20 MB zstd at 0.1 deg, 77 MB at 0.05) and cannot be read in part, but
+rows run south to north, so a download stops behind the last row of the Korea box (71 %, ~65 GB a cycle).
+
+2 m temperature and dewpoint are the 0.05 deg "station head", which Google trained on station observations;
+the other fields exist at 0.1 deg only. At 97 ASOS stations (12-18 to 12-22, leads to 96 h, 8,910 cases) the
+nearest station-head point had a mean absolute error of 1.02 degC, the 0.1 deg field 1.42 (1.20 with the
+height correction); dewpoint 1.08 against 1.32. So a station takes the nearest point, uncorrected, and its
+pack says so with ``terrain_m`` None, as Open-Meteo's packs did.
 
 Everything goes to the *private* bucket (12-23, user: only people who sign in see these forecasts):
   state/verify/weathernext/{cycle}.json.gz    station pack, as the other models' (the verification's guest)
   state/meteogram/weathernext/{cycle}.bin     Korea-box grid, as meteogram/grid/ (kept KEEP_DAYS)
 Actions logs and artifacts are public, so events carry no forecast value and a dry run writes nothing.
 
-The model publishes neither terrain nor land mask; its grid is that of the ECMWF 0.1 deg open data, whose
+For the other fields the model publishes neither terrain nor land mask; its grid is that of the ECMWF 0.1 deg open data, whose
 two fields are used. 10 m wind is the mean speed along the mean vector, as Open-Meteo gave it before.
 """
 from concurrent.futures import ThreadPoolExecutor
@@ -31,12 +37,10 @@ BUCKET = "weathernext3_statistics_spatial"
 BASE = "weathernext_3_0_0_statistics/zarr/2026_to_present/"
 ATTRIBUTION = "Google WeatherNext 3 ensemble mean, experimental data, \u00a9 2024-6 Google LLC"
 LEADS = tuple(range(1, 361))
-FIELDS = {"temperature_2m_mean": ("K", "0p1"), "dewpoint_temperature_2m_mean": ("K", "0p1"),
+FIELDS = {"station_head_temperature_2m_mean": ("K", "0p05"), "station_head_dewpoint_temperature_2m_mean": ("K", "0p05"),
           "mean_sea_level_pressure_mean": ("Pa", "0p1"), "total_precipitation_1hr_mean": ("m", "0p1"),
           "u_component_of_wind_10m_mean": ("m s**-1", "0p1"), "v_component_of_wind_10m_mean": ("m s**-1", "0p1"),
-          "wind_speed_10m_mean": ("m s**-1", "0p1"),
-          # Trained on station observations (12-23, user). No other field has a station head.
-          "station_head_temperature_2m_mean": ("K", "0p05"), "station_head_dewpoint_temperature_2m_mean": ("K", "0p05")}
+          "wind_speed_10m_mean": ("m s**-1", "0p1")}
 FIRST_HOURS = 6.4            # a run's folder appears about 6.5 h after its init time
 RECENT_HOURS = 30            # all four cycles this far back, for the guidance
 BACKFILL_DAYS = 12           # 00/12 UTC this far back, for the scores (verify.job.SCORE_DAYS)
@@ -171,12 +175,12 @@ class Store:
         return values[::-1] if box.flip else values
 
     def lead(self, lead):
-        """The meteogram's required fields of a lead."""
+        """(t2m, td2m) in degC on the 0.05 deg box, and the other required fields on the 0.1 deg box."""
         t2m, td2m, mslp, rain, u, v, speed = (self.field(name, lead) for name in FIELDS)
         vector = np.hypot(u, v)
         scale = np.divide(speed, vector, out=np.zeros_like(speed), where=vector > 1e-6)
-        return {"t2m": t2m - 273.15, "td2m": np.minimum(td2m, t2m) - 273.15, "mslp": mslp / 100,
-                "precip": np.maximum(rain, 0) * 1000, "u10": u * scale, "v10": v * scale}
+        heads = np.stack([t2m, np.minimum(td2m, t2m)]) - 273.15
+        return heads, {"mslp": mslp / 100, "precip": np.maximum(rain, 0) * 1000, "u10": u * scale, "v10": v * scale}
 
 
 def terrain_and_land(static, now, latitude, longitude):
@@ -189,7 +193,7 @@ def terrain_and_land(static, now, latitude, longitude):
         except base.NotReady as missing:
             error = missing
             continue
-        rows, columns = (np.abs(axis[:, None] - wanted).argmin(axis=0) for axis, wanted in ((lat, latitude), (lon, longitude)))
+        rows, columns = nearest(lat, latitude), nearest(lon, longitude)
         if not (np.allclose(lat[rows], latitude, atol=1e-3) and np.allclose(lon[columns], longitude, atol=1e-3)):
             raise ValueError("the ECMWF 0.1 deg grid is not the WeatherNext grid")
         return terrain[np.ix_(rows, columns)], land[np.ix_(rows, columns)]
@@ -197,20 +201,42 @@ def terrain_and_land(static, now, latitude, longitude):
 
 
 def collect(store, terrain, land, *, workers=WORKERS):
-    """The run's GridSeries, or NotReady: a run is stored whole or not at all."""
+    """(GridSeries on the 0.1 deg box, station-head values [field, lead, lat, lon]), or NotReady: a run is
+    stored whole or not at all. The grid file holds the station head at its own points, every second one."""
     for name in FIELDS:  # the last lead first: an unfinished run costs seven small answers, not a download
-        if not any(item.endswith("/0/0") for item, *_ in store.bucket.list(f"{store.root}{name}/c/{LEADS[-1] - 1}/", None, 1)[1]):
+        if not store.bucket.list(f"{store.root}{name}/c/{LEADS[-1] - 1}/", None, 1)[1]:
             raise NotReady(f"{name} +{LEADS[-1]}h is not there yet")
-    series = grid.GridSeries(MODEL, store.cycle, store.latitude, store.longitude, LEADS, terrain, land,
+    box, fine = store.boxes["0p1"], store.boxes["0p05"]
+    at = np.ix_(*(nearest(axis, wanted) for axis, wanted in ((fine.latitude, box.latitude), (fine.longitude, box.longitude))))
+    series = grid.GridSeries(MODEL, store.cycle, box.latitude, box.longitude, LEADS, terrain, land,
                              meta={"attribution": ATTRIBUTION, "source": SOURCE, "tie_tolerance_m": grid.TIE_TOLERANCE_M,
+                                   "station_head": ["t2m", "td2m"],
                                    "grid_note": "0.1 deg ensemble mean; terrain and land mask of ECMWF 0.1 deg"})
+    heads = np.empty((2, len(LEADS), len(fine.latitude), len(fine.longitude)), dtype=np.float32)
     pool = ThreadPoolExecutor(workers)
     try:
-        for lead, fields in zip(LEADS, pool.map(store.lead, LEADS)):
-            series.set_lead(lead, fields)
+        for k, (own, fields) in enumerate(pool.map(store.lead, LEADS)):
+            heads[:, k] = own
+            series.set_lead(LEADS[k], {"t2m": own[0][at], "td2m": own[1][at], **fields})
     finally:
         pool.shutdown(cancel_futures=True)
-    return series
+    return series, heads
+
+
+def nearest(axis, wanted):
+    return np.abs(np.asarray(axis)[:, None] - np.atleast_1d(wanted)).argmin(axis=0)
+
+
+def station_pack(series, heads, box, stations):
+    """The other models' station pack with temperature and dewpoint of the nearest station-head point."""
+    pack = {**collector.station_pack(series, stations, grid.TIE_TOLERANCE_M), "source": SOURCE}
+    for station in stations:
+        own = pack["stations"][station["id"]]
+        j, i = nearest(box.latitude, station["lat"])[0], nearest(box.longitude, station["lon"])[0]
+        own["grid_0p1"] = own["grid"]
+        own["grid"] = {"lat": float(box.latitude[j]), "lon": float(box.longitude[i]), "terrain_m": None}
+        own["t2m"], own["td2m"] = (collector.rounded(values[:, j, i], 0.01) for values in heads)
+    return pack
 
 
 def get_gz(storage, key):
@@ -247,8 +273,8 @@ def run(bucket, private, stations, static, *, now=None, deadline=None, dry_run=F
             break
         try:
             store = Store(bucket, cycle)
-            ground = ground or terrain_and_land(static, now, store.latitude, store.longitude)
-            series = collect(store, *ground, workers=workers)
+            ground = ground or terrain_and_land(static, now, store.boxes["0p1"].latitude, store.boxes["0p1"].longitude)
+            series, heads = collect(store, *ground, workers=workers)
         except NotReady as missing:
             emit({"event": "weathernext_waiting", "cycle": cycle, "detail": str(missing)})
             continue
@@ -257,7 +283,7 @@ def run(bucket, private, stations, static, *, now=None, deadline=None, dry_run=F
             emit({"event": "weathernext_cycle_failed", "cycle": cycle, "error": type(error).__name__,
                   "detail": str(error)[:200] if isinstance(error, (GcsError, ValueError)) else ""})
             continue
-        pack = {**collector.station_pack(series, stations, grid.TIE_TOLERANCE_M), "source": SOURCE}
+        pack = station_pack(series, heads, store.boxes["0p05"], stations)
         longest = max(longest, clock() - started)
         event = {"event": "weathernext_cycle", "cycle": cycle, "leads": len(series.filled()), "stations": len(pack["stations"]),
                  "seconds": round(clock() - started), "gigabytes": round(store.bytes / 1e9, 1), "stored": not dry_run}
