@@ -265,7 +265,7 @@ STREAM_COLOR = KMA_BLUE
 # to another line or to its own earlier turns, so centres are no longer filled solid. Lines gathering
 # along convergence zones are untouched (user 12-22: some gathering, as on KMA's KIM charts, is wanted).
 STREAM_LOOP_CUTOVER = "2026122212"
-STREAM_LOOP_GAP = .05
+STREAM_LOOP_GAP = .04
 
 
 # Delaunay triangulations of the streamline source grids, one per domain and map extent, kept for
