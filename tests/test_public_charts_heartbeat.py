@@ -1,8 +1,10 @@
 from datetime import datetime, timedelta, timezone
 import json
+import tempfile
 import unittest
+from unittest import mock
 
-from public_charts import r2
+from public_charts import r2, r2_refusals
 from public_charts.heartbeat import CACHE_CONTROL, KEY, CoordinatorHeartbeat
 
 
@@ -60,11 +62,17 @@ class CoordinatorHeartbeatTests(unittest.TestCase):
         self.assertEqual((heartbeat.run_id, heartbeat.attempt), (42, 1))
 
     def test_the_writer_thread_writes_at_once_and_stops_on_close(self):
-        client = Client()
-        heartbeat = CoordinatorHeartbeat(client, 42, 1, wall=Clock(), interval=60).start()
-        heartbeat.close()
-        self.assertFalse(heartbeat.thread.is_alive())
-        self.assertEqual(len(client.puts), 1)
+        with tempfile.TemporaryDirectory() as folder, mock.patch.dict("os.environ", {"RUNNER_TEMP": folder}):
+            client = Client()
+            heartbeat = CoordinatorHeartbeat(client, 42, 1, wall=Clock(), interval=60).start()
+            heartbeat.close()
+            self.assertFalse(heartbeat.thread.is_alive())
+            self.assertEqual(len(client.puts), 1)
+            # A refusal of a run shorter than the interval still reaches the stall alert.
+            heartbeat = CoordinatorHeartbeat(client, 42, 1, wall=Clock(), interval=60).start()
+            r2_refusals.note_reason("charts/ecmwf01", "rule")
+            heartbeat.close()
+            self.assertEqual(len(client.puts), 3)
 
     def test_r2_accepts_the_heartbeat_key(self):
         self.assertTrue(r2.KEY_PATTERN.fullmatch(KEY))

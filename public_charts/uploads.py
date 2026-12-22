@@ -37,7 +37,7 @@ class UploadPool:
         if self.r2_only and self.mirror is not None:
             from . import r2, policy
             sha256, size = _hash_file(item["path"])
-            name = self.mirror.mirror(item["path"], item["key"], sha256)
+            name = self.mirror.mirror(item["path"], item["key"], sha256, only=getattr(self.store, "detached", False))
             if name:
                 model, cycle = policy.KEY_PATTERN.fullmatch(item["key"]).groups()[:2]
                 return {"file_id": r2.r2_file_id(name), "url": r2.public_url(model, cycle, name), "size": size,
@@ -112,13 +112,23 @@ class UploadPool:
 class StreamingUploads:
     """One coordinator feeds all leads into the same bounded upload pool."""
 
-    def __init__(self, pool, reserve, release, record):
+    def __init__(self, pool, reserve, release, record, skip=None):
+        """``skip(item, exception)`` returns True when production can go on without this image."""
         self.pool, self.reserve, self.release, self.record = pool, reserve, release, record
+        self.skip = skip
         self.waiting, self.pending = deque(), {}
         self.failure = None
 
     def enqueue(self, items):
         self.waiting.extend(items)
+
+    def discard(self, unwanted):
+        """Forget images that are not being sent yet."""
+        self.waiting = deque(item for item in self.waiting if not unwanted(item))
+
+    def _failed(self, item, exception):
+        if self.skip is None or not self.skip(item, exception):
+            self.failure = self.failure or exception
 
     def __bool__(self):
         return bool(self.waiting or self.pending)
@@ -145,7 +155,7 @@ class StreamingUploads:
                     info, seconds = self.upload(item)
                     self.record({**item, "upload_seconds": seconds}, info)
                 except Exception as exception:
-                    self.failure = exception
+                    self._failed(item, exception)
                 finally:
                     self.release(item)
                 break
@@ -159,7 +169,7 @@ class StreamingUploads:
                     info, seconds = future.result()
                     self.record({**item, "upload_seconds": seconds}, info)
                 except Exception as exception:
-                    self.failure = self.failure or exception
+                    self._failed(item, exception)
         if self.failure and not self.pending:
             raise self.failure
 

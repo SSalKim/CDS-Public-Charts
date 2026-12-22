@@ -17,6 +17,7 @@ from threading import local
 from public_charts import policy
 from public_charts.dates import parse_cycle
 from public_charts.parallel import LeadQueue, child_path, cleanup_raw, cleanup_staging, execute_leads, model_workspace
+from public_charts.r2 import ImageNotStored
 from public_charts_drive import ChartDriveError
 from public_charts_publish import publish_manifest
 from public_charts.uploads import UploadPool, UploadBudgetExceeded, StreamingUploads
@@ -335,6 +336,16 @@ def run(args, store=None):
     for model in args.models:
         counts.setdefault(model, 0)
     errors = []
+    from public_charts.storage_failures import StorageFailures
+    storage_failures = StorageFailures(state.get("storage_failures"), code=os.environ.get("GITHUB_SHA", ""))
+    if not local:
+        storage_failures.remind()
+        resting = storage_failures.waiting()
+        for name, seconds in resting.items():
+            queue.rest(name, seconds)
+        if resting:
+            print(json.dumps({"event": "storage_resting", "seconds": {name: round(left) for name, left in resting.items()}}),
+                  flush=True)
     verified_cycles = set(state.get("verified_cycles", []))
     budget_blocked = False
     reserve_bytes = 0
@@ -408,6 +419,7 @@ def run(args, store=None):
             store.write_json("state.json", {"schema_version": 1, "pipeline_version": policy.PIPELINE_VERSION,
                              "rows": list(rows.values()), "errors": errors[-40:],
                              "verified_cycles": sorted(verified_cycles),
+                             **({"storage_failures": storage_failures.saved} if storage_failures.saved else {}),
                              **({"storage_layout": "balanced-v1", "storage_folders": store.storage_folders}
                                 if len(drive_accounts) > 1 else {}),
                              "pending_delete_after": state.get("pending_delete_after", {})})
@@ -511,7 +523,12 @@ def run(args, store=None):
             if len(accounts) > 1:
                 verification_key += "/" + info.get("storage_account", "primary")
             if verification_key not in verified_cycles:
-                verify_public_url(info["url"])
+                try:
+                    verify_public_url(info["url"])
+                except (OSError, ValueError) as error:   # requests' errors are OSErrors
+                    if not info.get("r2"):
+                        raise
+                    raise ImageNotStored(item["key"], "transport") from error
                 verified_cycles.add(verification_key)
             if info["file_id"] not in before_ids:
                 image_bytes += int(info["size"])
@@ -525,6 +542,7 @@ def run(args, store=None):
                              **({"r2": info["r2"]} if info.get("r2") else {})}
         fresh.add(item["key"])
         uploading_keys.discard(item["key"])
+        storage_failures.stored(model, cycle, hour)
         publication_metrics[item["key"]] = item
         publication_dirty = True
 
@@ -548,12 +566,37 @@ def run(args, store=None):
         pending_bytes -= item["size"]
         pending_by_account[upload_account(item)] -= item["size"]
 
-    stream = StreamingUploads(uploader, reserve, release, record) if uploader else None
+    def alias_source(item):
+        return policy.key(item["target"]["model"], item["target"]["cycle"], item["target"]["hour"], *item["alias_of"])
+
+    def skip_image(item, exception):
+        """Go on without an image that R2 did not take, unless the storage itself fails."""
+        if not isinstance(exception, ImageNotStored):
+            return False
+        target = item["target"]
+        verdict = storage_failures.failed(target["model"], target["cycle"], target["hour"], exception.reason)
+        if verdict == "storage":
+            return False
+        lost = {item["key"]}
+        if verdict == "model":
+            lost.update(waiting["key"] for waiting in stream.waiting if waiting["target"]["model"] == target["model"])
+            stream.discard(lambda waiting: waiting["key"] in lost)
+        uploading_keys.difference_update(lost)
+        lost.update(alias["key"] for alias in pending_aliases if alias_source(alias) in lost)
+        pending_aliases[:] = [alias for alias in pending_aliases if alias["key"] not in lost]
+        queue.not_stored(target, lost)
+        for name in storage_failures.resting:
+            queue.rest(name, float("inf"))   # this run is done with it; a later run tries again
+        errors.append({**target, "status": "error", "error": "ImageNotStored", "reason": exception.reason,
+                       "chart_key": item["key"], "skipped": verdict})
+        print(json.dumps(errors[-1]), flush=True)
+        return True
+
+    stream = StreamingUploads(uploader, reserve, release, record, skip_image) if uploader else None
 
     def resolve_aliases():
         for item in list(pending_aliases):
-            target = item["target"]
-            source = policy.key(target["model"], target["cycle"], target["hour"], *item["alias_of"])
+            source = alias_source(item)
             if source in rows and source not in uploading_keys:
                 record(item, rows[source])
                 pending_aliases.remove(item)
@@ -610,6 +653,8 @@ def run(args, store=None):
                     shutil.copyfile(path, destination)
                     record(item, {"file_id": item["key"], "url": destination.relative_to(output).as_posix(),
                                   "size": item["size"], "sha256": hashlib.sha256(path.read_bytes()).hexdigest()})
+            elif model in storage_failures.resting:
+                return   # drawn before its model came to rest
             else:
                 uploading_keys.update(item["key"] for item in images)
                 stream.enqueue(images)
