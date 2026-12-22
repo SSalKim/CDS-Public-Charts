@@ -45,16 +45,25 @@ def image_header_valid(header):
     return 400<=width<=10000 and 400<=height<=10000
 
 
-def probe_kma(key):
+# dmdw first (12-23): it answers in about 0.15 s and says 404 at once for a missing chart, while
+# data.kma.go.kr is slow on charts nobody has fetched and blocks clients that ask too much. The gate
+# asked data.kma.go.kr first for every waiting chart once a minute; now data.kma.go.kr is asked only
+# when dmdw gives no answer either way (a 404 from dmdw means "not out yet").
+GATE_BASES=("https://dmdw.kma.go.kr/map/data/CHT","https://data.kma.go.kr/CHT")
+
+
+def probe_kma(key,*,session=requests):
     cycle=key[1]
     folder,filename=kma_image(key)
-    for base in ("https://data.kma.go.kr/CHT","https://dmdw.kma.go.kr/map/data/CHT"):
+    for base in GATE_BASES:
         url=f"{base}/{folder}/{cycle[:6]}/{cycle[6:8]}/{filename}"
         try:
-            with requests.get(url,headers={"Range":"bytes=0-63","User-Agent":"CDS-KMA-release-gate/1.0"},
-                              stream=True,timeout=(2,3),allow_redirects=False) as response:
+            with session.get(url,headers={"Range":"bytes=0-63","User-Agent":"CDS-KMA-release-gate/1.0"},
+                             stream=True,timeout=(2,3),allow_redirects=False) as response:
                 if response.status_code in (200,206) and image_header_valid(response.raw.read(64)):
                     return datetime.now(timezone.utc).isoformat()
+                if response.status_code in (404,410) or response.status_code in (200,206):
+                    return None
         except requests.RequestException:
             continue
     return None

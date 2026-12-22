@@ -1,4 +1,5 @@
 import json
+import requests
 import struct
 import unittest
 from datetime import datetime, timezone
@@ -65,8 +66,24 @@ class FakeSession:
         return self.response
 
 
+class Hosts:
+    """Answers per host name; records which hosts were asked."""
+
+    def __init__(self, answers):
+        self.answers, self.calls = answers, []
+
+    def get(self, url, **kwargs):
+        host = url.split("/")[2] if "://" in url else url
+        self.calls.append(host)
+        answer = self.answers[host]
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+
 def status(probe, client=None, clock=None):
-    return rs.ReleaseStatus(client or FakeClient(), probe=probe, wall=lambda: NOW, clock=clock or Clock(),
+    # The fake answers both questions: whether a lead is out and its upload time.
+    return rs.ReleaseStatus(client or FakeClient(), probe=probe, stamp=probe, wall=lambda: NOW, clock=clock or Clock(),
                             emit=lambda item: None)
 
 
@@ -158,15 +175,131 @@ class ReleaseStatusTest(unittest.TestCase):
         tracker.tick()
         self.assertEqual(len(client.writes), 2)
 
-    def test_release_time_reads_last_modified_of_a_real_image(self):
+    def test_ask_reads_last_modified_and_keeps_missing_apart_from_failed(self):
         ok = FakeSession(FakeResponse(206, PNG, {"Last-Modified": "Mon, 23 Nov 2026 03:20:54 GMT"}))
-        self.assertEqual(rs.release_time("u", session=ok), "2026-11-23T03:20:54+00:00")
+        self.assertEqual(rs.ask("u", session=ok), ("ok", "2026-11-23T03:20:54+00:00"))
+        self.assertEqual(rs.ask("u", session=FakeSession(FakeResponse(206, PNG, {}))), ("ok", None))
         page = FakeSession(FakeResponse(200, b"<html>not found</html>" + b" " * 60, {}))
-        self.assertIsNone(rs.release_time("u", session=page))
-        missing = FakeSession(FakeResponse(404, b"", {}))
-        self.assertIsNone(rs.release_time("u", session=missing))
-        no_header = FakeSession(FakeResponse(206, PNG, {}))
-        self.assertEqual(rs.release_time("u", session=no_header, now=lambda: NOW), NOW.isoformat())
+        self.assertEqual(rs.ask("u", session=page), ("missing", None))
+        self.assertEqual(rs.ask("u", session=FakeSession(FakeResponse(404, b"", {}))), ("missing", None))
+        self.assertEqual(rs.ask("u", session=FakeSession(FakeResponse(429, b"", {}))), ("failed", "http429"))
+        self.assertEqual(rs.ask("u", session=Hosts({"u": requests.ConnectionError("x")})), ("failed", "ConnectionError"))
+
+    def test_dmdw_says_whether_a_lead_is_out_and_data_kma_only_gives_its_time(self):
+        image = FakeResponse(206, PNG, {"Last-Modified": "Tue, 22 Dec 2026 17:20:05 GMT"})
+        hosts = Hosts({"dmdw.kma.go.kr": image, "data.kma.go.kr": image})
+        prober = rs.Prober(session=hosts, now=lambda: NOW)
+        url = rs.image_url("kim_rdps", "2026122212", 108)
+        self.assertEqual(prober.exists(url), NOW.isoformat())    # dmdw's own header is not trusted
+        self.assertEqual(hosts.calls, ["dmdw.kma.go.kr"])
+        self.assertEqual(prober.upload_time(url), "2026-12-22T17:20:05+00:00")
+        self.assertEqual(hosts.calls, ["dmdw.kma.go.kr", "data.kma.go.kr"])
+        absent = rs.Prober(session=Hosts({"dmdw.kma.go.kr": FakeResponse(404, b"", {})}))
+        self.assertIsNone(absent.exists(url))
+        broken = rs.Prober(session=Hosts({"dmdw.kma.go.kr": requests.ReadTimeout("slow")}))
+        with self.assertRaises(rs.ProbeFailed) as failed:
+            broken.exists(url)
+        self.assertTrue(failed.exception.reasons[0].startswith("dmdw:timeout"))
+
+    def test_data_kma_is_asked_one_at_a_time_and_left_alone_after_failures(self):
+        clock = Clock()
+        gate = rs.DataGate(clock=clock)
+        calls = []
+
+        def failing():
+            calls.append(1)
+            return "failed", "http403"
+
+        self.assertEqual(gate(failing), ("failed", "http403"))
+        self.assertEqual(gate(failing), ("failed", "backoff"))    # not sent: backing off for 2 min
+        clock.value = 121
+        gate(failing)
+        clock.value = 121 + 239
+        self.assertEqual(gate(failing), ("failed", "backoff"))    # 4 min after the second failure
+        self.assertEqual(len(calls), 2)
+        clock.value = 121 + 241
+        self.assertEqual(gate(lambda: ("ok", "t")), ("ok", "t"))
+        self.assertEqual(gate.failures, 0)
+
+    def test_dmdw_questions_per_check_are_capped(self):
+        hosts = Hosts({"dmdw.kma.go.kr": FakeResponse(404, b"", {})})
+        prober = rs.Prober(session=hosts)
+        url = rs.image_url("kim_gdps", "2026122212", 216)
+        for _ in range(rs.MIRROR_MAX_PER_CHECK):
+            prober.exists(url)
+        with self.assertRaises(rs.ProbeFailed):
+            prober.exists(url)
+        self.assertEqual(len(hosts.calls), rs.MIRROR_MAX_PER_CHECK)
+
+    def test_a_lead_that_does_not_answer_never_hides_the_leads_after_it(self):
+        # 12-22 12Z: KMA had KIM RDAPS out to +120 h while the timetable stayed at +96 h.
+        run, wall = "2026122212", datetime(2026, 12, 22, 17, 30, tzinfo=timezone.utc)
+        out = {rs.image_url("kim_rdps", run, hour) for hour in range(0, 109, 12)}
+        failing = {rs.image_url("kim_rdps", run, 120)}
+
+        def probe(url):
+            if url in failing:
+                raise rs.ProbeFailed(["dmdw:timeout5s"])
+            return wall.isoformat() if url in out else None
+
+        stamps, events, history = [], [], []
+
+        def stamp(url):
+            stamps.append(url)
+            return None    # data.kma.go.kr gives no time now
+
+        tracker = rs.ReleaseStatus(FakeClient(), probe=probe, stamp=stamp, wall=lambda: wall, clock=Clock(),
+                                   emit=events.append)
+        key = f"kim_rdps/{run}"
+        tracker.runs[key] = {"first": "2026-12-22T15:50:00+00:00", "latest": 96,
+                             "latest_at": "2026-12-22T17:14:48+00:00", "leads": [0, 120]}
+        tracker.check()
+        self.assertEqual((tracker.runs[key]["latest"], tracker.runs[key]["latest_at"]), (108, wall.isoformat()))
+        self.assertNotIn("last", tracker.runs[key])
+        self.assertTrue(tracker.active())
+        self.assertTrue(any(event.get("failures") for event in events if event["event"] == "kma_release_requests"))
+        self.assertEqual(stamps, [])    # nothing new to time: data.kma.go.kr not asked
+        # The last lead answers on dmdw; without data.kma.go.kr's time it keeps the time it was seen,
+        # marked, and the measured timetable does not take it.
+        failing.clear()
+        out.add(rs.image_url("kim_rdps", run, 120))
+        tracker.check()
+        entry = tracker.runs[key]
+        self.assertEqual((entry["last"], entry["last_seen"]), (wall.isoformat(), True))
+        self.assertEqual(len(stamps), 1)
+
+        class History:
+            def note(self, *args):
+                history.append(args)
+
+            def save(self):
+                pass
+
+        tracker.history = History()
+        tracker.write()
+        self.assertFalse([item for item in history if item[0] == "kim_rdps" and item[5] == "last"])
+        # A later check asks data.kma.go.kr again once STAMP_RETRY_SECONDS have passed.
+        tracker.stamp = lambda url: "2026-12-22T17:20:31+00:00"
+        tracker.check()
+        self.assertTrue(tracker.runs[key].get("last_seen"))
+        tracker.clock.value = rs.STAMP_RETRY_SECONDS + 1
+        tracker.check()
+        self.assertEqual(tracker.runs[key]["last"], "2026-12-22T17:20:31+00:00")
+        self.assertNotIn("last_seen", tracker.runs[key])
+
+    def test_the_chart_gate_asks_dmdw_first_and_data_kma_only_when_dmdw_fails(self):
+        from public_charts import kma_gate
+        key = ("ecmwf", "2026122212", 240, "gph500", "asia")
+        image = FakeResponse(206, b"GIF89a" + struct.pack("<HH", 900, 700) + b"\x00" * 60, {})
+        found = Hosts({"dmdw.kma.go.kr": image})
+        self.assertTrue(kma_gate.probe_kma(key, session=found))
+        self.assertEqual(found.calls, ["dmdw.kma.go.kr"])
+        absent = Hosts({"dmdw.kma.go.kr": FakeResponse(404, b"", {})})
+        self.assertIsNone(kma_gate.probe_kma(key, session=absent))
+        self.assertEqual(absent.calls, ["dmdw.kma.go.kr"])
+        down = Hosts({"dmdw.kma.go.kr": requests.ConnectionError("x"), "data.kma.go.kr": image})
+        self.assertTrue(kma_gate.probe_kma(key, session=down))
+        self.assertEqual(down.calls, ["dmdw.kma.go.kr", "data.kma.go.kr"])
 
     def test_status_key_is_an_allowed_r2_object(self):
         self.assertTrue(r2.KEY_PATTERN.fullmatch(rs.STATUS_KEY))
