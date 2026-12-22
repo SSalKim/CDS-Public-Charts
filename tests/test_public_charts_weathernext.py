@@ -7,14 +7,10 @@ import tempfile
 import unittest
 
 import numpy as np
+import zstandard  # not in the chart requirements: tests.yml and the weathernext command install it
 
 from public_charts import r2_keys
 from public_charts.meteogram import collector, grid, weathernext as wn
-
-try:
-    import zstandard
-except ImportError:  # only the workflow's weathernext command installs it
-    zstandard = None
 
 NOW = datetime(2026, 12, 23, 8, tzinfo=timezone.utc)
 CYCLE = "2026122300"
@@ -98,7 +94,6 @@ class CycleTests(unittest.TestCase):
         self.assertTrue(all(cycle[8:] in ("00", "12") for cycle in cycles[5:]))
 
 
-@unittest.skipIf(zstandard is None, "zstandard is not installed")
 class CollectTests(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
