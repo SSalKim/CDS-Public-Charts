@@ -162,7 +162,7 @@ of open alerts. Test offline with `node --test tests/test_watch.mjs`; it sends n
 
 ## Signed-in forecasts (private.js)
 
-[private.js](private.js) is a third Worker. It gives the WeatherNext 3 forecasts in the **private** R2 bucket to
+[private.js](private.js) is a third Worker. It gives the WeatherNext 3 forecasts and charts in the **private** R2 bucket to
 people who signed in, because Google's terms do not allow publishing them. Cloudflare Access asks for the sign-in;
 the Worker checks Access's token again and refuses everything when a setting is missing.
 
@@ -178,4 +178,5 @@ Setup, once:
    `ACCESS_TEAM` with the team address, for example `https://NAME.cloudflareaccess.com`.
 
 Check: `https://wn.uzo1o1.party/weathernext/index.json` asks for the sign-in and then lists the cycles. In a private
-window, without signing in, it must show only the sign-in page. Test offline with `node --test tests/test_private.mjs`.
+window, without signing in, it must show only the sign-in page. Then open `https://cds3.uzo1o1.party/?wn3=1` once in
+each browser that should show the WN3 button. Test offline with `node --test tests/test_private.mjs`.

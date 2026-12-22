@@ -985,6 +985,30 @@ class GuestTest(unittest.TestCase):
         self.assertEqual(last(self.START + timedelta(hours=24, minutes=59)), 18)
         self.assertEqual(last(self.START + timedelta(hours=25)), 24)
 
+    def test_a_guests_upper_air_is_compared_where_it_exists(self):
+        lat, lon = [35.0, 38.0], [125.0, 130.0]
+        def upper_pack(model, t850):
+            made = upper.UpperPack(model, "2026122200", lat, lon, [12, 24])
+            for lead in made.leads:
+                made.set_lead(lead, {name: np.full((2, 2), t850 if name == "t850" else 5.0) for name in upper.FIELD_NAMES})
+            return made
+        packs = {(model, "2026122200"): upper_pack(model, 1.0) for model in scores.MODEL_MAX_LEAD}
+        sondes = {(self.START + timedelta(hours=lead), 138): {"850": {"t": 0.0, "lat": 36.0, "lon": 127.0}} for lead in (12, 24)}
+        def scored(extra, now):
+            sums = scores.Sums()
+            scores.upper_scores(sums, {**packs, **extra}, sondes, {}, now=now)
+            return scores.daily_record("20261222", sums, sorted(scores.MODEL_MAX_LEAD), generated_at="x")
+        self.verifier(None, self.START)
+        self.private.put(job.guest_upper_key("weathernext", "2026122200"), upper_pack("weathernext", 0.5).encode(),
+                         cache_control="private, no-store", content_type="application/gzip")
+        guests = self.verifier(None, self.START).guest_uppers("20261222")
+        self.assertEqual(list(guests), [("weathernext", "2026122200")])
+        alone, together = scored({}, self.START), scored(guests, self.START + timedelta(hours=24, minutes=30))
+        self.assertEqual(alone["paired_sums"], together["paired_sums"])
+        cells = together["guests"]["weathernext"]["paired_sums"]["00"]
+        self.assertEqual({lead: cell[:2] for lead, cell in cells["weathernext"]["t850"].items()}, {"12": [1, 0.5]})    # +24 h is too fresh
+        self.assertEqual(cells["gfs"]["t850"]["12"][:2], [1, 1.0])
+
     def test_the_summary_keeps_the_guest_apart(self):
         day, now = "20261222", self.START + timedelta(days=12)
         models = {}

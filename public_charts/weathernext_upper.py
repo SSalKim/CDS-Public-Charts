@@ -17,7 +17,6 @@ import json
 import os
 import time
 from urllib.parse import quote
-import zipfile
 
 import numpy as np
 
@@ -33,6 +32,7 @@ SOUTH, NORTH, WEST, EAST = -5, 85, 20, 220      # sources.BOUNDS: what the Asia 
 FIELDS = {"geopotential": (1000, 925, 850, 700, 500, 300), "temperature": (925, 850, 700, 500, 300),
           "u_component_of_wind": (925, 850, 700, 500, 300), "v_component_of_wind": (925, 850, 700, 500, 300),
           "specific_humidity": (1000, 925, 850, 700, 600, 500, 400, 300)}
+SONDE_FIELDS = {"u_component_of_wind": (250,), "v_component_of_wind": (250,)}    # verification only, every 12 h
 NAMES = {"geopotential": "geopotential", "temperature": "temperature", "u_component_of_wind": "wind_u",
          "v_component_of_wind": "wind_v", "specific_humidity": "specific_humidity"}
 THETA_LEVELS = (925, 850, 700)
@@ -57,6 +57,12 @@ def theta_e(pressure_hpa, temperature, humidity):
     condensation = 56 + 1 / (1 / (dewpoint - 56) + np.log(temperature / dewpoint) / 800)
     dry = temperature * (1000 / (pressure_hpa - saturation)) ** 0.2857142857142857 * (temperature / condensation) ** (0.28 * mixing)
     return dry * np.exp(mixing * (1 + 0.448 * mixing) * (3036 / condensation - 1.78))
+
+
+def wanted(lead):
+    """[(field, level)] read for a lead."""
+    return [(name, level) for name, levels in FIELDS.items()
+            for level in (*levels, *(SONDE_FIELDS.get(name, ()) if lead % 12 == 0 else ()))]
 
 
 class Source:
@@ -123,7 +129,7 @@ def member_sums(project, root, lead, members, threads=THREADS, source=None):
     before = time.process_time()
     source = source or Source(project)
     rows, columns, *_ = area()
-    wanted = [(name, level) for name, levels in FIELDS.items() for level in levels]
+    keys = wanted(lead)
     totals, size = {}, 0
 
     def fetch(item):
@@ -143,7 +149,7 @@ def member_sums(project, root, lead, members, threads=THREADS, source=None):
     with ThreadPoolExecutor(threads) as pool:
         for member in members:
             fields = {}
-            for (name, level), (count, value) in zip(wanted, pool.map(fetch, [(*key, member) for key in wanted])):
+            for (name, level), (count, value) in zip(keys, pool.map(fetch, [(*key, member) for key in keys])):
                 fields[f"{NAMES[name]}_{level}"] = value
                 size += count
             for level in THETA_LEVELS:
@@ -155,20 +161,25 @@ def member_sums(project, root, lead, members, threads=THREADS, source=None):
     return totals, size, time.process_time() - before
 
 
+def step_of(name):
+    """The rounding of a stored field: well below what a chart shows (0.1 gpm, 0.01 K, 0.02 m/s)."""
+    family, level = name.rsplit("_", 1)
+    if family == "specific_humidity":
+        return 1e-6 if int(level) >= 600 else 2e-7
+    return {"geopotential": 1., "temperature": .01}.get(family, .02)
+
+
 def pack(fields, latitude, longitude, info):
-    """npz bytes: every field as int16 steps of 1/65,000 of its range (500 hPa height: under 0.1 gpm)."""
-    stored, scales = {"latitude": latitude, "longitude": longitude}, {}
+    """npz bytes for the way out of Google, which is paid by size: rounded values as differences along both axes,
+    signs folded in, bytes sorted by significance. 60 % of plain int16 values' size (GFS fields, 12-23)."""
+    stored = {}
     for name, value in fields.items():
-        low, high = float(value.min()), float(value.max())
-        step = (high - low) / 65000 or 1.
-        stored[name] = (np.rint((value - low) / step) - 32500).astype(np.int16)
-        scales[name] = [low, step]
-    stored["info"] = np.array(json.dumps({**info, "scales": scales}))
+        whole = np.rint(np.asarray(value, dtype=np.float64) / step_of(name)).astype(np.int32)
+        change = np.diff(np.diff(whole, axis=0, prepend=0), axis=1, prepend=0)
+        folded = np.where(change < 0, -2 * change - 1, 2 * change).astype("<u4")
+        stored[name] = np.moveaxis(folded.view(np.uint8).reshape(*folded.shape, 4), -1, 0).copy()
     stream = io.BytesIO()
-    with zipfile.ZipFile(stream, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as archive:
-        for name, value in stored.items():
-            with archive.open(name + ".npy", "w") as member:
-                np.lib.format.write_array(member, np.asanyarray(value), allow_pickle=False)
+    np.savez_compressed(stream, latitude=latitude, longitude=longitude, info=np.array(json.dumps(info)), **stored)
     return stream.getvalue()
 
 
@@ -177,8 +188,10 @@ def unpack(body):
     with np.load(io.BytesIO(body), allow_pickle=False) as archive:
         info = json.loads(str(archive["info"]))
         fields = {"latitude": archive["latitude"], "longitude": archive["longitude"]}
-        for name, (low, step) in info.pop("scales").items():
-            fields[name] = ((archive[name].astype(np.float64) + 32500) * step + low).astype(np.float32)
+        for name in set(archive.files) - {"info", *fields}:
+            folded = np.moveaxis(archive[name], 0, -1).copy().view("<u4")[..., 0].astype(np.int64)
+            change = np.where(folded % 2, -(folded + 1) // 2, folded // 2)
+            fields[name] = (np.cumsum(np.cumsum(change, axis=1), axis=0) * step_of(name)).astype(np.float32)
     return fields, info
 
 
@@ -194,7 +207,7 @@ def average(project, root, lead, pool, processes):
     _, _, latitude, longitude = area()
     info = {"lead": lead, "members": MEMBERS, "seconds": round(time.monotonic() - started, 2),
             "cpu_seconds": round(busy, 1), "cpus": processes, "gigabytes": round(size / 1e9, 3),
-            "objects": MEMBERS * sum(map(len, FIELDS.values()))}
+            "objects": MEMBERS * len(wanted(lead))}
     return pack({name: value / MEMBERS for name, value in totals.items()}, latitude, longitude, info), info
 
 

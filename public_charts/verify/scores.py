@@ -236,9 +236,10 @@ def surface_scores(sums, packs, stations, asos, *, max_dz=MAX_DZ_M, now=None):
                     sums.case(hour, var, lead, by_model, pairs.get(var))
 
 
-def upper_scores(sums, packs, sondes, positions):
+def upper_scores(sums, packs, sondes, positions, now=None):
     """``packs``: {(model, cycle): UpperPack}; ``sondes``: {(valid, stn): {level: obs}};
-    ``positions``: {stn: (lat, lon)} launch sites for levels without a reported position."""
+    ``positions``: {stn: (lat, lon)} launch sites for levels without a reported position. ``now`` as in
+    ``surface_scores``."""
     cases = {}
     def note(model, var, error):
         cases.setdefault((hour, var, lead, stn), {})[model] = error
@@ -249,6 +250,8 @@ def upper_scores(sums, packs, sondes, positions):
             if lead not in pack.leads:
                 continue
             valid = start + timedelta(hours=lead)
+            if model in GUESTS and now is not None and now < valid + openmeteo.PUBLIC_AFTER:
+                continue
             for (when, stn), levels in sondes.items():
                 if when != valid:
                     continue
