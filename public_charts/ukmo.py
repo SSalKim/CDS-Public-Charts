@@ -565,7 +565,7 @@ def produce_ukmo(cycle,hour,root,existing,publish,*,force=False,checkpoint_root=
     from .producer import collect_garbage,compose,encode,crop
     from .plotter import render
     from .chart_style import PUBLIC_PROFILE
-    from .sources import accumulation_hours
+    from .sources import MODELS,accumulation_hours
     started=time.monotonic()
     base,meta,_=collect_ukmo(cycle,hour,root,deadline=started+180)
     if progress: progress("base",{"observed_at":datetime.now(timezone.utc).isoformat(),"sources":meta["sources"],"seconds":time.monotonic()-started})
@@ -589,7 +589,7 @@ def produce_ukmo(cycle,hour,root,existing,publish,*,force=False,checkpoint_root=
         if progress: progress("product_started",{"product":product,"domain":domain})
         frame=render(arrays,cycle,hour,product,domain,None,accumulation=accumulation,
                      model_name=policy.TITLES["ukmo"],precipitation_hours=interval,precipitation_field="precipitation",
-                     source_note="Data sourced from UK Met Office",profile=PUBLIC_PROFILE,physical_barb_spacing=True,
+                     source_note=MODELS["ukmo"]["attribution"],profile=PUBLIC_PROFILE,physical_barb_spacing=True,
                      model_id="ukmo",field_masks=masks,contour_filter=closed_contour_predicate(arrays,cycle),
                      diagnostic_snowfall=True,diagnostic_label="Diagnostic",return_frame=True,panel=panel)
         # Figures hold reference cycles; without this the earlier Asia charts stay resident and

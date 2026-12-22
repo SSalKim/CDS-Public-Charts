@@ -60,7 +60,7 @@ PUBLISH_GAP_SECONDS = 180
 MAX_GRID_BYTES = 96 * 1024 * 1024
 ATTRIBUTION = {"ecmwf": "Data Sourced from ECMWF (CC BY 4.0)", "aifs": "Data Sourced from ECMWF (CC BY 4.0)",
                "gfs": "Data Sourced from NOAA NCEP", "cmc": "Data Sourced from ECCC MSC",
-               "icon": "Data sourced from DWD (CC BY 4.0)", "ukmo": "Data sourced from UK Met Office",
+               "icon": "Data sourced from DWD (CC BY 4.0)", "ukmo": "Data sourced from UK Met Office (CC BY-SA 4.0)",
                "aigfs": "Data Sourced from NOAA NCEP", "kim": "Data sourced from KMA (KIM)"}
 
 
