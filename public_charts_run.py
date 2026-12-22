@@ -20,6 +20,7 @@ from public_charts.parallel import LeadQueue, child_path, cleanup_raw, cleanup_s
 from public_charts.r2 import ImageNotStored
 from public_charts_drive import ChartDriveError
 from public_charts_publish import publish_manifest
+from public_charts.schedule_history import ScheduleHistory
 from public_charts.uploads import UploadPool, UploadBudgetExceeded, StreamingUploads
 from public_charts.resources import (LaptopLease, ResourceSampler, available_memory, windows_available_memory,
                                      cpu_capacity, cpu_identity, worker_count, WorkerMemoryBudget,
@@ -357,6 +358,9 @@ def run(args, store=None):
     pending_bytes = 0
     publication_dirty = order_recheck = False
     publication_metrics, pending_aliases, uploading_keys = {}, [], set()
+    # gph500/asia charts hidden by the KMA gate at the last publication (the timetable history notes
+    # when they leave it); from the stored state at the start, as an earlier run may have uploaded them.
+    gate_waiting = ScheduleHistory.gate_waiting(rows.values()) if not local else set()
     last_publication = 0.
     publication_interval = getattr(args, "publish_interval_seconds", 20)
     # Private Drive state and the Drive manifest copy are rewritten at most this often during a
@@ -396,7 +400,6 @@ def run(args, store=None):
         from public_charts.release_status import ReleaseStatus
         try:
             from public_charts import r2 as r2_client
-            from public_charts.schedule_history import ScheduleHistory
             # Measured windows of the viewer's timetable (last 2 days), saved by the release thread.
             schedule_history = ScheduleHistory(r2_client.client_from_env())
             release_status = ReleaseStatus.from_env(history=schedule_history).start()
@@ -486,6 +489,11 @@ def run(args, store=None):
         now = datetime.now(timezone.utc)
         retained_keys = {policy.row_key(row) for row in manifest["charts"]}
         queue.mark_published(retained_keys)
+        if schedule_history is not None:
+            # Charts that waited for KMA become public now, whichever run uploaded them.
+            schedule_history.note_released(rows, gate_waiting, retained_keys, now)
+            gate_waiting.clear()
+            gate_waiting.update(schedule_history.gate_waiting(kept))
         for entry_key, item in list(publication_metrics.items()):
             if entry_key not in retained_keys:
                 continue
@@ -823,6 +831,14 @@ def run(args, store=None):
         state_dirty = False
         if not local:
             kept, delete_ids = snapshot(final=True)
+        if schedule_history is not None:
+            # The release thread, which saves the timetable history, stopped above: keep what the
+            # final publication noted (12-23: runs ending this way left their last lead unrecorded).
+            try:
+                schedule_history.save()
+            except Exception as error:
+                print(json.dumps({"event": "schedule_history_failed", "error": type(error).__name__,
+                                  "message": str(error)[:200]}), flush=True)
     if failure is not None:
         print(json.dumps({"event": "production_failed", "error": type(failure).__name__,
                           "chart_key": getattr(failure, "chart_key", None),

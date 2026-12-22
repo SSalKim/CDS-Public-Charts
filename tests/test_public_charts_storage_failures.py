@@ -84,6 +84,7 @@ class StorageRunTests(unittest.TestCase):
                 patch.object(policy, "expected_keys", two_products), \
                 patch("public_charts.r2.publisher_from_env", return_value=("required", publisher)), \
                 patch("public_charts.r2.client_from_env", return_value=client), \
+                patch("public_charts.release_status.ReleaseStatus.start", lambda self: self), \
                 patch.dict(os.environ, {"PUBLIC_CHARTS_R2_IMAGES": "only", "GITHUB_SHA": code,
                                         "RUNNER_TEMP": str(self.root / "runner")}):
             status = run(args, self.store)

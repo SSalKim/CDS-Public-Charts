@@ -14,6 +14,11 @@ the median start and the median end over those runs, as UTC minutes of the day r
 * ``kma``: the charts the viewer shows straight from KMA, from ``release_status`` (their
   Last-Modified times).
 
+A gated chart (UKMO 00/12Z 156/168 h, ECMWF 00/12Z 252-360 h) becomes public when KMA's lead it continues
+is confirmed, often in a later coordinator run than the one that uploaded it: the coordinator notes it when
+it leaves the gate (12-23; such runs had no record at all). The coordinator also saves once more after its
+final publication, because the release thread stops before it (12-23: most missing ``last`` times).
+
 Several coordinator runs overlap, so every save reads the file, keeps the earliest time known for
 each run and writes it back: a run's own records are merged again at its next save.
 """
@@ -114,6 +119,20 @@ class ScheduleHistory:
             if hour == lead:
                 self.note(model, cycle, hours[0], hours[-1], "self", kind, moment)
 
+    @staticmethod
+    def gate_waiting(rows):
+        """Keys of gph500/asia charts the KMA gate still hides (``rows``: chart rows)."""
+        from . import policy
+        return {policy.row_key(row) for row in rows if row.get("product") == "gph500"
+                and row.get("domain") == "asia" and not policy.kma_public(row)}
+
+    def note_released(self, rows, waiting, public, moment):
+        """Note the charts of ``waiting`` (keys) that are now ``public``: they left the KMA gate."""
+        for key in set(waiting) & set(public):
+            row = rows.get(key)
+            if row:
+                self.note_published(row["model"], row["cycle"], row["hour"], row["product"], row["domain"], moment)
+
     def _stream_hours(self, model, cycle):
         """Leads of a model cycle that carry the gph500/asia chart (UKMO 00/12Z: 156 and 168 h)."""
         from . import policy
@@ -136,7 +155,14 @@ class ScheduleHistory:
                 kept[key] = {kind: entry[kind] for kind in ("first", "last") if entry.get(kind)}
         return kept
 
+    def _forget(self, mine):
+        with self.lock:   # forget what is now stored, except runs still unfinished
+            for key, entry in mine.items():
+                if entry.get("first") and entry.get("last") and self.runs.get(key) == entry:
+                    self.runs.pop(key, None)
+
     def save(self):
+        """Merge this process's times into the file; the file is written only when that adds something."""
         now = self.wall()
         try:
             payload = self.client.get(KEY)
@@ -151,13 +177,14 @@ class ScheduleHistory:
             merged[key] = {kind: _earliest(known.get(kind), entry.get(kind)) for kind in ("first", "last")
                            if known.get(kind) or entry.get(kind)}
         runs = self._prune(merged, now)
+        if stored.get("schema") == SCHEMA and runs == self._prune(stored.get("runs", {}), now):
+            # Nothing new (12-23): the release thread saves every 10 minutes, mostly with nothing to add.
+            self._forget(mine)
+            return runs
         body = json.dumps({"schema": SCHEMA, "generated_at": now.isoformat(), "days": DAYS,
                            "windows": windows(runs), "runs": dict(sorted(runs.items()))},
                           separators=(",", ":"), sort_keys=True).encode()
         self.client.put(KEY, body, cache_control=CACHE)
-        with self.lock:   # forget what is now stored, except runs still unfinished
-            for key, entry in mine.items():
-                if entry.get("first") and entry.get("last") and self.runs.get(key) == entry:
-                    self.runs.pop(key, None)
+        self._forget(mine)
         self.emit({"event": "schedule_history_published", "runs": len(runs), "bytes": len(body)})
         return runs
