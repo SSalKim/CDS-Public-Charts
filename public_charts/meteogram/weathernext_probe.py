@@ -23,6 +23,8 @@ RUN = re.compile(r"(\d{8})_(\d{2})hr")
 PAST = timedelta(days=16)               # longer than the 360 h forecast
 METADATA_MAX = 30_000_000
 READ_MAX = {False: 80_000_000, True: 40_000_000}
+SAMPLE = ("temperature_2m_mean", "total_precipitation_1hr_mean", "mean_sea_level_pressure_mean",
+          "station_head_temperature_2m_mean", "temperature_2m", "temperature", "geopotential", "u_component_of_wind")
 TIMEOUT = (15, 120)
 
 
@@ -72,7 +74,8 @@ class Bucket:
                 params["pageToken"] = token
             page = self.get("", params).json()
             prefixes += page.get("prefixes", [])
-            items += [(item["name"], int(item["size"]), item["updated"]) for item in page.get("items", [])]
+            items += [(item["name"], int(item["size"]), item["updated"]) for item in page.get("items", [])
+                      if not item["name"].endswith("/")]  # folder markers
             token = page.get("nextPageToken")
             if not token or len(items) + len(prefixes) >= limit:
                 return prefixes, items
@@ -146,6 +149,19 @@ def decode_chunk(bucket, root, name, meta, cap):
             "mean": float(np.nanmean(values)), "min": float(np.nanmin(values)), "max": float(np.nanmax(values))}
 
 
+def billed_project(session, name, project, info, scrub, emit):
+    """GCP_PROJECT_ID, or the key's own project when Google does not know that value (a name, not an ID)."""
+    own = info.get("project_id")
+    try:
+        Bucket(session, name, project, scrub).list("", limit=1)
+    except ProbeError as error:
+        emit({"event": "weathernext_project", "secret_is_key_project": project == own, "error": str(error),
+              "looks_like_id": bool(re.fullmatch(r"[a-z][a-z0-9-]{4,28}[a-z0-9]", project))})
+        if own and project != own and "project" in str(error):
+            return own
+    return project
+
+
 def probe_store(bucket, label, base, paid, emit, now, sample):
     prefixes = bucket.list(base)[0]
     runs = sorted((run_time(p), p) for p in prefixes if run_time(p))
@@ -167,6 +183,15 @@ def probe_store(bucket, label, base, paid, emit, now, sample):
         emit({"event": "weathernext_array", "store": label, "name": name, "dims": meta.get("dimension_names"),
               "shape": meta["shape"], "dtype": meta["data_type"], "chunk": outer, "inner": inner, "codecs": codecs,
               "units": attributes.get("units"), "long_name": attributes.get("long_name")})
+    for name in [n for n in sample if n in found]:
+        # Sizes and write times only: this run's values are still in the future.
+        objects = bucket.list(f"{main[-1][1]}predictions.zarr/{name}/c/", None, 2000)[1]
+        if objects:
+            sizes = [size for _, size, _ in objects]
+            emit({"event": "weathernext_chunks", "store": label, "name": name, "listed": len(objects),
+                  "first": objects[0][0].rsplit("/c/", 1)[1], "last": objects[-1][0].rsplit("/c/", 1)[1],
+                  "bytes": [min(sizes), sorted(sizes)[len(sizes) // 2], max(sizes)],
+                  "written": [min(o[2] for o in objects), max(o[2] for o in objects)]})
     past = [item for item in main if item[0] <= now - PAST]
     if not past:
         emit({"event": "weathernext_no_past_run", "store": label})
@@ -183,7 +208,7 @@ def probe_store(bucket, label, base, paid, emit, now, sample):
 
 
 def probe(key_text, project, emit, *, now=None, session_for=None,
-          sample=("2m_temperature_mean", "2m_temperature", "geopotential")):
+          sample=SAMPLE):
     """Returns the number of stores that could be read."""
     try:
         info = json.loads(key_text)
@@ -201,6 +226,8 @@ def probe(key_text, project, emit, *, now=None, session_for=None,
         if paid and not project:
             emit({"event": "weathernext_skipped", "store": label, "error": "GCP_PROJECT_ID is not set"})
             continue
+        if paid:
+            project = billed_project(session, name, project, info, scrub, emit)
         try:
             probe_store(Bucket(session, name, project if paid else None, scrub), label, base, paid, emit,
                         now or datetime.now(timezone.utc), sample)

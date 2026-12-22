@@ -23,23 +23,29 @@ class Google:
 
     def __init__(self, deny=()):
         self.deny, self.calls = deny, []
+        self.known = "secret-project"
         array = {"node_type": "array", "shape": [361, 1801, 3600], "data_type": "float32",
                  "chunk_grid": {"configuration": {"chunk_shape": [24, 1801, 3600]}},
                  "codecs": [{"name": "sharding_indexed", "configuration": {"chunk_shape": [1, 100, 100],
                                                                            "codecs": [{"name": "zstd"}]}}]}
-        self.root = json.dumps({"consolidated_metadata": {"metadata": {"2m_temperature_mean": array}}}).encode()
+        self.root = json.dumps({"consolidated_metadata": {"metadata": {"temperature_2m_mean": array}}}).encode()
 
     def get(self, url, params, headers=None, timeout=None):
         bucket, path = url[len(wn.API):].split("/o", 1)
         self.calls.append((bucket, unquote(path), params))
         if bucket in self.deny:
             return Response(403, json.dumps({"error": {"message": INFO["client_email"] + " has no access"}}).encode())
+        if params.get("userProject", self.known) != self.known:
+            return Response(400, b'{"error": {"message": "User project specified in the request is invalid."}}')
         if path:
             return Response(200, self.root if params.get("alt") else json.dumps({"size": len(self.root)}).encode())
         prefix = params["prefix"]
         if prefix.endswith("2026_to_present/"):
             runs = [prefix + f"{run}_00_preds/" for run in ("20261130_00hr", "20261222_12hr", "20261222_13hr")]
             return Response(200, json.dumps({"prefixes": runs}).encode())
+        if "/c/" in prefix:
+            return Response(200, json.dumps({"items": [{"name": prefix, "size": "0", "updated": "t"},
+                                                       {"name": prefix + "0/0/0", "size": "9", "updated": "t"}]}).encode())
         items = [{"name": prefix + "zarr.json", "size": "1", "updated": "t"}] if prefix.endswith(".zarr/") else []
         return Response(200, json.dumps({"items": items}).encode())
 
@@ -58,7 +64,8 @@ class WeatherNextProbe(unittest.TestCase):
         self.assertEqual(billed, {"weathernext3_statistics_spatial": None, "weathernext3_spatial": "secret-project"})
         chunks = [params["prefix"] for _, _, params in google.calls if "/c/" in params.get("prefix", "")]
         self.assertTrue(chunks)
-        self.assertTrue(all("20261130_00hr" in prefix for prefix in chunks))
+        read = [path for _, path, params in google.calls if params.get("alt") and "/c/" in path]
+        self.assertTrue(all("20261130_00hr" in path for path in read))
         array = next(event for event in events if event["event"] == "weathernext_array")
         self.assertEqual((array["inner"], array["codecs"]), ([1, 100, 100], ["sharding_indexed", "zstd"]))
 
@@ -67,6 +74,12 @@ class WeatherNextProbe(unittest.TestCase):
         self.assertEqual(count, 1)
         self.assertIn("HTTP 403", events[-1]["error"])
         self.assertNotIn("secret-project", json.dumps(events))
+
+    def test_a_project_name_in_place_of_the_id_falls_back_to_the_key_project(self):
+        count, events = self.run_probe(Google(), project="My Project")
+        self.assertEqual(count, 2)
+        note = next(event for event in events if event["event"] == "weathernext_project")
+        self.assertEqual((note["secret_is_key_project"], note["looks_like_id"]), (False, False))
 
     def test_paid_bucket_is_not_asked_without_a_project(self):
         google = Google()
