@@ -381,9 +381,7 @@ def produce_lead(model, cycle, hour, root, existing, publish, *, force=False, ch
         winter = policy.winter(model, cycle)
         winter_done = False
         if winter:
-            required = (("acptot", "acptot1", "acrain", "acrain1")
-                        if policy.supports_acrain(cycle, hour) else ("acptot", "acptot1"))
-            if all(done(name, "hkor") for name in required):
+            if all(done(name, "hkor") for name in policy.precipitation_products(model, cycle, hour)):
                 emit("surfce", "hkor", alias_of=("acptot", "hkor"))
                 winter_done = True
         if winter and not winter_done:
@@ -395,7 +393,7 @@ def produce_lead(model, cycle, hour, root, existing, publish, *, force=False, ch
                                      ("acrain", ("acrain", "acrain_snow", "acrain_snowdepth"))):
                 if name == "acrain" and not policy.supports_acrain(cycle, hour):
                     continue
-                if done(name, "hkor") and done(name + "1", "hkor"):
+                if all(done(name + suffix, "hkor") for suffix in policy.winter_suffixes(cycle)):
                     continue
                 if name == "acrain" and hour == 0 and window_fields is not None:
                     selected,total=window_fields,None
@@ -410,9 +408,9 @@ def produce_lead(model, cycle, hour, root, existing, publish, *, force=False, ch
                             np.zeros_like(selected["pressure_msl"],dtype=np.float64))
                 panels = [draw(selected, product, "hkor", accumulation=amount if name == "acrain" else None, panel=True)
                           for product in components]
-                for suffix, vertical in (("", False), ("1", True)):
+                for suffix in policy.winter_suffixes(cycle):
                     if not done(name + suffix, "hkor"):
-                        emit(name + suffix, "hkor", compose(panels, vertical, cycle))
+                        emit(name + suffix, "hkor", compose(panels, suffix == "1", cycle))
                 if name == "acptot":
                     emit("surfce", "hkor", alias_of=("acptot", "hkor"))
             emit("surfce", "hkor", alias_of=("acptot", "hkor"))

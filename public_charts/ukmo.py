@@ -640,16 +640,16 @@ def produce_ukmo(cycle,hour,root,existing,publish,*,force=False,checkpoint_root=
             return {"complete":policy.expected_keys("ukmo",cycle,hour)<=completed,**timings}
         diag=WinterDiagnostics(root,cycle,base,hour,checkpoint_root=checkpoint_root,deadline=time.monotonic()+300,progress=progress)
         for name in ("acptot","acrain"):
-            if not force and all(policy.key("ukmo",cycle,hour,name+s,"hkor") in completed for s in ("","1")): continue
+            if not force and all(policy.key("ukmo",cycle,hour,name+s,"hkor") in completed for s in policy.winter_suffixes(cycle)): continue
             arrays,total,masks=diag.fields(interval,cumulative=name=="acrain")
             if progress: progress("window" if name=="acptot" else "total",{"observed_at":datetime.now(timezone.utc).isoformat(),"sources":diag.native.records})
             frames=[]
             for product in (name,name+"_snow",name+"_snowdepth"):
                 frames.append(draw(arrays,product,"hkor",accumulation=total,masks=masks,panel=True))
-            for suffix,vertical in (("",False),("1",True)):
+            for suffix in policy.winter_suffixes(cycle):
                 product=name+suffix
                 if not force and policy.key("ukmo",cycle,hour,product,"hkor") in completed: continue
-                emit(product,"hkor",compose(frames,vertical,cycle))
+                emit(product,"hkor",compose(frames,suffix=="1",cycle))
         if full: emit("surfce","hkor",alias_of=("acptot","hkor"))
         surface_products()
     except NotReady as error:

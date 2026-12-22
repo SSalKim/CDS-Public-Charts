@@ -410,6 +410,43 @@ class ProductionTests(unittest.TestCase):
             self.assertTrue(all(call.kwargs["precipitation_hours"] == 0 for call in calls))
             self.assertTrue(all(call.kwargs["diagnostic_label"]==("Diagnostic" if model=="gfs" else None) for call in calls))
 
+    def test_vertical_composites_stop_at_the_cutover(self):
+        for model in ("gfs", "cmc", "aifs", "aigfs", "icon", "ukmo"):
+            before, after = (policy.expected_keys(model, cycle, 24) for cycle in ("2026122200", "2026122212"))
+            names = lambda keys: {tuple(key.split("/")[3:]) for key in keys}
+            with self.subTest(model=model):
+                self.assertEqual(names(before) - names(after), {("acptot1", "hkor"), ("acrain1", "hkor")})
+                self.assertFalse(names(after) - names(before))
+        # Outside winter the ...1 names are aliases of the same file, so they cost nothing and stay.
+        self.assertIn(policy.key("gfs", "2027070100", 24, "acrain1", "hkor"),
+                      policy.expected_keys("gfs", "2027070100", 24))
+
+    def test_only_the_horizontal_winter_composite_is_made_from_the_cutover(self):
+        for existing_hour_done in (False, True):
+            entries, sizes = [], {}
+            def publish(product, domain, path, alias_of=None):
+                entries.append((product, domain, alias_of))
+                if path and product in ("acptot", "acrain"):
+                    with Image.open(path) as frame:
+                        sizes[product] = frame.size
+            cycle = "2026122212"
+            surface = {policy.key("aifs", cycle, 0, product, domain)
+                       for product in policy.surface_products(cycle) for domain in ("asia", "hkor")}
+            existing = policy.expected_keys("aifs", cycle, 0) if existing_hour_done else surface
+            with self.subTest(done=existing_hour_done), \
+                    patch.object(producer, "collect", return_value=(self.base, {}, {})), \
+                    patch.object(producer, "draw_surface_products"), \
+                    patch.object(producer, "winter_fields", side_effect=lambda extra,base,hour,interval,**kwargs:(base,{})), \
+                    patch.object(ExtraFields, "total_rain", side_effect=AssertionError("No accumulation at zero")), \
+                    patch.object(producer, "render", side_effect=self.picture):
+                result = producer.produce_lead("aifs", cycle, 0, self.root, existing, publish)
+            self.assertTrue(result["complete"])
+            self.assertFalse([entry for entry in entries if entry[0] in ("acptot1", "acrain1")])
+            if not existing_hour_done:
+                self.assertEqual(set(sizes), {"acptot", "acrain"})
+                self.assertTrue(all(width > height for width, height in sizes.values()))
+                self.assertIn(("surfce", "hkor", ("acptot", "hkor")), entries)
+
     def test_zero_total_rain_only_and_summer_keep_single_frame_alias(self):
         for model, cycle in (("aigfs", "2026111612"), ("gfs", "2027070100")):
             entries = []
