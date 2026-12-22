@@ -182,6 +182,7 @@
 - **WeatherNext 3 일기도 시험(12-23, 사용자 승인: 시험 1회)**: 등압면 멤버는 구글 us-east1 버킷 안에서 평균 낸다. `weathernext-upper`(수동 dispatch, 돈이 듦)가 Cloud Run 작업 `weathernext-upper`를 만들고 실행하며(`weathernext_cloud.py`), 작업은 공개 python 이미지에서 이 저장소의 해당 커밋을 받아 `weathernext_upper.py`를 돌린다. 결과는 서명 주소로 비공개 버킷 `state/charts/weathernext/{cycle}/f{lead}.npz`에만 올라가고, R2 키는 구글에 주지 않는다. 서비스 계정에는 `roles/run.developer`와 자기 자신에 대한 `roles/iam.serviceAccountUser`가 있다.
   - 멤버별로 먼저 계산해 평균 내는 것: 상당온위(925·850·700), 풍속(925·850·300). 나머지는 그대로 평균(29개 요소·층, 리드당 6.6 GB). 그리기(`plotter.py`)는 `theta_e_*`·`wind_speed_*`가 있으면 그 값을 쓴다.
   - 지상 요소는 무료 통계 버킷 0.1° 평균(강수는 1시간 값의 합). 지상기압은 없어서 해면기압·지상기온·ECMWF 지형으로 되돌려 계산하고, 적설은 평균장에 SR 식을 쓴 근사다.
+  - 측정(2026120712, 일기도 리드 38개): 251 GB를 7분 30초에 읽고 정가 0.22달러(계산 0.11, 요청 0.03, 전송 0.08), 240시간까지면 0.16달러. 동시에 20개 작업까지만 돌았고, CPU 4개도 리드당 시간이 같아(113초) 1개로 줄였다. 결과는 리드당 약 18 MB.
   - 샘플은 `weathernext-charts`가 그리며, 아티팩트가 공개이므로 모든 대상 시각이 1시간 넘게 지난 사이클만 그린다(CC BY 4.0).
 - 보관 기본 14일(`METEOGRAM_KEEP_DAYS`). index.json이 유일한 상태이고, 격자·묶음은 rev가 붙은 immutable 객체다.
 - 뷰어(12-13, CDS #40): `meteogram.html` + `meteogram-core.js`(형식 해석·격자 선택, `grid.py`와 같은 결과를 픽스처 테스트로 확인) + `meteogram.js`. 모델마다 선택한 사이클 이하의 최신 사이클을 쓴다(CMC 06/18 없음). 강수 기본은 6시간 합(구간이 다 차야 표시). 바람깃은 kt. 시각은 KST. 격자 형식이나 선택 규칙을 바꾸면 `meteogram-core.js`와 CDS `tests/fixtures`도 함께 바꾼다.
