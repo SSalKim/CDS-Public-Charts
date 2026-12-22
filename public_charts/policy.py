@@ -45,7 +45,7 @@ APIHUB_FAST_PROBE_AFTER = timedelta(hours=6, minutes=45)
 # The ingest stages its first lead about 5 h 50 min after the cycle; the Korea-only leads follow its list.
 KOREA_FAST_PROBE_AFTER = timedelta(hours=5, minutes=35)
 ZERO_ACRAIN_CUTOVER = "2026111612"
-MODEL_START_CYCLE = {"ecmwf": "2026111606", ECMWF_FINE: "2026122218", "icon": "2026111612", "ukmo": "2026111800"}
+MODEL_START_CYCLE = {"ecmwf": "2026111606", ECMWF_FINE: "2026122206", "icon": "2026111612", "ukmo": "2026111800"}
 TITLES = {"aifs": "ECMWF AIFS-Single (N320)", "gfs": "NCEP GFS (C768 L127)",
           "aigfs": "NCEP AIGFS (0.25\u00b0)", "cmc": "CMC GDPS (GEM 0.135\u00b0 L84)",
           "ecmwf": "ECMWF IFS (TCo1279 L137)"}

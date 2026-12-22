@@ -22,14 +22,14 @@ class PolicyTests(unittest.TestCase):
     def test_korea_only_on_06_and_18_utc_from_its_first_cycle(self):
         self.assertTrue(policy.supports_cycle("ecmwf01", CYCLE))
         self.assertFalse(policy.supports_cycle("ecmwf01", "2026122300"))
-        self.assertEqual(policy.start_cycle("ecmwf01"), "2026122218")
+        self.assertEqual(policy.start_cycle("ecmwf01"), "2026122206")
         self.assertEqual(policy.hours("ecmwf01", CYCLE), policy.hours("ecmwf", CYCLE))
         fine, coarse = (policy.expected_keys(model, CYCLE, 24) for model in ("ecmwf01", "ecmwf"))
         self.assertEqual({key.split("/", 1)[1] for key in fine},
                          {key.split("/", 1)[1] for key in coarse if key.endswith("/hkor")})
         self.assertFalse(policy.korea_staged("ecmwf01", CYCLE, 24))
 
-    def test_no_alert_for_cycles_before_the_first(self):
+    def test_no_alert_for_the_first_cycle_drawn_late(self):
         runs = {item["run"] for item in watch_targets.due(datetime(2026, 12, 23, 7, tzinfo=timezone.utc))}
         self.assertTrue({"ecmwf01/2026122306", "ecmwf01/2026122218"} <= runs)
         self.assertNotIn("ecmwf01/2026122206", runs)
@@ -84,7 +84,7 @@ class SharedDownloadTests(unittest.TestCase):
         self.assertEqual(grib_stage.model_of(fine), "ecmwf")
         self.assertIsNone(grib_stage.model_of(fine.replace("0p1", "0p25")))
         self.assertTrue(mg.charts_stage("ecmwf", CYCLE))
-        for cycle in ("2026122300", "2026122206"):
+        for cycle in ("2026122300", "2026122118"):
             self.assertFalse(mg.charts_stage("ecmwf", cycle))
 
     def test_it_waits_at_every_lead_while_the_charts_keep_up(self):

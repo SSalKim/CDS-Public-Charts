@@ -57,7 +57,7 @@ The [CDS viewer](https://ssalkim.github.io/CDS/) and VTG remain in
   the leads KMA draws at 0.25 deg (`policy.ECMWF_KOREA_CUTOVER`; `None` makes none). They use only the
   asia files the ECMWF ingest staged on R2, run after every other chart on the main runner, and need
   the viewer's own switch to be shown.
-- From initialization `2026122218` ECMWF 06/18 UTC also gets 0.1 deg Korea charts (0-144 h) as a model of its
+- From initialization `2026122206` ECMWF 06/18 UTC also gets 0.1 deg Korea charts (0-144 h) as a model of its
   own, `ecmwf01` (`policy.ECMWF_FINE`), beside the 0.25 deg `ecmwf` charts. The input is ECMWF's 0.1 deg open
   data, published 2 h after the 0.25 deg files. The charts stage its messages for the weekly guidance, which
   reads the same files, so neither downloads them twice (`meteogram.sources.charts_stage`).
