@@ -21,8 +21,9 @@ MODEL = "weathernext"
 IMAGE = "docker.io/library/python:3.12-slim"
 REPOSITORY = "SSalKim/CDS-Public-Charts"
 CPUS, MEMORY_GIB = 1, 2
-TASKS = 8                       # each takes every eighth lead, so one start-up serves about five leads
-TASK_SECONDS = 900              # with one retry this bounds a runaway run to about 1 USD
+# One CPU: with four a lead took as long (113 s, 6.6 GB), so the transfer sets the pace, not the arithmetic.
+TASKS = 38                      # one lead each, all at once; the 15 s start-up costs less than waiting
+TASK_SECONDS = 600              # with one retry this bounds a runaway run to about 1 USD
 # us-east1 Cloud Run jobs, 12-23: per vCPU second, per GiB second. Free: 240,000 vCPU s and 450,000 GiB s a month.
 CPU_PRICE, MEMORY_PRICE = 0.000018, 0.000002
 READ_PRICE = 0.0004 / 1000      # per object read of the requester-pays bucket
