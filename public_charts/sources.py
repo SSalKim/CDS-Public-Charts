@@ -40,7 +40,7 @@ MODELS = {
             "attribution":"Data Sourced from NOAA NCEP","thermal_merge_version":3,"precipitation_source":"sflux"},
     "aigfs": {"name": "NCEP AIGFS (0.25\u00b0)", "grid": .25, "interval": 6, "rain": 6, "max_hour": 360,
               "attribution":"Data Sourced from NOAA NCEP","thermal_merge_version":3},
-    "cmc": {"name": "CMC GDPS (GEM 0.135\u02da L84)", "grid": .15, "interval": 3, "rain": 3,
+    "cmc": {"name": "CMC GDPS (GEM 0.135\u00b0 L84)", "grid": .15, "interval": 3, "rain": 3,
             "attribution":"Data Sourced from ECCC MSC"},
     "ecmwf": {"name": "ECMWF IFS (TCo1279 L137)", "grid": .25, "interval": 3, "rain": 3,
               "max_hour": 360, "attribution": "Data Sourced from ECMWF (CC BY 4.0)"},

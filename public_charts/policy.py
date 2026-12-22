@@ -47,7 +47,7 @@ KOREA_FAST_PROBE_AFTER = timedelta(hours=5, minutes=35)
 ZERO_ACRAIN_CUTOVER = "2026111612"
 MODEL_START_CYCLE = {"ecmwf": "2026111606", ECMWF_FINE: "2026122218", "icon": "2026111612", "ukmo": "2026111800"}
 TITLES = {"aifs": "ECMWF AIFS-Single (N320)", "gfs": "NCEP GFS (C768 L127)",
-          "aigfs": "NCEP AIGFS (0.25\u00b0)", "cmc": "CMC GDPS (GEM 0.135\u02da L84)",
+          "aigfs": "NCEP AIGFS (0.25\u00b0)", "cmc": "CMC GDPS (GEM 0.135\u00b0 L84)",
           "ecmwf": "ECMWF IFS (TCo1279 L137)"}
 TITLES[ECMWF_FINE] = TITLES["ecmwf"]
 TITLES["icon"] = "DWD ICON (R03B07 L120)"
