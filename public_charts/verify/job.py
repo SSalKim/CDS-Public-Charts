@@ -168,19 +168,25 @@ class Verifier:
 
     # --- guests ------------------------------------------------------------------------------
     def fetch_guests(self, index):
-        """WeatherNext 3's newest 00/12 UTC run, once. ``index["guests"]`` lists the stored cycles, no values."""
+        """WeatherNext 3's newest 00/12 UTC run, once. ``index["guests"]`` lists the stored cycles, no values.
+        A dry run reads whichever run is the newest, to check the API and the private bucket."""
         if self.session is None:
             return
         start, available = openmeteo.latest_run(self.session)
         cycle, known = start.strftime("%Y%m%d%H"), index.setdefault("guests", {}).setdefault(openmeteo.MODEL, {})
-        if cycle[8:] not in openmeteo.CYCLES or cycle in known or self.now < available + openmeteo.SETTLED:
+        dry = isinstance(self.private, ReadOnlyStorage)
+        if not dry and (cycle[8:] not in openmeteo.CYCLES or cycle in known or self.now < available + openmeteo.SETTLED):
+            return
+        if self.private is not None and (pack := get_gz(self.private, guest_key(openmeteo.MODEL, cycle))):
+            # Stored by a run that ended before it wrote the index.
+            known[cycle] = {"stations": len(pack["stations"]), "fetched_at": self.now.isoformat(timespec="seconds")}
             return
         stations = self.stations()
         if not stations:
             return
         pack = openmeteo.fetch(self.session, stations, start)
         event = {"event": "verify_guest", "model": openmeteo.MODEL, "cycle": cycle, "stations": len(pack["stations"]),
-                 "leads": len(pack["leads"]), "stored": self.private is not None}
+                 "leads": len(pack["leads"]), "stored": self.private is not None and not dry}
         if self.private is not None:
             put_gz(self.private, guest_key(openmeteo.MODEL, cycle), pack, "private, no-store")
             known[cycle] = {"stations": len(pack["stations"]), "fetched_at": self.now.isoformat(timespec="seconds")}

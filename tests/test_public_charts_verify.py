@@ -834,7 +834,15 @@ class GuestTest(unittest.TestCase):
         index = {}
         self.verifier(FakeOpenMeteo(self.START), self.START + timedelta(hours=10), job.ReadOnlyStorage(self.private)).fetch_guests(index)
         self.assertIsNone(self.private.get(job.guest_key("weathernext", "2026122200")))
-        self.assertEqual(self.events[-1]["stations"], 97)
+        self.assertEqual((self.events[-1]["stations"], self.events[-1]["stored"]), (97, False))
+
+    def test_a_stored_run_missing_from_the_index_is_not_fetched_again(self):
+        session, now = FakeOpenMeteo(self.START), self.START + timedelta(hours=10)
+        self.verifier(session, now).fetch_guests({})
+        count, index = len(session.calls), {}
+        self.verifier(session, now).fetch_guests(index)
+        self.assertEqual(len(session.calls), count + 1)
+        self.assertEqual(index["guests"]["weathernext"]["2026122200"]["stations"], 97)
 
     def score(self, guest, now=None, days=12):
         asos = {(self.START + timedelta(hours=h), 108): {"ta": 3.0, "td": -5.0, "ps": 1020.0, "ws": 2.0, "wd": 180.0, "rn": 0.1}
