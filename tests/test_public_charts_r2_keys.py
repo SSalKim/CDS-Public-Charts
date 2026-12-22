@@ -281,6 +281,7 @@ class RegistryTests(unittest.TestCase):
             r2_keys.CHART_IMAGE("gfs", "2026122100", "gfs_asia_gph500_s006_2026122100_0123456789abcdef.webp"),
         "state/state.json.gz": r2_keys.STATE("state.json"),
         "state/manifest.json.gz": r2_keys.STATE("manifest.json"),
+        "verify/stations-weathernext.json": r2_keys.VERIFY_STATIONS_WITH("weathernext"),
         "state/verify/weathernext/2026122200.json.gz": r2_keys.STATE_GUEST_FORECAST("weathernext", "2026122200"),
         "status/releases.json": r2_keys.STATUS_RELEASES,
         "status/coordinator.json": r2_keys.STATUS_COORDINATOR,

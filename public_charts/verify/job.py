@@ -20,6 +20,7 @@ from . import archive, obs, openmeteo, scores, station_scores, upper
 INDEX_KEY = r2_keys.VERIFY_INDEX
 SUMMARY_KEY = r2_keys.VERIFY_SUMMARY
 STATIONS_KEY = r2_keys.VERIFY_STATIONS
+stations_with_key = r2_keys.VERIFY_STATIONS_WITH   # (guest)
 day_key = r2_keys.VERIFY_OBS       # (kind, day)
 daily_key = r2_keys.VERIFY_DAILY   # (day)
 forecast_key = r2_keys.VERIFY_FORECAST   # (day)
@@ -535,3 +536,13 @@ class Verifier:
         records = [record for day in days if (record := get_gz(self.storage, forecast_key(day)))]
         mg.put_json(self.storage, STATIONS_KEY, station_scores.build(
             records, observed, stations, generated_at=self.now.isoformat(timespec="seconds")), FRESH)
+        for guest, cycles in index.get("guests", {}).items():
+            if self.private is None or not cycles:
+                continue
+            joined = []
+            for record in records:
+                packs = self.guest_packs({"guests": {guest: cycles}}, record["date"])
+                if packs:
+                    joined.append(station_scores.with_guest(record, guest, {cycle[8:]: pack for (_, cycle), pack in packs.items()}))
+            mg.put_json(self.storage, stations_with_key(guest), station_scores.build(
+                joined, observed, stations, generated_at=self.now.isoformat(timespec="seconds"), guest=guest), FRESH)

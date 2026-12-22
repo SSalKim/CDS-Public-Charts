@@ -469,6 +469,25 @@ class StationScoresTest(unittest.TestCase):
         aligned = station_scores.align(records[0], stations[1:])
         self.assertEqual(aligned["cycles"]["00"]["gfs"]["terrain"], [70.0])
 
+    def test_a_guest_is_ranked_in_a_file_of_its_own(self):
+        """WeatherNext 3 is the best model, but has only the last 14 of 16 dates."""
+        records, observed = self.records(16, lambda model, n: 1.0 if model == "gfs" else 2.0), self.observed(22)
+        stations = list(self.STATIONS.values())
+        joined = []
+        for n, record in enumerate(records):
+            packs = {hour: pack("weathernext", record["date"] + hour, list(range(1, 361)), 0.3, None) for hour in scores.CYCLES}
+            for source in packs.values():
+                source["stations"]["47159"] = source["stations"]["47108"]
+            joined.append(station_scores.with_guest(record, "weathernext", packs if n >= 2 else {}))
+        before = json.dumps(station_scores.build(records, observed, stations, generated_at="x"))
+        result = station_scores.build(joined, observed, stations, generated_at="x", guest="weathernext")
+        self.assertEqual(json.dumps(station_scores.build(joined, observed, stations, generated_at="x")), before)
+        self.assertEqual((result["groups"]["d1_3"]["days"], result["groups"]["d1_3"]["from"]), (14, "20261203"))
+        entry = result["stations"]["47108"]["d1_3"]
+        for name in ("t2m", "t2m_corrected", "extremes"):
+            self.assertEqual((entry[name]["order"][:2], entry[name]["near"][:2], entry[name]["score"][0]),
+                             (["weathernext", "gfs"], [1, 0], 0.3), name)
+
     def test_rain_needs_rain(self):
         result = self.build(15, 20, lambda model, n: 1.0)
         rain = result["stations"]["47108"]["d1_3"]["rain"]  # 0.5 mm every hour: 3 mm in every 6 h
@@ -919,6 +938,10 @@ class GuestTest(unittest.TestCase):
         # The permanent public forecast file and the guidance's station file never hold it.
         self.assertNotIn("weathernext", job.get_gz(self.public, job.forecast_key(day))["cycles"]["00"])
         self.assertNotIn("weathernext", station_scores.MODELS)
+        plain = collector.load_json(self.public, job.STATIONS_KEY)
+        joined = collector.load_json(self.public, job.stations_with_key("weathernext"))
+        self.assertNotIn("weathernext", plain["groups"]["d1_3"]["models"])
+        self.assertEqual(joined["groups"]["d1_3"]["models"][-1], "weathernext")
 
 
 class LayoutTest(unittest.TestCase):
