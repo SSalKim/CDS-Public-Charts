@@ -83,11 +83,10 @@ class R2OnlyRunTests(unittest.TestCase):
         """ecmwf01 stopped all production on 12-23: its images had no valid R2 name."""
         now = datetime.now(timezone.utc)
         for model in policy.RETENTION:
-            # UKMO 00/12Z draws only Korea precipitation up to 144 h (policy.ukmo_full_catalog), which this
-            # sample renderer does not imitate: take its 06/18Z cycles, or the test fails half of every day.
             cycle = next(name for name in ((now - timedelta(hours=hours)).strftime("%Y%m%d%H") for hours in range(6, 60))
                          if int(name[8:]) % 6 == 0 and policy.supports_cycle(model, name)
-                         and (model != "ukmo" or name[8:] in ("06", "18")))
+                         # The sample renderer draws surfce, which UKMO's 00/12Z leads do not have.
+                         and (model != "ukmo" or policy.ukmo_full_catalog(name, 0)))
             hour = policy.hours(model, cycle)[0]
             with self.subTest(model), tempfile.TemporaryDirectory() as directory, \
                     patch.dict(policy.MODEL_START_CYCLE, {model: "2026010100"}), \
