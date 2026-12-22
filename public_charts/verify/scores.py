@@ -22,10 +22,16 @@ counts for the page when every model that forecasts that far (``MAX_LEAD``) has 
 curves mixed samples: CMC held one cycle more (12-17 12 UTC), and the 300 m limit took other stations
 out of each model, so AIGFS was never scored at four hard coastal and mountain stations. ``sums`` keeps
 every case of every model; ``paired_sums`` and ``paired_contingency`` hold the common ones.
+
+A guest (``GUESTS``, 12-22: WeatherNext 3) has only some of the days and variables, so it never decides what
+the others are compared on: their sums are the same with and without it. ``guests`` in the daily record holds,
+per guest, the common cases that it has too, for every model, so the page can compare all of them on those.
 """
 from datetime import datetime, timedelta, timezone
 import math
 import statistics
+
+from . import openmeteo
 
 LAPSE_RATE = 0.0065
 MAX_DZ_M = 600.0
@@ -33,6 +39,7 @@ GROSS_T_K = 15.0
 # Last verified lead of each model (240 h at most, user 12-18).
 MODEL_MAX_LEAD = {"ecmwf": 240, "aifs": 240, "gfs": 240, "aigfs": 240, "cmc": 240, "icon": 180, "ukmo": 168, "kim": 240}
 MAX_LEAD = 240
+GUESTS = (openmeteo.MODEL,)
 SURFACE_LEADS = tuple(range(6, MAX_LEAD + 1, 6))
 UPPER_LEADS = tuple(range(12, MAX_LEAD + 1, 12))
 THRESHOLDS = (0.1, 1.0, 5.0, 10.0)
@@ -66,21 +73,26 @@ def expected_models(lead, models=tuple(MODEL_MAX_LEAD)):
 
 
 class Sums:
-    """Sums of every case, and in ``paired`` of the cases all ``models`` share (None: no pairing)."""
+    """Sums of every case, in ``paired`` of the cases all ``models`` share (None: no pairing), and in
+    ``guests`` of those that a guest has too."""
 
     def __init__(self, models=tuple(MODEL_MAX_LEAD)):
         self.sums, self.table = {}, {}
         self.models = models
         self.paired = None if models is None else Sums(None)
+        self.guests = {} if models is None else {guest: Sums(None) for guest in GUESTS}
 
     def case(self, hour, var, lead, errors, pairs=None):
         """One station and time: ``errors`` {model: error}, for precipitation also ``pairs`` {model:
         (forecast, observed)}."""
-        targets = [self]
-        if self.paired is not None and expected_models(lead, self.models) <= errors.keys():
-            targets.append(self.paired)
-        for target in targets:
-            for model, error in errors.items():
+        regular = [model for model in errors if model not in GUESTS]
+        targets = [(self, errors)]
+        if self.paired is not None and regular and expected_models(lead, self.models) <= errors.keys():
+            targets.append((self.paired, regular))
+            targets += [(self.guests[guest], [*regular, guest]) for guest in GUESTS if guest in errors]
+        for target, models in targets:
+            for model in models:
+                error = errors[model]
                 target.add(hour, model, var, lead, error)
                 if pairs:
                     target.contingency(hour, model, var, lead, *pairs[model])
@@ -152,8 +164,9 @@ def _obs_window(asos, stn, valid, hours):
     return total
 
 
-def surface_scores(sums, packs, stations, asos, *, max_dz=MAX_DZ_M):
-    """``packs``: {(model, cycle): station pack}; ``stations``: {id: station}; ``asos``: obs lookup."""
+def surface_scores(sums, packs, stations, asos, *, max_dz=MAX_DZ_M, now=None):
+    """``packs``: {(model, cycle): station pack}; ``stations``: {id: station}; ``asos``: obs lookup.
+    A guest's value is used only ``openmeteo.PUBLIC_AFTER`` its valid time (``now``: the time of this run)."""
     for hour in CYCLES:
         cycles = {model: cycle for (model, cycle) in packs if cycle[8:] == hour}
         for lead in SURFACE_LEADS:
@@ -165,6 +178,9 @@ def surface_scores(sums, packs, stations, asos, *, max_dz=MAX_DZ_M):
                         continue
                     series = (pack.get("stations") or {}).get(station_id)
                     if series is None or lead not in pack["leads"]:
+                        continue
+                    if model in GUESTS and now is not None and (
+                            parse_cycle(cycle) + timedelta(hours=lead) > now - openmeteo.PUBLIC_AFTER):
                         continue
                     k = pack["leads"].index(lead)
                     terrain = (series.get("grid") or {}).get("terrain_m")
@@ -181,7 +197,7 @@ def surface_scores(sums, packs, stations, asos, *, max_dz=MAX_DZ_M):
                     continue
                 t_obs = row.get("ta")
                 if t_obs is not None:
-                    middle = _median([_value(f[2], "t2m", f[3]) for f in forecasts.values()])
+                    middle = _median([_value(f[2], "t2m", f[3]) for model, f in forecasts.items() if model not in GUESTS])
                     if middle is not None and abs(middle - t_obs) > GROSS_T_K:
                         t_obs = None
                 uo, vo = _obs_uv(row)
@@ -194,6 +210,8 @@ def surface_scores(sums, packs, stations, asos, *, max_dz=MAX_DZ_M):
                         note(model, "t2m_raw", t - t_obs)
                         if dz is not None:
                             note(model, "t2m", t + LAPSE_RATE * dz - t_obs)
+                        elif model in GUESTS:
+                            note(model, "t2m", t - t_obs)  # no grid elevation: compared as it is, and the page says so
                     td = _value(series, "td2m", k)
                     if td is not None and row.get("td") is not None and t_obs is not None:
                         note(model, "td2m", td - row["td"])
@@ -264,9 +282,12 @@ def upper_scores(sums, packs, sondes, positions):
 
 
 def daily_record(day, sums, models, *, generated_at):
-    return {"format": 1, "date": day, "generated_at": generated_at, "models": list(models),
-            "sums": sums.rounded(), "contingency": sums.table,
-            "paired_sums": sums.paired.rounded(), "paired_contingency": sums.paired.table}
+    record = {"format": 1, "date": day, "generated_at": generated_at, "models": list(models),
+              "sums": sums.rounded(), "contingency": sums.table,
+              "paired_sums": sums.paired.rounded(), "paired_contingency": sums.paired.table}
+    guests = {guest: {"date": day, "paired_sums": found.rounded(), "paired_contingency": found.table}
+              for guest, found in sums.guests.items() if found.sums}
+    return {**record, "guests": guests} if guests else record
 
 
 # --- summary ---------------------------------------------------------------------------------

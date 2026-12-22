@@ -29,7 +29,7 @@ on:
       steps:
         description: Steps of run
         type: string
-        default: obs,upper,score,summary
+        default: obs,guests,upper,score,summary
       models:
         description: Upper-air models to cut
         type: string
@@ -94,7 +94,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if [[ '${{ steps.plan.outputs.command }}' == run && '${{ inputs.steps || 'obs,upper,score,summary' }}' != obs ]]; then
+          if [[ '${{ steps.plan.outputs.command }}' == run && ! '${{ inputs.steps || 'obs,guests,upper,score,summary' }}' =~ ^(obs|guests|obs,guests)$ ]]; then
             # ICON remapping and UKMO NetCDF use the chart stack.
             python -m pip install -r requirements-icon-charts.txt
           else
@@ -108,12 +108,17 @@ jobs:
           PUBLIC_CHARTS_R2_ACCESS_KEY_ID: ${{ secrets.PUBLIC_CHARTS_R2_ACCESS_KEY_ID }}
           PUBLIC_CHARTS_R2_SECRET_ACCESS_KEY: ${{ secrets.PUBLIC_CHARTS_R2_SECRET_ACCESS_KEY }}
           PUBLIC_CHARTS_R2_BUCKET: ${{ secrets.PUBLIC_CHARTS_R2_BUCKET }}
+          # Private bucket: WeatherNext 3 forecasts wait here until they are scored (verify/openmeteo.py).
+          PUBLIC_CHARTS_R2_STATE_ACCESS_KEY_ID: ${{ secrets.PUBLIC_CHARTS_R2_STATE_ACCESS_KEY_ID }}
+          PUBLIC_CHARTS_R2_STATE_SECRET_ACCESS_KEY: ${{ secrets.PUBLIC_CHARTS_R2_STATE_SECRET_ACCESS_KEY }}
+          PUBLIC_CHARTS_R2_STATE_BUCKET: ${{ secrets.PUBLIC_CHARTS_R2_STATE_BUCKET }}
           KMA_APIHUB_AUTH_KEY: ${{ secrets.KMA_APIHUB_AUTH_KEY }}
           # Small calls (KIM box API, ASOS, radiosonde) use the auxiliary account when this secret exists.
           KMA_APIHUB_AUTH_KEY_2: ${{ secrets.KMA_APIHUB_AUTH_KEY_2 }}
-          # `obs` is the obs-only run: the CLI's run command with only the obs step and a short budget.
+          # `obs` is the hourly run: the CLI's run command with only the obs and guests steps and a short
+          # budget. A WeatherNext 3 run can be read for 6 h only, so the four full runs are too few.
           COMMAND: ${{ steps.plan.outputs.command == 'obs' && 'run' || steps.plan.outputs.command }}
-          STEPS: ${{ steps.plan.outputs.command == 'obs' && 'obs' || inputs.steps || 'obs,upper,score,summary' }}
+          STEPS: ${{ steps.plan.outputs.command == 'obs' && 'obs,guests' || inputs.steps || 'obs,guests,upper,score,summary' }}
           MODELS: ${{ inputs.models || 'ecmwf,aifs,gfs,aigfs,cmc,icon,ukmo,kim' }}
           MINUTES: ${{ steps.plan.outputs.command == 'obs' && '8' || inputs.minutes || '25' }}
           DRY_RUN: ${{ github.event_name == 'schedule' && 'false' || inputs.dry_run }}

@@ -25,10 +25,21 @@ def emit(event):
     print(json.dumps(event, ensure_ascii=False), flush=True)
 
 
+def private_storage(env=None):
+    """The bucket without a public address (r2.py keeps the charts' state there), or None when it is not set up."""
+    env = os.environ if env is None else env
+    names = [r2.ENV_PREFIX + "ACCOUNT_ID"] + [r2.STATE_PREFIX + name for name in ("ACCESS_KEY_ID", "SECRET_ACCESS_KEY", "BUCKET")]
+    if not all((env.get(name) or "").strip() for name in names):
+        return None
+    if env[r2.STATE_PREFIX + "BUCKET"].strip() == (env.get(r2.ENV_PREFIX + "BUCKET") or "").strip():
+        raise SystemExit("The private bucket is the public one")
+    return collector.R2Storage(r2.state_client_from_env(env))
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("command", choices=("run", "probe-kma-obs", "probe-kma-obs-v2", "probe-kma-kim-upper"))
-    parser.add_argument("--steps", default="upper,obs,score,summary")
+    parser.add_argument("--steps", default="guests,upper,obs,score,summary")
     parser.add_argument("--models", default=",".join(upper.MODELS), help="upper-air models to cut")
     parser.add_argument("--minutes", type=float, default=25.0)
     parser.add_argument("--dry-run", action="store_true")
@@ -61,9 +72,13 @@ def main(argv=None):
         # pressure levels the chart runner staged before downloading them.
         chart_sources.DECODE_BOX = grib_stage.BOX
         grib_stage.READER = grib_stage.Reader(storage.get)
+    # A dry run keeps its output as a public artifact, so it only checks that a guest's run can be read.
+    private = private_storage()
+    if args.dry_run and private is not None:
+        private = job.ReadOnlyStorage(private)
     max_dz = float((os.environ.get("VERIFY_MAX_DZ_M") or "").strip() or scores.MAX_DZ_M)
     with requests.Session() as session:
-        verifier = job.Verifier(storage, session=session, auth_key=key, work=args.work, emit=emit, max_dz=max_dz,
+        verifier = job.Verifier(storage, session=session, auth_key=key, work=args.work, emit=emit, max_dz=max_dz, private=private,
                                 deadline=time.monotonic() + args.minutes * 60)
         verifier.run(steps, upper_models=models)
     errors = verifier.summary["errors"]

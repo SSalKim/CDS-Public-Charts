@@ -14,4 +14,6 @@ R2 layout (all under ``verify/``):
   daily/{YYYYMMDD}.json.gz                  score sums of the 00/12 UTC cycles of one init date (permanent)
   stations.json                             which models fitted each station lately (weekly guidance)
   summary.json                              what the page opens: per-day Day 1-7 sums, 30-day lead sums
+In the private bucket (never public): state/verify/weathernext/{cycle}.json.gz, WeatherNext 3 station forecasts
+(``openmeteo``).
 """

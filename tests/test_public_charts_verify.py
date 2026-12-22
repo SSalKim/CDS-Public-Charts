@@ -8,10 +8,10 @@ from pathlib import Path
 
 import numpy as np
 
-from public_charts import r2
+from public_charts import r2, r2_keys
 from public_charts import sources as base
 from public_charts.meteogram import collector, stations
-from public_charts.verify import archive, due, job, obs, scores, station_scores, upper
+from public_charts.verify import archive, due, job, obs, openmeteo, scores, station_scores, upper
 
 UTC = timezone.utc
 
@@ -739,6 +739,178 @@ class KimUpperTest(unittest.TestCase):
         Api.calls.clear()
         source.kim("2026121800", 24)
         self.assertEqual(Api.calls, ["T", "T", "rh", "gh", "u", "u", "V", "V"])  # names remembered
+
+
+class FakeOpenMeteo:
+    """meta.json and /v1/ensemble as the live API answers (12-22): one object for one station, else a list."""
+
+    def __init__(self, start, available=None, **change):
+        self.start, self.available = start, available or start + timedelta(hours=9, minutes=23)
+        self.change, self.calls = change, []
+
+    def get(self, url, params=None, timeout=None):
+        self.calls.append((url, params))
+        if self.change.get("status"):
+            return mock.Mock(status_code=self.change["status"], content=b"busy")
+        if url.endswith("meta.json"):
+            start = self.start
+            if self.change.get("next_run") and len(self.calls) > 1:
+                start += timedelta(hours=6)
+            body = {"last_run_initialisation_time": int(start.timestamp()), "last_run_availability_time": int(self.available.timestamp())}
+        else:
+            hours = range(0, 361)
+            values = {"temperature_2m": [2.0] * 361, "dew_point_2m": [-4.0] * 361, "pressure_msl": [1021.0] * 361,
+                      "precipitation": [0.2] * 361, "wind_speed_10m": [3.0] * 361, "wind_direction_10m": [180.0] * 361}
+            if self.change.get("gap"):
+                values["temperature_2m"][200] = None
+            body = [{"latitude": 37.55, "longitude": 126.95, "hourly_units": {"time": "unixtime", **openmeteo.UNITS, **self.change.get("units", {})},
+                     "hourly": {"time": [int((self.start + timedelta(hours=h)).timestamp()) for h in hours], **values}}
+                    for _ in params["latitude"].split(",")]
+            body = body[0] if len(body) == 1 else body
+        return mock.Mock(status_code=200, content=json.dumps(body).encode())
+
+
+class GuestTest(unittest.TestCase):
+    START = datetime(2026, 12, 22, tzinfo=UTC)
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.public = collector.LocalStorage(Path(folder.name) / "public")
+        self.private = collector.LocalStorage(Path(folder.name) / "private")
+        self.stations = [{"id": f"47{n}", "stn": n, "lat": 37.57, "lon": 126.97, "elevation_m": 86.0} for n in range(100, 197)]
+        collector.put_json(self.public, collector.STATIONS_KEY, {"stations": self.stations}, "no-cache")
+        self.events = []
+
+    def verifier(self, session, now, private="own"):
+        return job.Verifier(self.public, session=session, now=now, emit=self.events.append,
+                            private=self.private if private == "own" else private)
+
+    def test_a_run_is_fetched_once_and_kept_in_the_private_bucket_only(self):
+        session = FakeOpenMeteo(self.START)
+        index = {}
+        self.verifier(session, self.START + timedelta(hours=9, minutes=25)).fetch_guests(index)
+        self.assertEqual(index["guests"]["weathernext"], {})  # its servers may still disagree
+        now = self.START + timedelta(hours=10, minutes=14)
+        self.verifier(session, now).fetch_guests(index)
+        self.assertEqual(list(index["guests"]["weathernext"]), ["2026122200"])
+        key = job.guest_key("weathernext", "2026122200")
+        self.assertIsNone(self.public.get(key))
+        pack = job.get_gz(self.private, key)
+        self.assertEqual((len(pack["stations"]), pack["leads"][0], pack["leads"][-1]), (97, 1, 360))
+        self.assertEqual(pack["stations"]["47108"]["v10"][0], 3.0)  # 3 m/s from the south
+        requests_made = [params for url, params in session.calls if params]
+        self.assertEqual([len(params["latitude"].split(",")) for params in requests_made], [50, 47])
+        self.assertEqual((requests_made[0]["start_hour"], requests_made[0]["end_hour"]), ("2026-12-22T00:00", "2027-01-06T00:00"))
+        count = len(session.calls)
+        self.verifier(session, now + timedelta(hours=1)).fetch_guests(index)
+        self.assertEqual(len(session.calls), count + 1)  # only the run time is asked again
+        # Nothing public carries a value: the index names the cycle and the event counts.
+        self.assertEqual(set(index["guests"]["weathernext"]["2026122200"]), {"stations", "fetched_at"})
+        self.assertEqual({key for event in self.events for key in event}, {"event", "model", "cycle", "stations", "leads", "stored"})
+
+    def test_06_and_18_utc_runs_are_left_alone(self):
+        index = {}
+        start = self.START + timedelta(hours=6)
+        self.verifier(FakeOpenMeteo(start), start + timedelta(hours=11)).fetch_guests(index)
+        self.assertEqual(index["guests"]["weathernext"], {})
+
+    def test_a_doubtful_answer_is_not_stored(self):
+        now = self.START + timedelta(hours=10)
+        for change, text in (({"next_run": True}, "new run"), ({"gap": True}, "every lead"), ({"status": 429}, "429"),
+                             ({"units": {"wind_speed_10m": "km/h"}}, "wind_speed_10m")):
+            index = {}
+            with self.subTest(text), self.assertRaisesRegex(openmeteo.OpenMeteoError, text):
+                self.verifier(FakeOpenMeteo(self.START, **change), now).fetch_guests(index)
+            self.assertFalse(index.get("guests", {}).get("weathernext"))
+
+    def test_a_guest_that_fails_costs_the_others_nothing(self):
+        verifier = self.verifier(FakeOpenMeteo(self.START, status=500), self.START + timedelta(hours=10))
+        index = verifier.run(steps=("guests", "score", "summary"))
+        self.assertEqual([error["step"] for error in verifier.summary["errors"]], ["guests"])
+        self.assertIn("updated_at", index)
+
+    def test_a_dry_run_reads_the_run_and_writes_it_nowhere(self):
+        index = {}
+        self.verifier(FakeOpenMeteo(self.START), self.START + timedelta(hours=10), job.ReadOnlyStorage(self.private)).fetch_guests(index)
+        self.assertIsNone(self.private.get(job.guest_key("weathernext", "2026122200")))
+        self.assertEqual(self.events[-1]["stations"], 97)
+
+    def score(self, guest, now=None, days=12):
+        asos = {(self.START + timedelta(hours=h), 108): {"ta": 3.0, "td": -5.0, "ps": 1020.0, "ws": 2.0, "wd": 180.0, "rn": 0.1}
+                for h in range(24 * days)}
+        stations = {"47108": self.stations[8]}
+        leads = list(range(0, 241, 3))
+        packs = {(model, "2026122200"): pack(model, "2026122200", leads, 2.0, 186.0) for model in scores.MODEL_MAX_LEAD}
+        if guest:
+            packs["weathernext", "2026122200"] = openmeteo.fetch(FakeOpenMeteo(self.START), stations, self.START)
+        sums = scores.Sums()
+        scores.surface_scores(sums, packs, stations, asos, now=now)
+        return scores.daily_record("20261222", sums, sorted(scores.MODEL_MAX_LEAD), generated_at="x")
+
+    def test_the_others_score_the_same_with_and_without_a_guest(self):
+        alone, together = self.score(False), self.score(True)
+        self.assertNotIn("guests", alone)
+        for name in ("paired_sums", "paired_contingency", "models"):
+            self.assertEqual(alone[name], together[name])
+        guest = together["guests"]["weathernext"]
+        self.assertEqual(set(guest["paired_sums"]["00"]), {*scores.MODEL_MAX_LEAD, "weathernext"})
+        own = guest["paired_sums"]["00"]["weathernext"]
+        # No grid elevation: the corrected and the uncorrected error are the same one.
+        self.assertEqual((own["t2m"]["6"][1], own["t2m_raw"]["6"][1]), (-1.0, -1.0))
+        self.assertAlmostEqual(own["precip6"]["6"][1], 1.2 - 0.6)
+        groups = {"surface": [*scores.MODEL_MAX_LEAD, "weathernext"], "upper": []}
+        day = scores.summarize_day(guest, groups)
+        self.assertEqual(set(day["ranked"]), set(scores.SURFACE_VARS))
+        self.assertEqual(day["sums"]["t2m"]["weathernext"][0], 28)
+
+    def test_a_guest_value_counts_an_hour_after_its_time(self):
+        def last(now):
+            record = self.score(True, now)
+            return max(map(int, record["guests"]["weathernext"]["paired_sums"]["00"]["weathernext"]["mslp"]))
+        self.assertEqual(last(self.START + timedelta(hours=24, minutes=59)), 18)
+        self.assertEqual(last(self.START + timedelta(hours=25)), 24)
+
+    def test_the_summary_keeps_the_guest_apart(self):
+        day, now = "20261222", self.START + timedelta(days=12)
+        models = {}
+        for model in scores.MODEL_MAX_LEAD:
+            entries = {}
+            for hour in scores.CYCLES:
+                key = r2_keys.METEOGRAM_PACK(model, day + hour, "0" * 12)
+                collector.put_json(self.public, key, pack(model, day + hour, list(range(0, 241, 3)), 2.0, 186.0), "no-cache")
+                entries[day + hour] = {"stations": key}
+            models[model] = {"cycles": entries}
+        collector.put_json(self.public, collector.INDEX_KEY, {"models": models}, "no-cache")
+        obs_index = {}
+        for back in range(13):
+            date = (self.START + timedelta(days=back)).strftime("%Y%m%d")
+            row = {"ta": 3.0, "td": -5.0, "ps": 1020.0, "ws": 2.0, "wd": 180.0, "rn": 0.1}
+            record = {"date": date, "columns": list(row), "hours": {f"{h:02}": {"108": list(row.values())} for h in range(24)}}
+            job.put_gz(self.public, job.day_key("asos", date), record)
+            obs_index[date] = {"complete": True}
+        stations = {station["id"]: station for station in self.stations}
+        guests = {}
+        for hour in scores.CYCLES:
+            start = self.START + timedelta(hours=int(hour))
+            job.put_gz(self.private, job.guest_key("weathernext", day + hour), openmeteo.fetch(FakeOpenMeteo(start), stations, start))
+            guests[day + hour] = {"stations": 97}
+        collector.put_json(self.public, job.INDEX_KEY, {"format": 1, "obs": {"asos": obs_index}, "guests": {"weathernext": guests}}, "no-cache")
+        verifier = self.verifier(None, now)
+        verifier.run(steps=("score", "summary"))
+        self.assertEqual(verifier.summary["errors"], [])
+        summary = collector.load_json(self.public, job.SUMMARY_KEY)
+        found = summary["days"][0]
+        self.assertNotIn("weathernext", summary["models"])
+        self.assertNotIn("weathernext", found["sums"]["t2m"])
+        self.assertNotIn("weathernext", found["missing"] + found["models"])
+        self.assertIn("weathernext", found["guests"]["weathernext"]["sums"]["t2m"])
+        self.assertIn("t2m", found["guests"]["weathernext"]["ranked"])
+        self.assertEqual(summary["guests"]["weathernext"]["from"], day)
+        self.assertEqual(summary["guests"]["weathernext"]["leads"]["sums"]["t2m"]["weathernext"]["240"][0], 2)
+        # The permanent public forecast file and the guidance's station file never hold it.
+        self.assertNotIn("weathernext", job.get_gz(self.public, job.forecast_key(day))["cycles"]["00"])
+        self.assertNotIn("weathernext", station_scores.MODELS)
 
 
 class LayoutTest(unittest.TestCase):
