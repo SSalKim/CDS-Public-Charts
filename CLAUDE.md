@@ -110,13 +110,12 @@
 | 12-23 | 그림 묶기(사용자: R2 쓰기를 더 줄이되 표출 속도는 유지): 게시 간격 20초 사이에 완성된 그림들을 객체 하나(`charts/pack/`)로 올린다. 변수 `PUBLIC_CHARTS_R2_PACKS`, 기본은 `off`. 계산으로는 하루 약 3.0만 → 1.2만 건(월 약 37만 건), 완성에서 목록까지는 평균 +0.6~1.6초. 뷰어는 묶음에서 한 구간만 읽는다(엣지에 있으면 0.14초, 없으면 0.69초. 한 장짜리는 0.11초, 0.39초). 저장 이름·캡처·돋보기는 그대로다. 묶음에서 그림을 꺼내 주는 Worker는 두지 않는다(하루 10만 건 무료 요청을 스케줄러 Worker와 나눠 쓰게 된다). 되돌리기는 `docs/r2-manifest.md` |
 | 12-24 | 시간표 실측에 ECMWF 한반도 0.1° 추가(`schedule_history.py`): gph500 한반도 첫·마지막 리드 게시 시각을 이름 `ecmwf01`로 따로 기록한다(06/18Z 000~144, 00/12Z는 모델 `ecmwf`의 000~360, 360h는 기상청 확인 뒤 시각). 기존 행은 그대로이고 R2 쓰기는 하루 최대 8건 늘어난다. WeatherNext 3은 공개 `status/`에 적지 않고, 비공개 목록에 `first_at`·`last_at`을 두어 `private.js`가 `charts/index.json`의 `times`로 준다(`private.js`를 다시 붙여 넣어 배포해야 보인다) |
 | 12-24 | 보조 러너 정식 모델 확대(사용자): 시험(71개 런)에서 ICON은 보조 러너가 느린 메인 러너를 대신할 수 있음을 확인해 변수에서 정식으로 옮겼다. ICON이 늦던 날은 DWD가 아니라 배정된 러너가 느린 것이었다(같은 시각 같은 크기 파일에서 메인 0.4~0.9 MB/s, 보조 16~25 MB/s). ECMWF는 앞뒤 나누기 없이 두 러너가 모두 앞 리드부터 가져간다(`remote.FRONT_ONLY_MODELS`): 06/18Z는 35개 리드가 한꺼번에 나와 뒤에서부터 그리면 게시 순서에 묶이고, 00/12Z는 보조가 맡지 못해 메인이 360h부터 거꾸로 그리게 된다. 정식 전환은 이 변경이 들어간 뒤 변수 `PUBLIC_CHARTS_HOSTED_HELPER_MODELS`로 한다 |
-| 12-24 | 이미지 파일명 통일(사용자): 2026122406 사이클부터 `앞부분_영역_산출물_s리드_사이클_해시.webp`의 앞부분이 WN3은 `wn3`, ECMWF는 그린 격자에 따라 `ecmw1`(0.1° 한반도)·`ecmw2`(0.25° 한반도·아시아)다(`policy.image_prefix`). 00/12Z 한반도가 0.25°로 대체된 리드는 `ecmw2`가 된다(`coarse` 표시). 기상청 그림 이름, 폴더(`charts/ecmwf/`, `charts/ecmwf01/`, `state/charts/weathernext/`), 목록의 모델 이름은 그대로이고, 이전 사이클의 이름도 계속 읽는다. WN3 비공개 목록에는 새 사이클부터 파일 이름이 통째로 들어간다 |
+| 12-24 | 이미지 파일명 통일(사용자): 2026122406 사이클부터 `앞부분_영역_산출물_s리드_사이클_해시.webp`의 앞부분이 WN3은 `wn3`, ECMWF는 그린 격자에 따라 `ecmw1`(0.1° 한반도)·`ecmw2`(0.25° 한반도·아시아)다(`policy.image_prefix`). 00/12Z 한반도가 0.25°로 대체된 리드는 `ecmw2`가 된다(`coarse` 표시). 기상청 그림 이름, 폴더(`charts/ecmwf/`, `charts/ecmwf01/`, `state/charts/weathernext/`), 목록의 모델 이름은 그대로이고, 이전 사이클의 이름도 계속 읽는다. WN3 비공개 목록에는 새 사이클부터 파일 이름이 통째로 들어간다(`private.js` v5, 12-24 사용자가 배포) |
 
 ## 7. 앞으로 할 일
 기준: 실제 런, 비밀값, 브라우저 확인이 필요하면 **로컬**, 코드와 테스트로 끝나면 **클라우드**. 항목이 끝나면 그 PR에서 이 목록을 고친다.
 
 ### 로컬 Code 세션
-0. **`private.js` v5 배포**(사용자, 파일명 통일): Cloudflare의 `cds-private` Worker에 `cloudflare/private.js`를 다시 붙여 넣는다. 2026122412 사이클의 WN3 일기도가 나오기 전(12-25 03:30 KST 무렵)까지 해야 새 이름의 그림이 열린다. 뷰어 PR(CDS)은 이 저장소의 PR보다 먼저 머지한다.
 0. **Worker `20261224-weathernext-v9` 배포**(사용자, WN3 시작): Cron Trigger는 그대로 둔다. 배포 뒤 Actions에 `Meteogram weathernext` 실행이 6:30~10:00 UTC, 18:30~22:00 UTC에 10분 간격으로 생기는지 본다.
 0. **멈춤 알림 설치**: PR 머지 뒤 `cloudflare/README.md`의 Stall alert 순서대로 Worker `watch.js`, KV `WATCH_KV`, 시크릿 `DISCORD_WEBHOOK_URL`, Cron `*/10 * * * *`를 넣는다(사용자). 첫 틱에 "연결됐어요"가 오는지 본다.
 1. **Worker `20261219-obs-queue-v7` 배포**(verify obs + Meteogram 큐 대기 합본): verify.yml에 `obs` 명령이 있는 main이 머지된 **뒤에** 붙여 넣는다(그 전에는 dispatch가 422로 실패). 배포 후 `GET /` 버전과 매시 14분대 `Verify obs` 런이 생기는지 본다.
