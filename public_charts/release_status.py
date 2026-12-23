@@ -219,6 +219,14 @@ class ReleaseStatus:
             if key in known and isinstance(entry, dict):
                 self.runs[key] = {name: entry[name] for name in ("first", "last", "latest", "latest_at", "leads",
                                                                  "first_seen", "last_seen") if name in entry}
+        # The run before this one may have written the file minutes ago: rewrite it on a change or when
+        # it is due, not once more because this process is new.
+        try:
+            age = (self.wall() - datetime.fromisoformat(status["generated_at"])).total_seconds()
+        except (KeyError, TypeError, ValueError):
+            return
+        if 0 <= age < self.refresh:
+            self.last_write = self.clock() - age
 
     def check(self):
         """Ask KMA about every unfinished recent run; return True when anything changed."""

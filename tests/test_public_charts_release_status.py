@@ -2,7 +2,7 @@ import json
 import requests
 import struct
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from public_charts import r2
 from public_charts import release_status as rs
@@ -158,6 +158,17 @@ class ReleaseStatusTest(unittest.TestCase):
         tracker = status(FakeProbe({}), client=FakeClient(json.dumps(published).encode()))
         tracker.load()
         self.assertEqual(set(tracker.runs), {"ukmo/2026112300"})
+
+    def test_a_new_process_does_not_rewrite_a_file_written_minutes_ago(self):
+        for minutes, writes in ((4, 0), (11, 1)):
+            client, clock = FakeClient(), Clock()
+            tracker = status(FakeProbe({}), client=client, clock=clock)
+            stamp = (tracker.wall() - timedelta(minutes=minutes)).isoformat()
+            client.payload = json.dumps({"schema": 1, "generated_at": stamp, "runs": {}}).encode()
+            tracker.load()
+            tracker.check = lambda: False
+            tracker.tick()
+            self.assertEqual(len(client.writes), writes)
 
     def test_tick_writes_on_change_and_on_refresh_only(self):
         client, clock = FakeClient(), Clock()

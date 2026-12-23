@@ -15,7 +15,9 @@ the median start and the median end over those runs, as UTC minutes of the day r
   Last-Modified times).
 
 Several coordinator runs overlap, so every save reads the file, keeps the earliest time known for
-each run and writes it back: a run's own records are merged again at its next save.
+each run and writes it back: a run's own records are merged again at its next save. A save that would
+only move the file's clock is skipped (104 of 134 saves, 12-22/23) until the file is ``REFRESH_HOURS`` old:
+the viewer drops a file older than two days.
 """
 from datetime import datetime, timedelta, timezone
 import json
@@ -30,6 +32,7 @@ SCHEMA = 1
 DAYS = 2   # user 12-21: the last 2 days (was 4)
 STEP_MINUTES = 5
 DAY_MINUTES = 1440
+REFRESH_HOURS = 6
 
 
 def utcnow():
@@ -151,13 +154,17 @@ class ScheduleHistory:
             merged[key] = {kind: _earliest(known.get(kind), entry.get(kind)) for kind in ("first", "last")
                            if known.get(kind) or entry.get(kind)}
         runs = self._prune(merged, now)
-        body = json.dumps({"schema": SCHEMA, "generated_at": now.isoformat(), "days": DAYS,
-                           "windows": windows(runs), "runs": dict(sorted(runs.items()))},
-                          separators=(",", ":"), sort_keys=True).encode()
-        self.client.put(KEY, body, cache_control=CACHE)
+        content = {"schema": SCHEMA, "days": DAYS, "windows": windows(runs), "runs": dict(sorted(runs.items()))}
+        written = _parse(stored.get("generated_at"))
+        fresh = written is not None and timedelta(0) <= now - written < timedelta(hours=REFRESH_HOURS)
+        unchanged = fresh and {**content, "generated_at": stored["generated_at"]} == stored
+        if not unchanged:
+            body = json.dumps({**content, "generated_at": now.isoformat()}, separators=(",", ":"), sort_keys=True).encode()
+            self.client.put(KEY, body, cache_control=CACHE)
         with self.lock:   # forget what is now stored, except runs still unfinished
             for key, entry in mine.items():
                 if entry.get("first") and entry.get("last") and self.runs.get(key) == entry:
                     self.runs.pop(key, None)
-        self.emit({"event": "schedule_history_published", "runs": len(runs), "bytes": len(body)})
+        if not unchanged:
+            self.emit({"event": "schedule_history_published", "runs": len(runs), "bytes": len(body)})
         return runs

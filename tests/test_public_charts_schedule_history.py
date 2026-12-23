@@ -4,7 +4,7 @@ import unittest
 
 from public_charts import policy, r2
 from public_charts.release_status import ReleaseStatus
-from public_charts.schedule_history import DAYS, KEY, ScheduleHistory, windows
+from public_charts.schedule_history import DAYS, KEY, REFRESH_HOURS, ScheduleHistory, windows
 
 
 class Store:
@@ -70,6 +70,23 @@ class ScheduleHistoryTests(unittest.TestCase):
                                                                            "last": "2026-12-21T05:05:00+00:00"}})
         self.assertEqual(stored["windows"]["gfs|00|000~360|self"], {"start": "03:40", "end": "05:05", "samples": 1})
         self.assertEqual(one.runs, {})       # complete runs are stored; nothing left to merge again
+
+    def test_a_save_that_changes_nothing_writes_only_when_the_file_gets_old(self):
+        store, events = Store(), []
+        now = [at("2026-12-22T00:00:00")]
+        history = ScheduleHistory(store, wall=lambda: now[0], emit=events.append)
+        history.note("gfs", "2026122100", 0, 360, "self", "first", "2026-12-21T03:45:00+00:00")
+        history.save()
+        now[0] += timedelta(minutes=2)
+        history.save()
+        self.assertEqual(json.loads(store.objects[KEY])["generated_at"], "2026-12-22T00:00:00+00:00")
+        self.assertEqual(len(events), 1)
+        history.note("gfs", "2026122100", 0, 360, "self", "last", "2026-12-21T05:05:00+00:00")
+        history.save()
+        self.assertEqual(json.loads(store.objects[KEY])["generated_at"], "2026-12-22T00:02:00+00:00")
+        now[0] += timedelta(hours=REFRESH_HOURS)
+        history.save()
+        self.assertEqual(len(events), 3)
 
     def test_release_status_feeds_kma_runs_into_the_history(self):
         store = Store()

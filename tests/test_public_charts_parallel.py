@@ -1029,7 +1029,6 @@ class CoordinatorTests(unittest.TestCase):
 
             def publish(_):
                 value = json.loads(args.manifest.read_text(encoding="utf-8"))
-                self.assertEqual(value, store.data["manifest.json"])
                 published.append(len(value["charts"]))
 
             with patch("public_charts_run.execute_leads", side_effect=execute), \
@@ -1039,6 +1038,7 @@ class CoordinatorTests(unittest.TestCase):
             self.assertGreaterEqual(len(published), 2)
             self.assertIn(published[0], (1, 2))
             self.assertEqual(published[-1], 4)
+            self.assertEqual(store.data["manifest.json"], json.loads(args.manifest.read_text(encoding="utf-8")))
             self.assertEqual(len(store.uploads), 2)
             self.assertEqual(verify.call_count, 2)
             self.assertEqual(len({row["file_id"] for row in store.data["state.json"]["rows"]}), 2)
@@ -1169,7 +1169,7 @@ class CoordinatorTests(unittest.TestCase):
             with patch("public_charts_run.execute_leads", side_effect=execute),                  patch("public_charts_run.verify_public_url"),                  patch("public_charts_run.publish_manifest", side_effect=lambda _: published.append(1)):
                 self.assertEqual(run(args, store), 0)
             self.assertGreaterEqual(len(published), 4, "Git publication keeps its own short interval")
-            self.assertLessEqual(writes.count("manifest.json"), 2, "Drive manifest: first snapshot and final only")
+            self.assertEqual(writes.count("manifest.json"), 1, "Private manifest copy: final only")
             self.assertLessEqual(writes.count("state.json"), 3, "Drive state: first, end-of-run and final only")
             final = json.loads(args.manifest.read_text(encoding="utf-8"))
             self.assertEqual(store.data["manifest.json"], final, "Cleanup requires the final Drive manifest")
@@ -1189,7 +1189,7 @@ class CoordinatorTests(unittest.TestCase):
             original = store.write_json
 
             def write_json(name, value):
-                if name == "manifest.json" and not failed and "manifest.json" in store.data:
+                if name == "state.json" and not failed and "state.json" in store.data:
                     failed.append(name)
                     raise ChartDriveError("timeout", transient=True, reason="timeout")
                 original(name, value)
@@ -1200,8 +1200,8 @@ class CoordinatorTests(unittest.TestCase):
 
             with patch("public_charts_run.execute_leads", side_effect=execute),                  patch("public_charts_run.verify_public_url"),                  patch("public_charts_run.publish_manifest"),                  patch("sys.stdout", new_callable=io.StringIO) as output:
                 self.assertEqual(run(args, store), 0)
-            self.assertEqual(failed, ["manifest.json"])
-            self.assertIn('"event": "drive_manifest_deferred"', output.getvalue())
+            self.assertEqual(failed, ["state.json"])
+            self.assertIn('"event": "drive_state_deferred"', output.getvalue())
             self.assertEqual(store.data["manifest.json"], json.loads(args.manifest.read_text(encoding="utf-8")))
 
     def test_upload_failure_keeps_verified_rows_only_and_blocks_failed_file_publication(self):
