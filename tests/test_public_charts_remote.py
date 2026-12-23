@@ -532,6 +532,25 @@ class HelperModelTests(unittest.TestCase):
         broker.close()
         self.assertEqual(self.queue.tail_models,frozenset())
 
+    def test_both_pools_take_ecmwf_from_the_front(self):
+        evening = [{"model":"ecmwf","cycle":"2026122306","hour":h} for h in range(0,25,3)]
+        broker = self.broker([*evening,target("aifs",0)],models={"aifs","ecmwf"})
+        self.heartbeat(broker,capacity=4)
+        self.assertEqual(self.queue.tail_models,frozenset({"aifs"}))
+        leased = [lease["target"]["hour"] for lease in broker.leases.values() if lease["target"]["model"] == "ecmwf"]
+        self.assertEqual(leased,[0,3,6,9],"a regular model is not held to one lead")
+        self.assertEqual([self.queue.next(set())["hour"] for _ in range(3)],[12,15,18])
+        broker.close()
+
+    def test_ecmwf_leads_the_helper_cannot_take_stay_in_lead_order(self):
+        noon = [{"model":"ecmwf","cycle":"2026122312","hour":h} for h in range(252,361,12)]
+        with patch.dict("os.environ",{"ECMWF_APIHUB":"on","KMA_APIHUB_AUTH_KEY":"test"}):
+            broker = self.broker(noon,models={"ecmwf"})
+            self.heartbeat(broker,capacity=4)
+            self.assertFalse(broker.leases)
+            self.assertEqual([self.queue.next(set())["hour"] for _ in range(3)],[252,264,276])
+            broker.close()
+
     def test_a_faster_runner_takes_the_front_and_the_change_is_reported(self):
         broker = self.broker([target("aifs",h) for h in (0,6,12,18)],models={"aifs"})
         self.queue.lead_seconds = {"local":{"aifs":[60,70,80]},"remote":{"aifs":[300,280,320]}}
