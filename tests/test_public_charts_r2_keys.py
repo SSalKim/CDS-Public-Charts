@@ -279,6 +279,7 @@ class RegistryTests(unittest.TestCase):
         "manifest/runs/gfs/2026122100.0123456789abcdef.json": r2_keys.MANIFEST_RUN("gfs", "2026122100", "0123456789abcdef"),
         "charts/gfs/2026122100/gfs_asia_gph500_s006_2026122100_0123456789abcdef.webp":
             r2_keys.CHART_IMAGE("gfs", "2026122100", "gfs_asia_gph500_s006_2026122100_0123456789abcdef.webp"),
+        "charts/pack/20261223/0123456789abcdef.bin": r2_keys.CHART_PACK("20261223", "0123456789abcdef"),
         "state/state.json.gz": r2_keys.STATE("state.json"),
         "state/manifest.json.gz": r2_keys.STATE("manifest.json"),
         "verify/stations-weathernext.json": r2_keys.VERIFY_STATIONS_WITH("weathernext"),

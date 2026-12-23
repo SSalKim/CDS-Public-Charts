@@ -39,9 +39,9 @@ class DriveStore(FakeStore):
         return {**record, "file_id": file_id, "url": r2.DRIVE_URL.format(file_id)}
 
 
-def produce(root, store, client, hours=(0,), model="gfs", cycle=CYCLE):
+def produce(root, store, client, hours=(0,), model="gfs", cycle=CYCLE, *, leads=1, packs="off"):
     args = argparse.Namespace(models=[model], cycle=cycle, hours=list(hours), start_cycle=None, dry_run=False,
-                              workdir=root / "work", local=False, max_leads=1, force=False, workers=1, cache_root=None,
+                              workdir=root / "work", local=False, max_leads=leads, force=False, workers=1, cache_root=None,
                               max_bytes=1_000_000, manifest=root / "manifest.json", publish_incremental=True, fail_fast=True)
     publisher = r2.R2Publisher(client, emit=lambda item: None)
     def execute(*positional, **kwargs):
@@ -51,7 +51,7 @@ def produce(root, store, client, hours=(0,), model="gfs", cycle=CYCLE):
             patch("public_charts.r2.publisher_from_env", return_value=("required", publisher)), \
             patch("public_charts.r2.client_from_env", return_value=client), \
             patch("public_charts.release_status.ReleaseStatus.start", lambda self: self), \
-            patch.dict(os.environ, {"PUBLIC_CHARTS_R2_IMAGES": "only"}):
+            patch.dict(os.environ, {"PUBLIC_CHARTS_R2_IMAGES": "only", "PUBLIC_CHARTS_R2_PACKS": packs}):
         # ReleaseStatus.start would ask dmdw and data.kma.go.kr for real from every test run (12-23).
         status = run(args, store)
     return status, json.loads(args.manifest.read_text(encoding="utf-8"))
