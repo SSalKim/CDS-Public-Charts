@@ -131,14 +131,24 @@ class DailyTest(unittest.TestCase):
     def test_waits_for_missing_data_without_paying(self):
         self.members.missing = ("specific_humidity/c/63/39/",)
         self.assertEqual(self.run_daily(), 0)
-        self.members.missing = ()
-        self.assertEqual(self.run_daily(statistics=Bucket(["total_precipitation_1hr_mean/c/239/"])), 0)
         self.members.missing = ("temperature/c/31/2/9/",)       # one object of a member in the middle: 700 hPa, +18 h
         self.assertEqual(self.run_daily(), 0)
-        self.assertEqual(self.names(), ["charts_waiting"] * 6)
+        self.assertEqual(self.names(), ["charts_waiting"] * 4)
         self.assertEqual(self.events[-1]["detail"], "temperature of member 31 is missing 1 objects")
         self.paid.assert_not_called()
         self.assertEqual(self.storage.objects, {})
+
+    def test_averages_do_not_wait_for_the_statistics(self):
+        late = Bucket(["total_precipitation_1hr_mean/c/239/"])
+        options = {"cycles": ["2026122312"]}
+        self.assertEqual([self.run_daily(statistics=late, **options) for _ in range(2)], [0, 0])
+        self.paid.assert_called_once()
+        self.assertEqual(self.storage.json(INDEX)["cycles"]["2026122312"], {"charts": {}, "upper": True})
+        listed = len(self.members.asked)
+        self.assertEqual(self.run_daily(**options), 0)
+        self.assertTrue(self.storage.json(INDEX)["cycles"]["2026122312"]["complete"])
+        self.paid.assert_called_once()
+        self.assertEqual(len(self.members.asked), listed)       # nothing of the paid bucket is asked again
 
     def test_a_failed_run_counts_and_is_tried_twice(self):
         self.paid.side_effect = SystemExit("The averages are incomplete")

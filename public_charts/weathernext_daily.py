@@ -274,15 +274,16 @@ def run(cloud, storage, members, statistics, terrain, commit, emit, *, now=None,
             continue
         started = time.monotonic()
         try:
-            store = weathernext.Store(statistics, cycle)
-            check_surface(store)
-            check_members(members, cycle)
-            entry = index["cycles"].setdefault(cycle, {"charts": {}})      # before anything is stored, for expire()
-            if not average(cloud, storage, usage, cycle, commit, emit, now):
-                continue
-            if not entry.get("upper"):
+            # The members are complete about 40 minutes before the statistics: their averages do not wait (12-24, user).
+            if not (entry and entry.get("upper")):
+                check_members(members, cycle)
+                entry = index["cycles"].setdefault(cycle, {"charts": {}})      # before anything is stored, for expire()
+                if not average(cloud, storage, usage, cycle, commit, emit, now):
+                    continue
                 store_upper(storage, cycle)
                 entry["upper"] = True
+            store = weathernext.Store(statistics, cycle)
+            check_surface(store)
             leads = [lead for lead in daily_leads() if str(lead) not in entry["charts"]]
             if leads:
                 ground = ground or terrain()
@@ -293,6 +294,8 @@ def run(cloud, storage, members, statistics, terrain, commit, emit, *, now=None,
             emit({"event": "charts_cycle", "cycle": cycle, "leads": len(entry["charts"]), "seconds": round(time.monotonic() - started)})
         except weathernext.NotReady as missing:
             emit({"event": "charts_waiting", "cycle": cycle, "detail": str(missing)})
+            if cycle in index["cycles"]:
+                put_index(storage, index, cycle, wall=wall)     # averaged already; private.js lists no run without charts
         except (Exception, SystemExit) as error:
             failed = True
             known = isinstance(error, (GcsError, ValueError, SystemExit))
