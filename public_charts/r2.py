@@ -47,7 +47,7 @@ MODES = ("off", "shadow", "required")
 ENV_PREFIX = "PUBLIC_CHARTS_R2_"
 IMAGE_STORE = "drive"
 DRIVE_URL = "https://drive.usercontent.google.com/download?id={}&export=view&authuser=0"
-EXTRA_FIELDS = ("kma_confirmed_at", "kma_reference_hour", "r2")
+EXTRA_FIELDS = ("kma_confirmed_at", "kma_reference_hour", "r2", "pack")
 # Every model of policy.RETENTION, so a new one can be stored from its first image.
 MODELS = "|".join(map(re.escape, policy.RETENTION))
 RUN_PATTERN = re.compile(rf"({MODELS})/\d{{10}}\Z")
@@ -55,6 +55,11 @@ RUN_PATTERN = re.compile(rf"({MODELS})/\d{{10}}\Z")
 IMAGE_NAME = re.compile(rf"({MODELS})_(asia|hkor)_([a-z0-9]+)_s(\d{{3}})_(\d{{10}})_([a-f0-9]{{16}})\.webp\Z")
 KEY_PATTERN = r2_keys.PATTERN   # object names are declared in r2_keys.py
 IMAGE_MODES = ("off", "dual", "only")
+# Image packs: "dual" stores every image on its own and in a pack, "only" in a pack alone.
+PACK_MODES = ("off", "dual", "only")
+# Where a packed image lies: "{day}/{digest}/{offset}-{length}" of an r2_keys.CHART_PACK object. The viewer reads
+# that range of the pack (public-charts.js: R2_PACK has the same form).
+PACK_PLACE = re.compile(r"(\d{8})/([a-f0-9]{16})/(\d{1,8})-([1-9]\d{0,7})\Z")
 # R2-only images: rows use this storage account and a synthetic file ID; the object is served from
 # the bucket's custom domain. Drive receives an image only when its R2 upload failed.
 R2_ACCOUNT = "r2"
@@ -252,6 +257,23 @@ def images_mode(env=None):
     return value
 
 
+def packs_mode(env=None):
+    """``only`` stores the images of one publication interval as one object; ``dual`` also keeps every single one."""
+    env = os.environ if env is None else env
+    value = (env.get(ENV_PREFIX + "PACKS") or "off").strip().lower()
+    if value not in PACK_MODES:
+        raise ValueError("PUBLIC_CHARTS_R2_PACKS must be off, dual or only")
+    return value
+
+
+def pack_address(place):
+    """``(public URL of the pack, first byte of the image)``."""
+    match = PACK_PLACE.fullmatch(str(place))
+    if not match:
+        raise ValueError("Invalid place in an image pack")
+    return PUBLIC_BASE + r2_keys.CHART_PACK(match[1], match[2]), int(match[3])
+
+
 def public_url(model, cycle, name):
     return PUBLIC_BASE + image_key(model, cycle, name)
 
@@ -263,6 +285,11 @@ def is_public_url(url, model, cycle, name):
 
 def r2_file_id(name):
     return R2_ID_PREFIX + name[:-len(".webp")]
+
+
+def r2_name(file_id):
+    """The image's own file name; a packed image has no object of that name."""
+    return file_id[len(R2_ID_PREFIX):] + ".webp"
 
 
 def is_r2_row(row):
@@ -301,6 +328,7 @@ class ImageMirror:
         self.local = threading.local()
         self.lock = threading.Lock()
         self.writes = self.failures = self.bytes = 0
+        self.packs = self.packed = self.pack_failures = 0
 
     def _client(self):
         if not hasattr(self.local, "client"):
@@ -335,6 +363,54 @@ class ImageMirror:
             self.writes += 1
             self.bytes += len(body)
         return name
+
+    def pack(self, entries, *, now=None):
+        """Store images one after another as one object; return every image's upload record, in order.
+
+        ``entries`` are ``(item, info)``; ``info`` is the record of an image that is also stored on its own, else
+        ``None``. Any failure is reported and raised: then no image of the pack is stored.
+        """
+        started, size = time.monotonic(), 0
+        try:
+            images = []
+            for item, info in entries:
+                with open(item["path"], "rb") as handle:
+                    image = handle.read()
+                images.append((item, info, image, hashlib.sha256(image).hexdigest()))
+            body = b"".join(image for _, _, image, _ in images)
+            size = len(body)
+            day = (now or datetime.now(timezone.utc)).strftime("%Y%m%d")
+            digest = hashlib.sha256(body).hexdigest()[:16]
+            records, offset = [], 0
+            for item, info, image, sha256 in images:
+                if info is None:
+                    match = policy.KEY_PATTERN.fullmatch(item["key"])
+                    if not match:
+                        raise ValueError("Invalid chart identity")
+                    model, cycle, hour, product, domain = match.groups()
+                    info = {"file_id": r2_file_id(image_name(model, cycle, hour, product, domain, sha256)),
+                            "size": len(image), "sha256": sha256, "key": item["key"], "storage_account": R2_ACCOUNT}
+                elif info["sha256"] != sha256:
+                    raise ValueError("Chart image changed after its own upload")
+                place = f"{day}/{digest}/{offset}-{len(image)}"
+                # Without an object of its own the row's address is the pack's.
+                records.append({"url": pack_address(place)[0], **info, "pack": place})
+                offset += len(image)
+            self._client().put(r2_keys.CHART_PACK(day, digest), body, cache_control=IMMUTABLE_CACHE,
+                               content_type="application/octet-stream")
+        except (R2Error, ValueError, OSError) as error:
+            with self.lock:
+                self.pack_failures += 1
+            self.emit({"event": "r2_pack_failed", "images": len(entries), "bytes": size, "error": type(error).__name__,
+                       "message": str(error)[:200], **(error.details if isinstance(error, R2Error) else {})})
+            raise
+        with self.lock:
+            self.packs += 1
+            self.packed += len(images)
+            self.bytes += size
+        self.emit({"event": "r2_pack_stored", "images": len(images), "bytes": size,
+                   "seconds": round(time.monotonic() - started, 3)})
+        return records
 
 
 # Private production state (state.json, the Drive manifest copy) lives in a second bucket that has
@@ -459,13 +535,21 @@ def split_manifest(manifest):
             raise ValueError("Manifest row cannot be represented in an R2 fragment")
         item = [int(row["hour"]), row["domain"], row["product"], row["file_id"]]
         extra = {name: row[name] for name in EXTRA_FIELDS if name in row}
-        if "r2" in extra:
-            name = IMAGE_NAME.fullmatch(str(extra["r2"]))
+        pack = extra.get("pack")
+        if pack is not None and not is_r2_row(row):
+            raise ValueError("Only an R2 row can name an image pack")
+        # A row without "r2" but with a pack has no object of its own: readers that do not know packs skip it.
+        own = extra.get("r2")
+        stored = own if own is not None or pack is None else r2_name(row["file_id"])
+        if stored is not None:
+            name = IMAGE_NAME.fullmatch(str(stored))
             # Aliases reuse another product's image, but always within the same model and cycle.
             if not name or (name.group(1), name.group(5)) != (row["model"], row["cycle"]):
                 raise ValueError("Manifest row has an invalid R2 image name")
-        if is_r2_row(row) and (row.get("r2") is None or row["file_id"] != r2_file_id(row["r2"])
-                               or not is_public_url(row.get("url"), row["model"], row["cycle"], row["r2"])):
+        packed_at = pack_address(pack)[0] if pack is not None else None
+        if is_r2_row(row) and (stored is None or row["file_id"] != r2_file_id(stored)
+                               or not (row.get("url") == packed_at if own is None
+                                       else is_public_url(row.get("url"), row["model"], row["cycle"], own))):
             raise ValueError("R2-only manifest row is inconsistent")
         if extra:
             item.append(extra)

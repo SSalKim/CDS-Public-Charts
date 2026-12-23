@@ -113,6 +113,34 @@ R2 자격증명은 GitHub-hosted coordinator에만 있다. 노트북 helper는 `
 - 되돌리기: 변수를 `dual`로 바꾸면 새 이미지는 다시 Drive와 R2에 함께 올라간다. 이미 R2에만 있는 행은 만료될 때까지 그대로 유지된다.
 - `state.json`·`manifest.json` 같은 비공개 파일은 아직 Drive에 있다.
 
+### 그림 묶음: `PUBLIC_CHARTS_R2_PACKS` (2026-12-23~)
+
+그림 한 장마다 쓰기가 1건이라 이미지가 전체 쓰기의 약 3분의 2였다(12-22 하루 20,091건). index는 20초에 한 번만 바뀌므로,
+그사이에 완성된 그림을 객체 하나로 이어 붙여 올려도 페이지에 뜨는 때는 거의 같다. `PUBLIC_CHARTS_R2_IMAGES=only`일 때만 듣는다.
+
+| 값 | 동작 |
+| --- | --- |
+| 비어 있음, `off` | 그림마다 객체 하나 |
+| `dual` | 그림마다 객체 하나에 더해 묶음도 올린다. 행에 `r2`와 `pack`이 모두 붙는다. 전환 전 확인용이라 쓰기는 오히려 하루 약 1,500건 늘어난다 |
+| `only` | 묶음만 올린다. 행에 `pack`만 붙는다 |
+
+- 키: `charts/pack/{YYYYMMDD}/{sha256 앞 16자}.bin`, immutable, `application/octet-stream`. 내용은 WebP 파일을 차례로 이어 붙인 것이다.
+  `charts/` 4일 Lifecycle 규칙이 함께 지운다.
+- 행의 `pack`은 `"{YYYYMMDD}/{sha256 앞 16자}/{시작 바이트}-{길이}"`이고 run 조각의 다섯 번째 원소에 들어간다.
+  그림의 파일 이름은 `file_id`에서 `r2_`를 뺀 것에 `.webp`를 붙인 것이고, `only`에서 행의 `url`은 묶음 주소다.
+- 올리는 때(`uploads.PackedUploads`): 다음 게시 2초 전에 그때까지 모인 그림을 한 묶음으로 보내고, 32장이나 8 MiB가 차면 바로 보낸다.
+  게시는 보내는 중인 묶음을 5초까지만 기다린다.
+- 묶음이 거절되면 그 그림들을 한 장씩 올린다. 한 런에서 두 번 거절되면 그 런은 더 묶지 않는다.
+  로그는 `r2_pack_stored`(images, bytes, seconds)와 `r2_pack_failed`, 끝 요약은 `r2_packs`·`r2_packed_images`·`r2_pack_failures`다.
+- 뷰어는 묶음에서 그 그림의 구간만 Range로 읽는다(CDS `public-charts.js`의 `packedImage`, `chart-utils.js`의 `readPackedImage`).
+  묶음 전체가 엣지에 캐시되므로 같은 묶음의 다음 그림은 빠르다. `dual`에서는 읽지 못하면 한 장짜리 그림을 쓴다.
+  묶음을 모르는 예전 페이지는 `only`로 올린 새 그림을 목록에서 뺀다. 새로 고치면 보인다.
+- 예상(12-22~23 실제 완성 시각 19,254장으로 계산): 하루 약 1,530묶음, 전체 쓰기 하루 약 1.2만 건(월 약 37만 건).
+  완성에서 목록까지는 평균 14.8초에서 15.4초로, 묶음 PUT이 2초 걸리면 16.4초로 늘어난다.
+- 되돌리기: 변수를 `off`로 바꾸면 다음 런부터 한 장씩 올라가고, 이미 올린 묶음은 그대로 읽힌다.
+  **코드까지 되돌리려면** 먼저 `off`로 바꾸고 `pack`만 있는 행이 모두 만료될 때까지(약 3일) 기다린다.
+  그 전에 예전 코드가 돌면 `split_manifest`가 그 행을 거부해 게시가 멈춘다.
+
 ## Cloudflare 설정 (사용자가 대시보드에서 할 일)
 
 1. **버킷**: R2 → Create bucket. 이름 예: `cds-public-charts`. Location은 Automatic, 등급은 Standard.

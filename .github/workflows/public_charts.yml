@@ -72,6 +72,7 @@ jobs:
       # Charts -> meteogram -> verification GRIB stage (grib_stage.py); off turns it off on this side.
       GRIB_STAGE: ${{ vars.GRIB_STAGE }}
       PUBLIC_CHARTS_R2_IMAGES: ${{ vars.PUBLIC_CHARTS_R2_IMAGES }}
+      PUBLIC_CHARTS_R2_PACKS: ${{ vars.PUBLIC_CHARTS_R2_PACKS }}
       PUBLIC_CHARTS_R2_ACCOUNT_ID: ${{ secrets.PUBLIC_CHARTS_R2_ACCOUNT_ID }}
       PUBLIC_CHARTS_R2_ACCESS_KEY_ID: ${{ secrets.PUBLIC_CHARTS_R2_ACCESS_KEY_ID }}
       PUBLIC_CHARTS_R2_SECRET_ACCESS_KEY: ${{ secrets.PUBLIC_CHARTS_R2_SECRET_ACCESS_KEY }}

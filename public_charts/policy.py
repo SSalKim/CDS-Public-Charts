@@ -514,8 +514,8 @@ def public_manifest(rows,*,now=None):
         if source["model"] in KMA_GATED_MODELS:
             for name in ("kma_confirmed_at","kma_reference_hour"):
                 if name in source: target[name]=source[name]
-        if source.get("r2"):
-            target["r2"]=source["r2"]
+        for name in ("r2","pack"):
+            if source.get(name): target[name]=source[name]
     return {"schema_version": 1, "pipeline_version": PIPELINE_VERSION,
             "generated_at": datetime.now(timezone.utc).isoformat(),
             "models": {model: {"title": TITLES[model], "published": any(r["model"] == model for r in public),

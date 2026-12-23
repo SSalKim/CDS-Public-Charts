@@ -74,6 +74,9 @@ REV = Field(r"[a-f0-9]{12}")
 MANIFEST_INDEX = "manifest/index.json"
 MANIFEST_RUN = Kind("manifest/runs/{model}/{cycle}.{rev}.json", model=MODEL, cycle=CYCLE, rev=Field(r"[a-f0-9]{16}"))
 CHART_IMAGE = Kind("charts/{model}/{cycle}/{name}", model=MODEL, cycle=CYCLE, name=Field(r"[a-z0-9_]+\.webp"))
+# The images of one publication interval, one after another in one object (uploads.PackedUploads). Under charts/, so
+# the bucket's four-day rule removes it like a single image. cloudflare/images.js and the viewer read it.
+CHART_PACK = Kind("charts/pack/{day}/{digest}.bin", day=DAY, digest=Field(r"[a-f0-9]{16}"))
 STATE = Kind("state/{name}.gz", name=Field(r"state\.json|manifest\.json"))
 # Forecasts that may not be public before their time (verify/openmeteo.py, meteogram/weathernext.py).
 # Private bucket only: the station pack, the upper-air box, and the Korea-box grid in the format of METEOGRAM_GRID.

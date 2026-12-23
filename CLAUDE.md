@@ -16,7 +16,7 @@
   - 관측 다시 받기(12-23, 사용자): API허브 연결이 모두 시간 초과되면(25번 중 6번) 2분, 5분, 10분 뒤 새 러너에서 최대 3번 다시 받는다(`verify.yml` 마지막 단계가 `retry` 입력을 붙여 자신을 dispatch). HTTP 응답이 하나라도 있으면(한도 403, 5xx) 다시 받지 않고 다음 매시 실행에 맡긴다. 저장된 관측은 덮어쓰지 않는다(#176).
 - **ECMWF 수신기**: `ecmwf_ingest.yml`(GitHub 호스팅, 수동 dispatch, `dry_run` 기본 true, 55분 상주)이 기상청 APIHUB 00/12Z asia gb1과 일기도용 nhem gb1(240~360h 12시간 간격)을 **한 번에 하나씩** 올라오는 즉시 받아 R2 `stage/ecmwf/`에 올린다. Meteogram collect와 일기도(asia 한반도 진단, nhem 기본장)가 이를 먼저 읽고, 없으면 직접 받는다. 결정 사항은 8장.
 - **API허브 보조 계정(12-19, 사용자)**: 주 키 `KMA_APIHUB_AUTH_KEY`(apihub-pub, 일 50 GB)는 ECMWF gb1 전용으로 두고, 일반 계정 키 `KMA_APIHUB_AUTH_KEY_2`(apihub.kma.go.kr, 일 5 GB)가 있으면 작은 호출(KIM 영역 API, ASOS·존데 관측)에 쓴다(`public_charts/apihub_aux.py`, 호스트는 `KMA_APIHUB_HOST_2`로 바꿀 수 있음). 시크릿이 없으면 주 키로 예전처럼 동작한다. ECMWF에서 403(한도)이 나면 자정 KST까지 요청을 보내지 않는다.
-- **현재 운영 변수**: R2_IMAGES/STATE=only, R2_MODE=required, WORKERS=4, HOSTED_HELPER=true, 보조 모델 `aifs,ukmo,gfs,cmc,aigfs`, 노트북 헬퍼(DUAL_COMPUTE)=false.
+- **현재 운영 변수**: R2_IMAGES/STATE=only, R2_PACKS 없음(off), R2_MODE=required, WORKERS=4, HOSTED_HELPER=true, 보조 모델 `aifs,ukmo,gfs,cmc,aigfs`, 노트북 헬퍼(DUAL_COMPUTE)=false.
 
 ## 2. 소통 규칙
 - 사용자가 보는 것은 **모두 한국어**로 쓴다. 답변, 진행 문구, 작업 목록, 도구 설명, 마무리 요약이 해당된다. 긴 세션 후반이나 요약 이후에도 마찬가지다.
@@ -104,6 +104,7 @@
 | 12-23 | CMC +180~240h 강수 지연 수정: GDPS는 +171h부터 3시간 강수 파일(`Precip-Accum3h`)이 없다. 전에는 dd가 404를 줘도 예비 서버 hpfx까지 물었고, GitHub 러너에서는 hpfx 접속이 멈춰 3시간 단계마다 약 33초를 버렸다(리드당 약 140초). 이제 같은 서버의 누적 파일(`Precip-Accum`)을 먼저 읽는다. 값은 같다(+180h 확인) |
 | 12-23 | UKMO·ECMWF 공개 확인(`kma_gate.py`): dmdw가 답하지 않을 때 data.kma.go.kr에 10초까지 기다린다(전에는 3초. 12-23 00Z에 06:02Z 공개를 06:26Z에 확인). data에는 시간표 확인과 합쳐 한 번에 하나만 묻고, 실패하면 2→4→…30분 쉰다(`DATA_GATE` 공유). 로그 이벤트는 `kma_gate_fallback` |
 | 12-23 | 시간표 실측 기록(`schedule_history.py`): 런이 끝날 때 마지막 기록을 저장하고(릴리스 스레드가 먼저 멈춰 `last`가 자주 빠졌음), 기상청 확인 뒤 공개되는 UKMO 156~168·ECMWF 252~360은 게이트를 나갈 때 기록한다(업로드한 런과 공개한 런이 달라 기록이 아예 없었음). 저장은 새 기록이 있을 때만 R2에 쓴다. 테스트의 일기도 실행은 실제 기상청 확인 스레드를 돌리지 않는다 |
+| 12-23 | 그림 묶기(사용자: R2 쓰기를 더 줄이되 표출 속도는 유지): 게시 간격 20초 사이에 완성된 그림들을 객체 하나(`charts/pack/`)로 올린다. 변수 `PUBLIC_CHARTS_R2_PACKS`, 기본은 `off`. 계산으로는 하루 약 3.0만 → 1.2만 건(월 약 37만 건), 완성에서 목록까지는 평균 +0.6~1.6초. 뷰어는 묶음에서 한 구간만 읽는다(엣지에 있으면 0.14초, 없으면 0.69초. 한 장짜리는 0.11초, 0.39초). 저장 이름·캡처·돋보기는 그대로다. 묶음에서 그림을 꺼내 주는 Worker는 두지 않는다(하루 10만 건 무료 요청을 스케줄러 Worker와 나눠 쓰게 된다). 되돌리기는 `docs/r2-manifest.md` |
 
 ## 7. 앞으로 할 일
 기준: 실제 런, 비밀값, 브라우저 확인이 필요하면 **로컬**, 코드와 테스트로 끝나면 **클라우드**. 항목이 끝나면 그 PR에서 이 목록을 고친다.
@@ -142,6 +143,8 @@
 9. **ECMWF 수신기 배포·확인 (12-19)**: Worker `20261219-ecmwf-ingest-v8`(앞의 `obs-queue-v7` 내용 포함, 1번과 합쳐 한 번만 붙여 넣는다)를 배포한다. 배포 전에는 수신기가 자동으로 돌지 않고 직접 읽기로 동작한다. 첫 사이클에서 `ecmwf_ingest_lead`(download_seconds, 게시 시각 대비 분)와 Meteogram의 `meteogram_waiting`(not staged)을 보고, 일기도 로그에 `ecmwf_stage_hit`가 나오는지 확인한다. 끄려면 변수 `ECMWF_STAGE=off`(승인 필요).
 
 10. **ECMWF 한반도 asia 0.1° 첫 사이클 확인 (12-21)**: 머지 뒤 첫 00/12Z 252~360h에서 한반도 일기도가 0.1°로 나오는지, 런 로그 `product_finished`의 hkor 그리기 시간과 `ecmwf_stage_hit`(asia), 강설 빗금·강수 경계가 맞는지 본다.
+
+12. **그림 묶음 켜기 (12-23, 변수 변경은 승인 필요)**: 뷰어 쪽 변경(CDS)이 배포된 뒤 `PUBLIC_CHARTS_R2_PACKS=dual`로 하루 이틀 돌려 `r2_pack_stored`(장수, 초)·`r2_pack_failures`와 페이지에서 그림이 뜨는 때를 본다. 이상이 없으면 `only`로 바꾸고 하루 쓰기 건수를 다시 잰다. 문제가 생기면 `off`.
 
 ### 클라우드 프로젝트
 1. **듀얼 러너 구현**: 변수로 켜고 끄며, 기본값은 꺼짐.

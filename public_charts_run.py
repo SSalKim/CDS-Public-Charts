@@ -21,7 +21,8 @@ from public_charts.r2 import ImageNotStored
 from public_charts_drive import ChartDriveError
 from public_charts_publish import publish_manifest
 from public_charts.schedule_history import ScheduleHistory
-from public_charts.uploads import UploadPool, UploadBudgetExceeded, StreamingUploads
+from public_charts.uploads import (PACK_GRACE_SECONDS, PackedUploads, StreamingUploads, UploadBudgetExceeded,
+                                   UploadPool)
 from public_charts.resources import (LaptopLease, ResourceSampler, available_memory, windows_available_memory,
                                      cpu_capacity, cpu_identity, worker_count, WorkerMemoryBudget,
                                      BatchWindow, backlog_max_minutes, LATE_INTAKE_MAX_MINUTES)
@@ -224,15 +225,18 @@ def finalize_cleanup(store, manifest, plan, published_payload, *, grace_seconds=
     return removed
 
 
-def verify_public_url(url):
+def verify_public_url(url, offset=0):
+    """An anonymous reader gets a WebP image at ``url``, or ``offset`` bytes into it."""
     import requests
     # Do not reuse the authenticated Drive session for this check.
     for attempt in range(3):
         try:
-            with requests.get(url, headers={"Range": "bytes=0-15"}, stream=True, timeout=(10, 20)) as response:
+            with requests.get(url, headers={"Range": f"bytes={offset}-{offset + 15}"}, stream=True,
+                              timeout=(10, 20)) as response:
                 response.raise_for_status()
                 header = next(response.iter_content(chunk_size=16), b"")
-                if header[:4] != b"RIFF" or header[8:12] != b"WEBP":
+                # Without the range (200) the first bytes would be another image's.
+                if header[:4] != b"RIFF" or header[8:12] != b"WEBP" or offset and response.status_code != 206:
                     raise ValueError("Anonymous Drive URL did not return a WebP image")
                 return
         except requests.HTTPError as error:
@@ -375,6 +379,7 @@ def run(args, store=None):
     from public_charts.publish_order import PublishOrder
     publish_order = PublishOrder(report=lambda event: print(json.dumps(event), flush=True))
     r2 = r2_mode = None
+    packs = "off"   # images of one publication interval stored as one R2 object
     if not local:
         from public_charts import r2 as r2_publication
         try:
@@ -393,7 +398,11 @@ def run(args, store=None):
                 uploader.r2_only = images == "only"
                 if images == "only":
                     use_r2_account()
-            print(json.dumps({"event": "r2_images", "mode": images}), flush=True)
+                    try:
+                        packs = r2_publication.packs_mode()
+                    except ValueError as error:
+                        print(json.dumps({"event": "r2_packs_disabled", "reason": str(error)}), flush=True)
+            print(json.dumps({"event": "r2_images", "mode": images, "packs": packs}), flush=True)
     # KMA release times for the viewer's timetable, kept current in the background on R2.
     release_status = None
     schedule_history = None
@@ -525,9 +534,9 @@ def run(args, store=None):
                 verification_key += "/" + info.get("storage_account", "primary")
             if verification_key not in verified_cycles:
                 try:
-                    verify_public_url(info["url"])
+                    verify_public_url(*(r2_publication.pack_address(info["pack"]) if info.get("pack") else (info["url"],)))
                 except (OSError, ValueError) as error:   # requests' errors are OSErrors
-                    if not info.get("r2"):
+                    if not info.get("r2") and not info.get("pack"):
                         raise
                     raise ImageNotStored(item["key"], "transport") from error
                 verified_cycles.add(verification_key)
@@ -540,7 +549,7 @@ def run(args, store=None):
                              "render_version": policy.render_version(cycle,model,item["product"],item["domain"]),
                              **{key: info[key] for key in ("file_id", "url", "size", "sha256")},
                              **({"storage_account": info["storage_account"]} if "storage_account" in info else {}),
-                             **({"r2": info["r2"]} if info.get("r2") else {})}
+                             **{key: info[key] for key in ("r2", "pack") if info.get(key)}}
         fresh.add(item["key"])
         uploading_keys.discard(item["key"])
         storage_failures.stored(model, cycle, hour)
@@ -593,7 +602,11 @@ def run(args, store=None):
         print(json.dumps(errors[-1]), flush=True)
         return True
 
-    stream = StreamingUploads(uploader, reserve, release, record, skip_image) if uploader else None
+    if packs != "off":
+        stream = PackedUploads(uploader, reserve, release, record, skip_image, singles=packs == "dual",
+                               interval=publication_interval, published_at=lambda: last_publication)
+    else:
+        stream = StreamingUploads(uploader, reserve, release, record, skip_image) if uploader else None
 
     def resolve_aliases():
         for item in list(pending_aliases):
@@ -621,7 +634,9 @@ def run(args, store=None):
         resolve_aliases()
         if kma_gate and kma_gate.poll(rows):
             publication_dirty=True
-        if not local and (publication_dirty or order_recheck) and time.monotonic() - last_publication >= publication_interval:
+        # The images of a pack on its way belong to this publication.
+        interval = publication_interval + (PACK_GRACE_SECONDS if stream and stream.sending else 0)
+        if not local and (publication_dirty or order_recheck) and time.monotonic() - last_publication >= interval:
             snapshot()
         elif r2 and r2.due():
             r2_publication.safe_publish(r2, r2.latest)
@@ -661,7 +676,7 @@ def run(args, store=None):
                 stream.enqueue(images)
             pending_aliases.extend(aliases)
             tick()
-            while stream and len(stream.waiting) + len(stream.pending) > args.workers * 24:
+            while stream and stream.backlog > args.workers * 24:
                 tick(block=True)
         except BaseException:
             save_state()
@@ -798,6 +813,8 @@ def run(args, store=None):
         if remote:
             remote.close()
         try:
+            if uploader:
+                stream.finish()
             while stream:
                 tick(block=True)
         except BudgetReached:
@@ -805,6 +822,7 @@ def run(args, store=None):
         except BaseException as exception:
             failure = failure or exception
         if uploader:
+            stream.close()
             uploader.close()
         if source_monitor:
             source_monitor.close()
@@ -856,6 +874,8 @@ def run(args, store=None):
                       "stop_reason": stop_reason,"batch_extra_seconds":batch_window.extra_seconds,"batch_late_seconds":round(batch_window.late_seconds,1),
                       **({"r2_image_writes": uploader.mirror.writes, "r2_image_failures": uploader.mirror.failures,
                           "r2_image_bytes": uploader.mirror.bytes, "r2_only": uploader.r2_only,
+                          "r2_packs": uploader.mirror.packs, "r2_packed_images": uploader.mirror.packed,
+                          "r2_pack_failures": uploader.mirror.pack_failures,
                           "drive_fallbacks": uploader.drive_fallbacks} if uploader and uploader.mirror else {}),
                       **resource_usage, "errors": errors[-40:]}))
     return int(any(row["status"] == "error" for row in errors))
