@@ -13,8 +13,10 @@ from datetime import datetime, timedelta, timezone
 import json
 import multiprocessing
 from pathlib import Path
+import re
 import tempfile
 import time
+import traceback
 
 from . import r2_keys, weathernext_charts, weathernext_cloud, weathernext_upper
 from .gcs import GcsError
@@ -170,6 +172,16 @@ def expire(storage, index, now):
             delete_fields(storage, cycle)
 
 
+def places(error):
+    """Where it was raised, in the drawing process too: file, line and function only, as the log is public."""
+    found = []
+    for one in (error, error.__cause__):
+        found += [f"{Path(frame.filename).name}:{frame.lineno} {frame.name}" for frame in traceback.extract_tb(one and one.__traceback__)[-3:]]
+    remote = getattr(error.__cause__, "tb", "")     # concurrent.futures' text of the other process's traceback
+    return found + [f"{Path(name).name}:{line} {function}" for name, line, function in
+                    re.findall(r'File "([^"]+)", line (\d+), in (\S+)', remote)[-4:]]
+
+
 def run(cloud, storage, members, statistics, terrain, commit, emit, *, now=None, pool=None, cycles=None):
     """``members``, ``statistics``: the two Google buckets; ``terrain``: a function. Returns the exit status."""
     now = now or datetime.now(timezone.utc)
@@ -204,7 +216,8 @@ def run(cloud, storage, members, statistics, terrain, commit, emit, *, now=None,
         except (Exception, SystemExit) as error:
             failed = True
             known = isinstance(error, (GcsError, ValueError, SystemExit))
-            emit({"event": "charts_failed", "cycle": cycle, "error": type(error).__name__, "detail": str(error)[:300] if known else ""})
+            emit({"event": "charts_failed", "cycle": cycle, "error": type(error).__name__,
+                  "detail": str(error)[:300] if known else "", "at": places(error)})
             if cycle in index["cycles"]:
                 put_private_json(storage, r2_keys.STATE_CHART_INDEX(MODEL), index)     # the leads drawn so far
     expire(storage, index, now)
@@ -218,6 +231,7 @@ def main(env, emit, *, work, cycle=None):
     connection = gcs.session(info, weathernext.WORKERS)
     members = gcs.Bucket(connection, weathernext_upper.BUCKET, cloud.project, cloud.scrub)
     statistics = gcs.Bucket(connection, weathernext.BUCKET, None, cloud.scrub)
+    weathernext_charts.fetch_maps()
     with ProcessPoolExecutor(WORKERS, mp_context=multiprocessing.get_context("spawn")) as pool:
         return run(cloud, r2.state_client_from_env(env), members, statistics, lambda: weathernext_charts.terrain(work),
                    env["GITHUB_SHA"], emit, pool=pool, cycles=[cycle] if cycle else None)
