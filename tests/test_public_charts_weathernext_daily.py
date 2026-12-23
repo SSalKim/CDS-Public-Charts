@@ -15,9 +15,21 @@ from public_charts.verify import upper
 
 NOW = datetime(2026, 12, 23, 20, tzinfo=timezone.utc)
 NAMES = ("temperature_850", "temperature_700", "specific_humidity_700", "geopotential_500", "wind_u_850", "wind_v_850",
-         "wind_u_250", "wind_v_250")
+         "wind_u_250", "wind_v_250", "temperature_925", "wind_u_925", "wind_v_925")
 FIELDS = weathernext_upper.pack({name: np.full((21, 29), {"t": 260., "s": .001, "g": 54000., "w": 10.}[name[0]]) for name in NAMES},
                                 np.arange(31, 41.1, .5), np.arange(121, 135.1, .5), {"lead": 6})
+
+
+def add_upper(private, cycle, leads):
+    """The surface job has stored the run: weathernext.add_upper itself is tested with that job."""
+    for lead, latitude, longitude, fields in leads:
+        assert latitude[0] <= 33 and latitude[-1] >= 38.7 and longitude[0] <= 124.5 and longitude[-1] >= 132
+        assert all(values.shape == (len(latitude), len(longitude)) for values in fields.values())
+        GUIDANCE.append((cycle, lead, sorted(fields), round(float(fields["t850"].max()), 2)))
+    return True
+
+
+GUIDANCE = []
 INDEX, USAGE = r2_keys.STATE_CHART_INDEX("weathernext"), r2_keys.STATE_CHART_USAGE("weathernext")
 
 
@@ -70,9 +82,10 @@ def draw_lead(cycle, lead, asia, korea, totals, folder, note):
 class DailyTest(unittest.TestCase):
     def setUp(self):
         self.storage, self.events, self.members = Storage(), [], Bucket()
+        GUIDANCE.clear()
         self.paid = mock.Mock(side_effect=paid)
         for target, name, value in ((weathernext_cloud, "run", self.paid), (weathernext_charts, "lead_fields", frames),
-                                    (weathernext_charts, "draw_lead", draw_lead),
+                                    (weathernext_charts, "draw_lead", draw_lead), (weathernext, "add_upper", add_upper),
                                     (weathernext, "Store", lambda bucket, cycle: SimpleNamespace(bucket=bucket, root=f"{cycle}/"))):
             patch = mock.patch.object(target, name, value)
             patch.start()
@@ -181,12 +194,36 @@ class DailyTest(unittest.TestCase):
         self.assertFalse([key for key in self.storage.puts if not key.startswith("state/")])
 
     def test_a_run_that_was_finished_before_gets_no_made_up_times(self):
-        old = {"charts": {"6": ["gph500_asia"]}, "upper": True, "complete": True}
+        old = {"charts": {"6": ["gph500_asia"]}, "upper": True, "complete": True, "guidance": True}
         self.storage.objects[INDEX] = json.dumps({"cycles": {"2026122300": old}}).encode()
         self.run_daily()
         cycles = self.storage.json(INDEX)["cycles"]
         self.assertEqual(cycles["2026122300"], old)
         self.assertIn("last_at", cycles["2026122312"])
+
+    def test_the_guidance_gets_every_chart_lead_once_the_surface_is_stored(self):
+        with mock.patch.object(weathernext, "add_upper", lambda *arguments: False):
+            self.assertEqual(self.run_daily(cycles=["2026122312"]), 0)
+        entry = lambda: self.storage.json(INDEX)["cycles"]["2026122312"]
+        self.assertEqual((entry()["complete"], entry().get("guidance"), self.names()[-1]), (True, None, "guidance_upper_waiting"))
+        self.assertTrue([key for key in self.storage.objects if key.endswith(".npz")])      # kept for the next pass
+        self.run_daily(cycles=["2026122312"])
+        self.assertTrue(entry()["guidance"])
+        self.assertEqual([lead for _, lead, *_ in GUIDANCE], daily.daily_leads())
+        self.assertEqual(GUIDANCE[0][2:], (sorted(daily.UPPER_NAMES), -13.15))
+        self.assertFalse([key for key in self.storage.objects if key.endswith(".npz")])
+        self.run_daily(cycles=["2026122312"])
+        self.assertEqual((len(GUIDANCE), self.paid.call_count), (28, 1))
+
+    def test_a_run_whose_averages_are_gone_gives_the_guidance_the_verification_levels(self):
+        self.run_daily(cycles=["2026122312"])
+        index = self.storage.json(INDEX)
+        del index["cycles"]["2026122312"]["guidance"]
+        self.storage.objects[INDEX] = json.dumps(index).encode()
+        GUIDANCE.clear()
+        self.run_daily(cycles=["2026122312"])
+        self.assertEqual([lead for _, lead, *_ in GUIDANCE], list(range(12, 241, 12)))
+        self.assertEqual(GUIDANCE[0][2:], (["t700", "t850", "u850", "v850", "z500"], -13.15))
 
     def test_a_failure_in_a_drawing_process_says_where_but_not_what(self):
         def broken(*arguments):
