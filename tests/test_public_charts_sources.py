@@ -144,12 +144,33 @@ class CanadaPathTests(unittest.TestCase):
         client.get.side_effect = get
         with patch("public_charts.sources.decode", return_value="decoded"):
             Provider("cmc", client).fetch("2026111512", 120, {"precipitation"})
-        first, mirror, second = [call.args[0] for call in client.get.call_args_list]
+        # The total comes from the same mirror: hpfx can hang for 33 s, and +171..240 h never have the 3h field.
+        first, second = [call.args[0] for call in client.get.call_args_list]
         self.assertIn("Precip-Accum3h_Sfc", first)
-        self.assertIn("Precip-Accum3h_Sfc", mirror)
-        self.assertIn("hpfx.collab.science.gc.ca", mirror)
         self.assertIn("Precip-Accum_Sfc", second)
-        self.assertTrue(all("/20261115/WXO-DD/model_gdps/15km/12/120/" in url for url in (first, second)))
+        self.assertTrue(all(url.startswith("https://dd.weather.gc.ca/20261115/WXO-DD/model_gdps/15km/12/120/")
+                            for url in (first, second)))
+
+    def test_rain_missing_on_the_first_mirror_is_read_from_the_second(self):
+        client, asked = Mock(), []
+        def get(url, *args, **kwargs):
+            asked.append(url)
+            if "dd.weather.gc.ca" in url or "Precip-Accum3h_Sfc" in url:
+                raise NotReady("HTTP 404")
+            return b"GRIB"
+        client.get.side_effect = get
+        with patch("public_charts.sources.decode", return_value="decoded"):
+            result = Provider("cmc", client).fetch("2026111512", 180, {"precipitation"})
+        self.assertEqual(result, {"precipitation": "decoded"})
+        self.assertEqual([("hpfx" in url, "Accum3h" in url) for url in asked],
+                         [(False, True), (False, False), (True, True), (True, False)])
+
+    def test_run_total_request_asks_each_mirror_once(self):
+        client = Mock()
+        client.get.side_effect = NotReady("HTTP 404")
+        with self.assertRaises(NotReady):
+            Provider("cmc", client).canada("2026111512", 177, {"precipitation"}, total_precipitation=True)
+        self.assertEqual(client.get.call_count, 2)
 
 
 class MirrorTests(unittest.TestCase):

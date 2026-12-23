@@ -729,17 +729,20 @@ class Provider:
                     variables[family]="VerticalVelocity"
                 part = f"{variables[family]}_IsbL-{int(level):04}"
             name = f"{cycle[:8]}T{cycle[8:]}Z_MSC_{model}_{part}_LatLon{resolution}_PT{hour:03}H.grib2"
-            def retrieve(filename):
-                return self._mirrors([f"{base}/{relative}{filename}" for base in CANADA_BASES],
-                                     lambda url: decode_message(self.client, url, None, cycle, hour, key))
-            try:
-                result[key] = retrieve(name)
-            except NotReady:
-                if key != "precipitation" or geml:
+            def retrieve(url):
+                try:
+                    return decode_message(self.client, url, None, cycle, hour, key)
+                except SourceDeferred:
                     raise
-                # Long GDPS leads omit the standalone 3h field but retain run totals.
-                name = name.replace("Precip-Accum3h_Sfc", "Precip-Accum_Sfc")
-                result[key] = retrieve(name)
+                except NotReady:
+                    if key != "precipitation" or geml or total_precipitation:
+                        raise
+                    # GDPS has no standalone 3h field after +168 h but keeps run totals. Ask the same
+                    # mirror for the total before the next mirror: on 12-23 hpfx hung for 33 s per file
+                    # from the hosted runners, once for every 3 h step of the +180..240 h rain chain.
+                    return decode_message(self.client, url.replace("Precip-Accum3h_Sfc", "Precip-Accum_Sfc"),
+                                          None, cycle, hour, key)
+            result[key] = self._mirrors([f"{base}/{relative}{name}" for base in CANADA_BASES], retrieve)
         return result
 
 
