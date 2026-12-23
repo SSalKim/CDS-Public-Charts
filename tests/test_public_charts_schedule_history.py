@@ -88,6 +88,46 @@ class ScheduleHistoryTests(unittest.TestCase):
         history.save()
         self.assertEqual(len(events), 3)
 
+    def test_a_save_with_nothing_new_writes_nothing(self):
+        # 12-23: the release thread saves every 10 minutes; only new times cost an R2 write.
+        store = Store()
+        writes = []
+        put = store.put
+        store.put = lambda key, body, **kwargs: (writes.append(key), put(key, body, **kwargs))
+        now = at("2026-12-22T06:00:00")
+        history = ScheduleHistory(store, wall=lambda: now, emit=lambda item: None)
+        history.note("gfs", "2026122200", 0, 360, "self", "first", "2026-12-22T03:35:00+00:00")
+        history.save()
+        history.save()
+        history.note("gfs", "2026122200", 0, 360, "self", "first", "2026-12-22T03:40:00+00:00")   # later: no news
+        history.save()
+        self.assertEqual(len(writes), 1)
+        history.note("gfs", "2026122200", 0, 360, "self", "last", "2026-12-22T05:10:00+00:00")
+        history.save()
+        self.assertEqual(len(writes), 2)
+        self.assertEqual(history.runs, {})
+
+    def test_charts_leaving_the_kma_gate_are_noted_whichever_run_uploaded_them(self):
+        # 12-23: UKMO 156-168 h never had a record: uploaded in one run, released by KMA's 144 h in another.
+        def row(model, cycle, hour, product="gph500", domain="asia", confirmed=None):
+            return {"model": model, "cycle": cycle, "hour": hour, "product": product, "domain": domain,
+                    **({"kma_confirmed_at": confirmed, "kma_reference_hour": 144} if confirmed else {})}
+        rows = [row("ukmo", "2026122212", 156), row("ukmo", "2026122212", 168),
+                row("ukmo", "2026122212", 156, product="acptot"), row("gfs", "2026122212", 0)]
+        rows = {policy.row_key(item): item for item in rows}
+        history = ScheduleHistory(Store(), emit=lambda item: None)
+        waiting = history.gate_waiting(rows.values())
+        self.assertEqual(waiting, {key for key, item in rows.items()
+                                   if item["model"] == "ukmo" and item["product"] == "gph500"})
+        for item in rows.values():
+            if item["model"] == "ukmo":
+                item.update(kma_confirmed_at="2026-12-22T19:15:00+00:00", kma_reference_hour=144)
+        self.assertEqual(history.gate_waiting(rows.values()), set())
+        moment = at("2026-12-22T19:16:00")
+        history.note_released(rows, waiting, set(rows), moment)
+        self.assertEqual(history.runs, {"ukmo/2026122212/156~168/self": {"first": moment.isoformat(),
+                                                                         "last": moment.isoformat()}})
+
     def test_release_status_feeds_kma_runs_into_the_history(self):
         store = Store()
         now = at("2026-12-21T09:00:00")

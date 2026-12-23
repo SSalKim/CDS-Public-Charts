@@ -50,7 +50,9 @@ def produce(root, store, client, hours=(0,), model="gfs", cycle=CYCLE):
             patch("public_charts_run.publish_manifest"), \
             patch("public_charts.r2.publisher_from_env", return_value=("required", publisher)), \
             patch("public_charts.r2.client_from_env", return_value=client), \
+            patch("public_charts.release_status.ReleaseStatus.start", lambda self: self), \
             patch.dict(os.environ, {"PUBLIC_CHARTS_R2_IMAGES": "only"}):
+        # ReleaseStatus.start would ask dmdw and data.kma.go.kr for real from every test run (12-23).
         status = run(args, store)
     return status, json.loads(args.manifest.read_text(encoding="utf-8"))
 
