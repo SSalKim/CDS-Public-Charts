@@ -7,13 +7,16 @@
    GET /weathernext/index.json      {"cycles": {"2026122300": {"grid": true}, ...}}
    GET /weathernext/{cycle}.json    station pack       (state/verify/weathernext/{cycle}.json.gz)
    GET /weathernext/{cycle}.bin     Korea-box grid, Range allowed (state/meteogram/weathernext/{cycle}.bin)
-   GET /weathernext/charts/index.json                   {"cycles": {"2026122300": {"6": ["gph500_asia", ...], ...}}}
+   GET /weathernext/charts/index.json                   {"cycles": {"2026122300": {"6": ["gph500_asia", ...], ...}},
+                                                         "times": {"2026122300": {"first": ISO time, "last": ISO time}}}
+        times: when the list first had charts of the run, and when it had them all (absent while drawing,
+        and for runs drawn before 12-24)
    GET /weathernext/charts/{cycle}/{lead}_{chart}.webp  (state/charts/weathernext/{cycle}/{lead}_{chart}.webp)
    GET /login?back=URL              Access asks for the sign-in, then this returns to the viewer
 
    Bindings: PRIVATE (R2, the private bucket). Variables: ACCESS_TEAM (https://NAME.cloudflareaccess.com),
    ACCESS_AUD (the application's audience tag). Read only: nothing here writes or lists anything else. */
-const VERSION = '20261223-private-v3';
+const VERSION = '20261224-private-v4';
 const VIEWERS = ['https://cds3.uzo1o1.party'];
 const PACKS = 'state/verify/weathernext/';
 const GRIDS = 'state/meteogram/weathernext/';
@@ -107,8 +110,10 @@ export default {
     if (url.pathname === '/weathernext/charts/index.json') {
       const object = await env.PRIVATE.get(`${CHARTS}index.json`);
       const { cycles } = object ? await object.json() : { cycles: {} };
-      return answer(200, { version: VERSION, cycles: Object.fromEntries(Object.entries(cycles)
-        .filter(([, entry]) => Object.keys(entry.charts).length).map(([cycle, entry]) => [cycle, entry.charts])) });
+      const drawn = Object.entries(cycles).filter(([, entry]) => Object.keys(entry.charts).length);
+      return answer(200, { version: VERSION, cycles: Object.fromEntries(drawn.map(([cycle, entry]) => [cycle, entry.charts])),
+        times: Object.fromEntries(drawn.filter(([, entry]) => entry.first_at)
+          .map(([cycle, entry]) => [cycle, { first: entry.first_at, last: entry.last_at }])) });
     }
     const chart = CHART.exec(url.pathname);
     if (chart) {

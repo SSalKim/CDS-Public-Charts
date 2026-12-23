@@ -1,7 +1,8 @@
 import json
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+import itertools
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -154,6 +155,38 @@ class DailyTest(unittest.TestCase):
         self.assertEqual(self.run_daily(cycles=["2026122312"]), 0)
         self.assertEqual(self.paid.call_count, 1)
         self.assertEqual(self.storage.puts.count("state/charts/weathernext/2026122312/006_gph500_asia.webp"), 1)
+
+    def test_the_index_keeps_when_a_run_was_first_and_fully_listed(self):
+        start = datetime(2026, 12, 23, 20, 5, tzinfo=timezone.utc)
+        minutes = itertools.count()
+        wall = lambda: start + timedelta(minutes=next(minutes))
+        def broken(cycle, lead, *rest):
+            if lead == 36:
+                raise RuntimeError("stop")
+            return draw_lead(cycle, lead, *rest)
+        with mock.patch.object(weathernext_charts, "draw_lead", broken):
+            self.run_daily(cycles=["2026122312"], wall=wall)
+        entry = self.storage.json(INDEX)["cycles"]["2026122312"]
+        self.assertEqual((entry["first_at"], entry.get("last_at")), ("2026-12-23T20:05:00+00:00", None))
+        with mock.patch.object(daily, "INDEX_SECONDS", 0):      # the index is written after every lead
+            self.run_daily(cycles=["2026122312"], wall=wall)
+        entry = self.storage.json(INDEX)["cycles"]["2026122312"]
+        self.assertEqual((entry["first_at"], entry["last_at"]), ("2026-12-23T20:05:00+00:00", "2026-12-23T20:29:00+00:00"))
+        stored = self.storage.objects[INDEX]
+        self.run_daily(cycles=["2026122312"], wall=wall)        # a finished run is left alone
+        self.assertEqual(self.storage.objects[INDEX], stored)
+
+    def test_the_times_stay_in_the_private_bucket(self):
+        self.run_daily(cycles=["2026122312"])
+        self.assertFalse([key for key in self.storage.puts if not key.startswith("state/")])
+
+    def test_a_run_that_was_finished_before_gets_no_made_up_times(self):
+        old = {"charts": {"6": ["gph500_asia"]}, "upper": True, "complete": True}
+        self.storage.objects[INDEX] = json.dumps({"cycles": {"2026122300": old}}).encode()
+        self.run_daily()
+        cycles = self.storage.json(INDEX)["cycles"]
+        self.assertEqual(cycles["2026122300"], old)
+        self.assertIn("last_at", cycles["2026122312"])
 
     def test_a_failure_in_a_drawing_process_says_where_but_not_what(self):
         def broken(*arguments):

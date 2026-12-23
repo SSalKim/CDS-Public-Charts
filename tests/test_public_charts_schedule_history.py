@@ -128,6 +128,73 @@ class ScheduleHistoryTests(unittest.TestCase):
         self.assertEqual(history.runs, {"ukmo/2026122212/156~168/self": {"first": moment.isoformat(),
                                                                          "last": moment.isoformat()}})
 
+    def test_ecmwf_fine_korea_charts_have_their_own_stream_in_every_cycle(self):
+        # 12-24: the viewer's 0.1 deg Korea row looks up ecmwf01|06|000~144|self and ecmwf01|00|000~360|self.
+        store = Store()
+        now = at("2026-12-24T12:00:00")
+        history = ScheduleHistory(store, wall=lambda: now, emit=lambda item: None)
+        for model, cycle, last, first_at, last_at in (
+                ("ecmwf", "2026122300", 360, "2026-12-23T05:48:10", "2026-12-23T07:37:00"),
+                ("ecmwf01", "2026122306", 144, "2026-12-23T14:29:05", "2026-12-23T14:33:20"),
+                ("ecmwf", "2026122312", 360, "2026-12-23T18:06:00", "2026-12-23T19:36:00"),
+                ("ecmwf01", "2026122318", 144, "2026-12-24T02:29:30", "2026-12-24T02:33:00")):
+            history.note_published(model, cycle, 0, "gph500", "hkor", at(first_at))
+            history.note_published(model, cycle, 84, "gph500", "hkor", at(last_at))
+            history.note_published(model, cycle, last, "gph700", "hkor", at(first_at))
+            history.note_published(model, cycle, last, "gph500", "hkor", at(last_at))
+        history.save()
+        self.assertEqual(json.loads(store.objects[KEY])["windows"], {
+            "ecmwf01|00|000~360|self": {"start": "05:50", "end": "07:40", "samples": 1},
+            "ecmwf01|06|000~144|self": {"start": "14:30", "end": "14:35", "samples": 1},
+            "ecmwf01|12|000~360|self": {"start": "18:10", "end": "19:40", "samples": 1},
+            "ecmwf01|18|000~144|self": {"start": "02:30", "end": "02:35", "samples": 1}})
+
+    def test_other_korea_charts_have_no_stream_and_the_asia_streams_stay(self):
+        history = ScheduleHistory(Store(), emit=lambda item: None)
+        moment = at("2026-12-23T12:30:00")
+        for model, cycle, hour in (("ecmwf", "2026122306", 0), ("ecmwf", "2026122306", 144), ("gfs", "2026122300", 0),
+                                   ("ukmo", "2026122306", 0), ("ukmo", "2026122300", 168)):
+            history.note_published(model, cycle, hour, "gph500", "hkor", moment)
+        self.assertEqual(history.runs, {})
+        history.note_published("ecmwf", "2026122306", 144, "gph500", "asia", moment)
+        history.note_published("ecmwf", "2026122300", 252, "gph500", "asia", moment)
+        self.assertEqual(history.runs, {"ecmwf/2026122306/000~144/self": {"last": moment.isoformat()},
+                                        "ecmwf/2026122300/252~360/self": {"first": moment.isoformat()}})
+
+    def test_the_last_fine_korea_lead_counts_from_when_it_leaves_the_kma_gate(self):
+        rows = [{"model": "ecmwf", "cycle": "2026122300", "hour": hour, "product": "gph500", "domain": domain}
+                for hour, domain in ((0, "hkor"), (240, "hkor"), (252, "asia"), (252, "hkor"), (360, "asia"), (360, "hkor"))]
+        rows = {policy.row_key(row): row for row in rows}
+        waiting = ScheduleHistory.gate_waiting(rows.values())
+        self.assertEqual(waiting, {key for key, row in rows.items() if row["hour"] > 240})
+        for row in rows.values():
+            if row["hour"] > 240:
+                row.update(kma_confirmed_at="2026-12-23T06:58:09+00:00", kma_reference_hour=240)
+        self.assertEqual(ScheduleHistory.gate_waiting(rows.values()), set())
+        history = ScheduleHistory(Store(), emit=lambda item: None)
+        moment = at("2026-12-23T06:59:00")
+        history.note_released(rows, waiting, set(rows), moment)
+        self.assertEqual(history.runs, {
+            "ecmwf/2026122300/252~360/self": {"first": moment.isoformat(), "last": moment.isoformat()},
+            "ecmwf01/2026122300/000~360/self": {"last": moment.isoformat()}})
+
+    def test_the_fine_korea_streams_add_at_most_two_writes_per_cycle(self):
+        # Saves come every 10 minutes; only a new first or last time is written.
+        store, writes = Store(), []
+        put = store.put
+        store.put = lambda key, body, **kwargs: (writes.append(key), put(key, body, **kwargs))
+        now = [at("2026-12-23T14:20:00")]
+        history = ScheduleHistory(store, wall=lambda: now[0], emit=lambda item: None)
+        history.note("ecmwf", "2026122306", 0, 144, "self", "first", now[0])
+        history.save()
+        for hour in policy.hours("ecmwf01", "2026122306"):
+            now[0] += timedelta(minutes=10)
+            for product in ("gph500", "gph700", "surfce"):
+                history.note_published("ecmwf01", "2026122306", hour, product, "hkor", now[0])
+            history.save()
+        fresh = 1 + 2     # the 06Z note above, the first lead, the last lead
+        self.assertEqual(len(writes), fresh)
+
     def test_release_status_feeds_kma_runs_into_the_history(self):
         store = Store()
         now = at("2026-12-21T09:00:00")
