@@ -111,6 +111,8 @@ def pack_bundle(lease, target, staged):
         for name in ("created_at", "observed_at", "source_last_modified_at"):
             if item.get(name):
                 record[name] = item[name]
+        if item.get("coarse"):
+            record["coarse"] = True
         if item["alias_of"]:
             if policy.key(*identity(target), *item["alias_of"]) not in allowed:
                 raise ValueError("Unexpected helper alias")
@@ -151,6 +153,8 @@ def import_bundle(message, files, lease, work):
                 if datetime.fromisoformat(item[name]).tzinfo is None:
                     raise ValueError("Helper timing requires a timezone")
                 record[name] = item[name]
+        if item.get("coarse") is True:
+            record["coarse"] = True
         if record["alias_of"]:
             if policy.key(*identity(target), *record["alias_of"]) not in allowed:
                 raise ValueError("Unexpected helper alias")

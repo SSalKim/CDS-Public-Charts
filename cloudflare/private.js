@@ -11,17 +11,19 @@
                                                          "times": {"2026122300": {"first": ISO time, "last": ISO time}}}
         times: when the list first had charts of the run, and when it had them all (absent while drawing,
         and for runs drawn before 12-24)
-   GET /weathernext/charts/{cycle}/{lead}_{chart}.webp  (state/charts/weathernext/{cycle}/{lead}_{chart}.webp)
+        from cycle 2026122406 the list holds whole file names: "wn3_asia_gph500_s006_2026122412_0123456789abcdef"
+   GET /weathernext/charts/{cycle}/{name}.webp          (state/charts/weathernext/{cycle}/{name}.webp)
+        name: as in the list, or {lead}_{chart} for earlier cycles
    GET /login?back=URL              Access asks for the sign-in, then this returns to the viewer
 
    Bindings: PRIVATE (R2, the private bucket). Variables: ACCESS_TEAM (https://NAME.cloudflareaccess.com),
    ACCESS_AUD (the application's audience tag). Read only: nothing here writes or lists anything else. */
-const VERSION = '20261224-private-v4';
+const VERSION = '20261224-private-v5';
 const VIEWERS = ['https://cds3.uzo1o1.party'];
 const PACKS = 'state/verify/weathernext/';
 const GRIDS = 'state/meteogram/weathernext/';
 const CHARTS = 'state/charts/weathernext/';
-const CHART = /^\/weathernext\/charts\/(\d{10}\/\d{3}_[a-z0-9]+_(?:asia|hkor)\.webp)$/;
+const CHART = /^\/weathernext\/charts\/(\d{10}\/(?:\d{3}_[a-z0-9]+_(?:asia|hkor)|wn3_(?:asia|hkor)_[a-z0-9]+_s\d{3}_\d{10}_[a-f0-9]{16})\.webp)$/;
 const OBJECT = /^\/weathernext\/(\d{10})\.(json|bin)$/;
 const KEYS_TTL_MS = 3600e3;
 let keys = { at: 0, team: '', list: [] };

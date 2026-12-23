@@ -287,6 +287,8 @@ class RegistryTests(unittest.TestCase):
         "state/verify/upper/weathernext/2026122200.bin.gz": r2_keys.STATE_GUEST_UPPER("weathernext", "2026122200"),
         "state/meteogram/weathernext/2026122200.bin": r2_keys.STATE_GUEST_GRID("weathernext", "2026122200"),
         "state/charts/weathernext/2026122212/006_gph500_asia.webp": r2_keys.STATE_CHART_IMAGE("weathernext", "2026122212", "006_gph500_asia"),
+        "state/charts/weathernext/2026122412/wn3_asia_gph500_s006_2026122412_0123456789abcdef.webp":
+            r2_keys.STATE_CHART_IMAGE("weathernext", "2026122412", "wn3_asia_gph500_s006_2026122412_0123456789abcdef"),
         "state/charts/weathernext/index.json": r2_keys.STATE_CHART_INDEX("weathernext"),
         "state/charts/weathernext/usage.json": r2_keys.STATE_CHART_USAGE("weathernext"),
         "state/charts/weathernext/2026122212/error07.txt": r2_keys.STATE_CHART_ERROR("weathernext", "2026122212", "07"),

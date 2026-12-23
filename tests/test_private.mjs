@@ -31,6 +31,7 @@ const files = {
   "state/charts/weathernext/index.json": Buffer.from(JSON.stringify({ cycles: {
     2026122300: { charts: { 6: ["gph500_asia"] }, upper: true }, 2026122312: { charts: {} } } })),
   "state/charts/weathernext/2026122300/006_gph500_asia.webp": Buffer.from("image"),
+  "state/charts/weathernext/2026122412/wn3_asia_gph500_s006_2026122412_0123456789abcdef.webp": Buffer.from("named"),
   "state/charts/weathernext/2026122300/f006.npz": Buffer.from("fields"),
   "state/charts/weathernext/usage.json": Buffer.from("{}"),
   "state/state.json.gz": gzipSync("{}"),
@@ -79,6 +80,8 @@ test("a signed-in viewer reads the charts and which there are", async () => {
   assert.deepEqual([await chart.text(), chart.headers.get("Content-Type"), chart.headers.get("Cache-Control")],
     ["image", "image/webp", "private, max-age=86400"]);
   assert.equal(chart.headers.get("Access-Control-Allow-Origin"), VIEWER);
+  const named = await ask("/weathernext/charts/2026122412/wn3_asia_gph500_s006_2026122412_0123456789abcdef.webp");
+  assert.deepEqual([named.status, await named.text()], [200, "named"]);
   const none = await ask("/weathernext/charts/index.json", { settings: { ...env, PRIVATE: { get: async () => null } } });
   assert.deepEqual((await none.json()).cycles, {});
 });

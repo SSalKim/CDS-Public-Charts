@@ -309,6 +309,7 @@ def produce_lead(model, cycle, hour, root, existing, publish, *, force=False, ch
             raise NotReady("ECMWF Korea charts need the APIHUB cycle")
     interval = accumulation_hours(model, hour) or 0
     timings = {"plot_seconds": 0., "encode_seconds": 0.}
+    drawn_title = None   # of the last map, which emit stores next
 
     def done(product, domain):
         if korea_only and domain == "asia":
@@ -323,20 +324,26 @@ def produce_lead(model, cycle, hour, root, existing, publish, *, force=False, ch
             started = time.monotonic()
             encode(frame, path, palette=policy.palette_enabled(cycle), cycle=cycle)
             timings["encode_seconds"] += time.monotonic() - started
-        publish(product, domain, path if frame is not None else None, alias_of=alias_of)
+        # A Korea map that fell back to the 0.25 deg fields must not be named as a 0.1 deg one.
+        coarse = (frame is not None and policy.image_prefix(model, cycle, domain) == "ecmw1"
+                  and drawn_title == policy.ECMWF_GRID_TITLE.format(grid="0.25"))
+        publish(product, domain, path if frame is not None else None, alias_of=alias_of,
+                **({"coarse": True} if coarse else {}))
         completed.add(policy.key(model, cycle, hour, product, domain))
         if path.exists():
             path.unlink()
 
     def draw(arrays, product, domain, *, accumulation=None, pressure_only=False, panel=False):
+        nonlocal drawn_title
         started = time.monotonic()
         arrays = display_fields(arrays, cycle, domain, model_id=model)
+        drawn_title = policy.chart_title(model, cycle, arrays["latitude"])
         # GFS snow is always a phase diagnostic; ECMWF/AIFS only when sf was not disseminated.
         diagnostic_snow = model == "gfs" or bool(np.any(arrays.get("snowfall_diagnostic", 0)))
         if progress:
             progress("product_started", {"product": product, "domain": domain})
         frame = render(arrays, cycle, hour, product, domain, None, accumulation,
-                      model_name=policy.chart_title(model, cycle, arrays["latitude"]), precipitation_hours=interval,
+                      model_name=drawn_title, precipitation_hours=interval,
                       precipitation_field="precipitation", source_note=MODELS[model]["attribution"],
                       pressure_only=pressure_only, upper_level_override=200 if product == "gph200" else None,
                       physical_barb_spacing=True, profile=PUBLIC_PROFILE, model_id=model,

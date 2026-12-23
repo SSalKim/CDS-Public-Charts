@@ -51,8 +51,9 @@ EXTRA_FIELDS = ("kma_confirmed_at", "kma_reference_hour", "r2", "pack")
 # Every model of policy.RETENTION, so a new one can be stored from its first image.
 MODELS = "|".join(map(re.escape, policy.RETENTION))
 RUN_PATTERN = re.compile(rf"({MODELS})/\d{{10}}\Z")
-# charts/{model}/{cycle}/{model}_{domain}_{product}_s{HHH}_{cycle}_{digest}.webp, immutable.
-IMAGE_NAME = re.compile(rf"({MODELS})_(asia|hkor)_([a-z0-9]+)_s(\d{{3}})_(\d{{10}})_([a-f0-9]{{16}})\.webp\Z")
+# charts/{model}/{cycle}/{prefix}_{domain}_{product}_s{HHH}_{cycle}_{digest}.webp, immutable. The prefix is the
+# model, or the grid of an ECMWF chart (policy.image_prefix).
+IMAGE_NAME = re.compile(rf"({MODELS}|{'|'.join(policy.ECMWF_IMAGE_PREFIXES)})_(asia|hkor)_([a-z0-9]+)_s(\d{{3}})_(\d{{10}})_([a-f0-9]{{16}})\.webp\Z")
 KEY_PATTERN = r2_keys.PATTERN   # object names are declared in r2_keys.py
 IMAGE_MODES = ("off", "dual", "only")
 # Image packs: "dual" stores every image on its own and in a pack, "only" in a pack alone.
@@ -296,8 +297,8 @@ def is_r2_row(row):
     return str(row.get("file_id", "")).startswith(R2_ID_PREFIX)
 
 
-def image_name(model, cycle, hour, product, domain, sha256):
-    name = f"{model}_{domain}_{product}_s{int(hour):03}_{cycle}_{sha256[:16]}.webp"
+def image_name(model, cycle, hour, product, domain, sha256, *, coarse=False):
+    name = f"{policy.image_prefix(model, cycle, domain, coarse=coarse)}_{domain}_{product}_s{int(hour):03}_{cycle}_{sha256[:16]}.webp"
     if not IMAGE_NAME.fullmatch(name) or not re.fullmatch(r"[a-f0-9]{64}", sha256 or ""):
         raise ValueError("Invalid chart image identity")
     return name
@@ -335,14 +336,14 @@ class ImageMirror:
             self.local.client = self.client_factory()
         return self.local.client
 
-    def mirror(self, path, chart_key, sha256, *, only=False):
+    def mirror(self, path, chart_key, sha256, *, only=False, coarse=False):
         """The R2 name, or ``None`` after a failure; with ``only`` a failure raises ImageNotStored."""
         match = policy.KEY_PATTERN.fullmatch(chart_key or "")
         try:
             if not match:
                 raise ValueError("Invalid chart identity")
             model, cycle, hour, product, domain = match.groups()
-            name = image_name(model, cycle, hour, product, domain, sha256)
+            name = image_name(model, cycle, hour, product, domain, sha256, coarse=coarse)
             with open(path, "rb") as handle:
                 body = handle.read()
             if hashlib.sha256(body).hexdigest() != sha256:
@@ -388,7 +389,8 @@ class ImageMirror:
                     if not match:
                         raise ValueError("Invalid chart identity")
                     model, cycle, hour, product, domain = match.groups()
-                    info = {"file_id": r2_file_id(image_name(model, cycle, hour, product, domain, sha256)),
+                    name = image_name(model, cycle, hour, product, domain, sha256, coarse=bool(item.get("coarse")))
+                    info = {"file_id": r2_file_id(name),
                             "size": len(image), "sha256": sha256, "key": item["key"], "storage_account": R2_ACCOUNT}
                 elif info["sha256"] != sha256:
                     raise ValueError("Chart image changed after its own upload")
@@ -544,7 +546,7 @@ def split_manifest(manifest):
         if stored is not None:
             name = IMAGE_NAME.fullmatch(str(stored))
             # Aliases reuse another product's image, but always within the same model and cycle.
-            if not name or (name.group(1), name.group(5)) != (row["model"], row["cycle"]):
+            if not name or name.group(5) != row["cycle"] or row["model"] not in policy.ECMWF_IMAGE_PREFIXES.get(name.group(1), (name.group(1),)):
                 raise ValueError("Manifest row has an invalid R2 image name")
         packed_at = pack_address(pack)[0] if pack is not None else None
         if is_r2_row(row) and (stored is None or row["file_id"] != r2_file_id(stored)

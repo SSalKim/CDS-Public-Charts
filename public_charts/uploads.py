@@ -37,7 +37,8 @@ class UploadPool:
         if self.r2_only and self.mirror is not None:
             from . import r2, policy
             sha256, size = _hash_file(item["path"])
-            name = self.mirror.mirror(item["path"], item["key"], sha256, only=getattr(self.store, "detached", False))
+            name = self.mirror.mirror(item["path"], item["key"], sha256, only=getattr(self.store, "detached", False),
+                                      coarse=bool(item.get("coarse")))
             if name:
                 model, cycle = policy.KEY_PATTERN.fullmatch(item["key"]).groups()[:2]
                 return {"file_id": r2.r2_file_id(name), "url": r2.public_url(model, cycle, name), "size": size,
@@ -46,7 +47,7 @@ class UploadPool:
             return self._drive(item)
         info = self._drive(item)
         if self.mirror is not None:
-            name = self.mirror.mirror(item["path"], item["key"], info["sha256"])
+            name = self.mirror.mirror(item["path"], item["key"], info["sha256"], coarse=bool(item.get("coarse")))
             if name:
                 info = {**info, "r2": name}
         return info
