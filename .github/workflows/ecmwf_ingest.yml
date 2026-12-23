@@ -13,8 +13,9 @@ on:
         default: '55'
 permissions:
   contents: read
-  # ecmwf_ingest.successor_queued: a run stuck on connection failures leaves only if another is queued.
-  actions: read
+  # ecmwf_ingest.successor_queued / start_successor: a run stuck on connection failures leaves only if
+  # another is queued, and queues one itself when there is none.
+  actions: write
 concurrency:
   # One ingest at a time; the Worker keeps one more waiting behind the running one.
   group: cds-ecmwf-ingest

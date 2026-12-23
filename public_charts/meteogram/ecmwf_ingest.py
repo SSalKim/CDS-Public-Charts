@@ -32,6 +32,12 @@ When APIHUB itself is down every runner fails, so each run that leaves records i
 done.json (``handovers``) and the next waits twice as long before leaving (3, 6, 12, then 24 min), until
 a lead is staged again. A run leaves only when another ingest run is queued to take over
 (``successor_queued``, GitHub API); without one it keeps trying.
+
+Blocked runners (12-24): on 12-23 12Z three runners in a row never connected while another job, on another
+runner, and the user's PC did; the doubled wait and a missing queued run held the cycle for 20 min, and the
+next runner fetched +123h at once. So a run that has had no HTTP answer at all leaves after
+``BLOCKED_RUNNER_SECONDS``, for the first ``QUICK_HANDOVERS`` in a row (the doubling starts after those, for
+a real outage), and a run without a successor starts one itself (``start_successor``).
 """
 from datetime import datetime, timedelta, timezone
 import json
@@ -51,7 +57,9 @@ BACKOFF_SECONDS = (60.0, 120.0, 300.0)   # after a deferred answer (quota 403, 5
 HEARTBEAT_SECONDS = 120.0
 NETWORK_RETRY_SECONDS = 15.0    # after a connect/read timeout or a dropped connection (not quota, not 5xx)
 NETWORK_STUCK_SECONDS = 180.0   # connection failures this long once the cycle publishes end the run
-NETWORK_STUCK_MAX_SECONDS = 1440.0   # ... doubled after each run that left the same cycle, up to this
+NETWORK_STUCK_MAX_SECONDS = 1440.0   # ... doubled after each run past QUICK_HANDOVERS, up to this
+BLOCKED_RUNNER_SECONDS = 60.0   # the same limit for a run that never had an HTTP answer
+QUICK_HANDOVERS = 5             # runs in a row that may leave the same cycle before the wait doubles
 FIRST_FILE_HOURS = 5.75         # h0 is out by then (05:47 UTC for 00Z on 12-21 and 12-22)
 HOST = "apihub-pub.kma.go.kr"
 LEAD_ATTEMPTS = 3
@@ -99,6 +107,30 @@ def successor_queued(env=None):
         return None
 
 
+def start_successor(env=None):
+    """Queue another ingest run (needs ``actions: write``); True when GitHub accepted it."""
+    env = os.environ if env is None else env
+    token, repo = env.get("GITHUB_TOKEN"), env.get("GITHUB_REPOSITORY")
+    if not token or not repo or env.get("DRY_RUN") == "true":
+        return False
+    import requests
+    try:
+        response = requests.post(f"https://api.github.com/repos/{repo}/actions/workflows/ecmwf_ingest.yml/dispatches",
+                                 json={"ref": "main", "inputs": {"dry_run": "false"}}, timeout=(5, 10),
+                                 headers={"Authorization": f"Bearer {token}",
+                                          "Accept": "application/vnd.github+json"})
+        return response.status_code in (200, 204)
+    except requests.RequestException:
+        return False
+
+
+def stuck_limit(handed, connected):
+    """Seconds of connection failures after which a run leaves; ``handed``: runs that left before it."""
+    if handed < QUICK_HANDOVERS:
+        return NETWORK_STUCK_SECONDS if connected else BLOCKED_RUNNER_SECONDS
+    return min(NETWORK_STUCK_SECONDS * 2 ** (handed - QUICK_HANDOVERS), NETWORK_STUCK_MAX_SECONDS)
+
+
 def network_failure(reason):
     """True for a request that got no HTTP answer at all (``kma_ecmwf_<requests exception>``)."""
     reason = str(reason)
@@ -124,10 +156,11 @@ def addresses(host=HOST):
 
 class Ingest:
     def __init__(self, storage, files, *, now=lambda: datetime.now(timezone.utc), sleep=time.sleep,
-                 clock=time.monotonic, emit=print, upper_leads=(), successor=None):
+                 clock=time.monotonic, emit=print, upper_leads=(), successor=None, start=None):
         self.storage, self.files, self.now, self.sleep, self.clock = storage, files, now, sleep, clock
         # successor(): True when another ingest run is queued to take over (None: unknown).
         self.successor = successor or successor_queued
+        self.start = start or start_successor   # queues one when there is none
         self.emit, self.upper_leads = emit, set(upper_leads)
         self.state = {}      # cycle -> {"leads": set, "failed": set}
         self.attempts = {}
@@ -135,6 +168,7 @@ class Ingest:
         self.last_beat = {}
         self.delay, self.deferrals = POLL_SECONDS, 0
         self.network_since = None   # clock() of the first connection failure in a row
+        self.connected = False      # APIHUB has answered this run at least once
         self.stuck = False
         self.progress = {}          # cycle -> datetime of the last staged lead
         self.summary = {"staged": 0, "failed": 0, "cycles": [], "nhem": 0}
@@ -277,9 +311,11 @@ class Ingest:
                     event.update(failing_seconds=round(failing), addresses=addresses())
                     publishing = record["leads"] or self.now() - parse(cycle) >= timedelta(hours=FIRST_FILE_HOURS)
                     handed = int(record.get("handovers", {}).get("count", 0))
-                    limit = min(NETWORK_STUCK_SECONDS * 2 ** handed, NETWORK_STUCK_MAX_SECONDS)
+                    limit = stuck_limit(handed, self.connected)
                     if publishing and failing >= limit:
                         queued = self.successor()
+                        if queued is False and self.start():
+                            queued = "started"
                         if queued is False:
                             # Nobody would take over: keep trying here (the Worker queues one within 10 min).
                             self.emit({**event, "event": "ecmwf_ingest_network_stuck_staying", "limit_seconds": limit})
@@ -292,6 +328,7 @@ class Ingest:
                             return False
                 else:
                     # HTTP 403/429/5xx: wait longer each time, so a spent quota costs a few tiny requests.
+                    self.connected = True
                     self.network_since = None
                     self.delay = BACKOFF_SECONDS[min(self.deferrals, len(BACKOFF_SECONDS) - 1)]
                     self.deferrals += 1
@@ -301,6 +338,7 @@ class Ingest:
                 self.emit({**event, "wait_seconds": self.delay})
                 return False
             except base.NotReady:
+                self.connected = True
                 self.network_since = None
                 self.delay, self.deferrals = POLL_SECONDS, 0
                 if self.now() - parse(cycle) > timedelta(hours=GIVE_UP_HOURS):
@@ -321,6 +359,7 @@ class Ingest:
                     self.delay = TRUNCATED_RETRY_SECONDS
                     return False
                 continue
+            self.connected = True
             record["leads"].add(lead)
             record["handovers"] = {}    # connected again: the next stuck run waits the shortest time
             self.progress[cycle] = self.now()
