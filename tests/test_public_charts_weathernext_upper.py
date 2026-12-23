@@ -9,6 +9,8 @@ import numpy as np
 import zstandard
 
 from public_charts import producer, sources, weathernext_cloud as cloud, weathernext_upper as upper
+from public_charts.meteogram.grid import BOX
+from public_charts.meteogram.sources import UPPER_KEYS
 from public_charts.r2 import R2Client
 
 ROOT = "run/predictions.zarr/"
@@ -44,6 +46,19 @@ class UpperMeanTest(unittest.TestCase):
         members = [upper.theta_e(850, 270 + .1 * m, .004 + 1e-5 * m) for m in (0, 2)]
         self.assertAlmostEqual(float(totals["theta_e_850"][0, 0]) / 2, float(np.mean(members)), places=4)
         self.assertAlmostEqual(float(totals["wind_speed_300"][5, 5]) / 2, (5 + np.hypot(3.2, -3.8)) / 2, places=5)
+
+    def test_a_lead_without_charts_reads_the_guidance_fields_only(self):
+        source = FakeSource()
+        totals, _, _ = upper.member_sums("project", ROOT, "2026120700", 102, [0, 2], source=source)
+        self.assertEqual(set(totals), set(UPPER_KEYS))
+        self.assertEqual(len(source.names), 2 * 8)
+        self.assertIn(ROOT + "temperature/c/2/16/10/0/0", source.names)
+        _, _, latitude, longitude = upper.area(102)
+        self.assertEqual(totals["temperature_850"].shape, (len(latitude), len(longitude)))
+        self.assertTrue(latitude[0] < BOX["south"] and latitude[-1] > BOX["north"])
+        self.assertTrue(longitude[0] < BOX["west"] and longitude[-1] > BOX["east"])
+        self.assertAlmostEqual(totals["temperature_850"].mean() / 2, 270.1, places=4)
+        self.assertEqual([lead for lead in range(6, 361, 6) if upper.charted(lead)], cloud.chart_leads())
 
     def test_area_covers_the_map(self):
         rows, columns, latitude, longitude = upper.area()
@@ -167,7 +182,7 @@ class CloudRunTest(unittest.TestCase):
 
     def test_all_leads_fit_one_variable(self):
         targets = [[lead, self.storage.signed_put(f"state/charts/weathernext/2026120712/f{lead:03}.npz", 3600)]
-                   for lead in cloud.chart_leads()]
+                   for lead in range(6, 361, 6)]
         self.assertLess(len(json.dumps(targets)), 32000)        # Cloud Run's limit for a variable
 
     def test_failure_stops_and_tells_why(self):

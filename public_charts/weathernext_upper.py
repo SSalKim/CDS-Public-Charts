@@ -33,6 +33,11 @@ SOUTH, NORTH, WEST, EAST = -5, 85, 20, 220      # sources.BOUNDS: what the Asia 
 FIELDS = {"geopotential": (1000, 925, 850, 700, 500, 300), "temperature": (925, 850, 700, 500, 300),
           "u_component_of_wind": (925, 850, 700, 500, 300), "v_component_of_wind": (925, 850, 700, 500, 300),
           "specific_humidity": (1000, 925, 850, 700, 600, 500, 400, 300)}
+# What the weekly guidance draws (meteogram.sources.UPPER_KEYS), at the leads without charts: the model is 6-hourly to its
+# end, the charts are 12-hourly from +96 h (12-24, user). A quarter of a chart lead's objects, cut to Korea.
+GUIDANCE_FIELDS = {"geopotential": (500,), "temperature": (925, 850, 700),
+                   "u_component_of_wind": (925, 850), "v_component_of_wind": (925, 850)}
+GUIDANCE_AREA = (32, 39.5, 123.5, 133)          # south, north, west, east: around meteogram.grid.BOX
 SONDE_FIELDS = {"u_component_of_wind": (250,), "v_component_of_wind": (250,)}    # verification only, every 12 h
 NAMES = {"geopotential": "geopotential", "temperature": "temperature", "u_component_of_wind": "wind_u",
          "v_component_of_wind": "wind_v", "specific_humidity": "specific_humidity"}
@@ -68,8 +73,15 @@ def top_level(cycle):
     return 200 if 5 <= int(cycle[4:6]) <= 10 else 300
 
 
+def charted(lead):
+    """The lead has charts (weathernext_cloud.chart_leads), else it is for the weekly guidance only."""
+    return lead <= 96 or lead % 12 == 0
+
+
 def wanted(cycle, lead):
     """[(field, level)] read for a lead."""
+    if not charted(lead):
+        return [(name, level) for name, levels in GUIDANCE_FIELDS.items() for level in levels]
     top = top_level(cycle)
     return [(name, top if level == 300 and name != "specific_humidity" else level) for name, levels in FIELDS.items()
             for level in (*levels, *(SONDE_FIELDS.get(name, ()) if lead % 12 == 0 else ()))]
@@ -126,11 +138,12 @@ def check_layout(meta):
             raise ValueError(f"unexpected layout of {name}")
 
 
-def area():
-    """(rows, columns, latitude, longitude) of the map area on the 0.25 deg grid; rows run south to north."""
+def area(lead=0):
+    """(rows, columns, latitude, longitude) of what leaves Google on the 0.25 deg grid; rows run south to north."""
+    south, north, west, east = (SOUTH, NORTH, WEST, EAST) if charted(lead) else GUIDANCE_AREA
     latitude, longitude = np.arange(721) * .25 - 90, np.arange(1440) * .25
-    rows = slice(int((SOUTH + 90) * 4), int((NORTH + 90) * 4) + 1)
-    columns = slice(int(WEST * 4), int(EAST * 4) + 1)
+    rows = slice(int((south + 90) * 4), int((north + 90) * 4) + 1)
+    columns = slice(int(west * 4), int(east * 4) + 1)
     return rows, columns, latitude[rows], longitude[columns]
 
 
@@ -138,7 +151,7 @@ def member_sums(project, root, cycle, lead, members, threads=THREADS, source=Non
     """({name: sum over the members}, bytes read, CPU seconds). One process works through its share of the members."""
     before = time.process_time()
     source = source or Source(project)
-    rows, columns, *_ = area()
+    rows, columns, *_ = area(lead)
     keys = wanted(cycle, lead)
     totals, size = {}, 0
 
@@ -162,9 +175,9 @@ def member_sums(project, root, cycle, lead, members, threads=THREADS, source=Non
             for (name, level), (count, value) in zip(keys, pool.map(fetch, [(*key, member) for key in keys])):
                 fields[f"{NAMES[name]}_{level}"] = value
                 size += count
-            for level in THETA_LEVELS:
+            for level in THETA_LEVELS if charted(lead) else ():
                 add(f"theta_e_{level}", theta_e(level, fields[f"temperature_{level}"], fields[f"specific_humidity_{level}"]))
-            for level in (*SPEED_LEVELS, top_level(cycle)):
+            for level in (*SPEED_LEVELS, top_level(cycle)) if charted(lead) else ():
                 add(f"wind_speed_{level}", np.hypot(fields[f"wind_u_{level}"], fields[f"wind_v_{level}"]))
             for name, value in fields.items():
                 add(name, value)
@@ -214,7 +227,7 @@ def average(project, root, cycle, lead, pool, processes):
         size, busy = size + count, busy + used
         for name, value in part.items():
             totals[name] = totals[name] + value if name in totals else value
-    _, _, latitude, longitude = area()
+    _, _, latitude, longitude = area(lead)
     info = {"lead": lead, "members": MEMBERS, "seconds": round(time.monotonic() - started, 2),
             "cpu_seconds": round(busy, 1), "cpus": processes, "gigabytes": round(size / 1e9, 3),
             "objects": MEMBERS * len(wanted(cycle, lead))}

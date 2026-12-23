@@ -70,7 +70,7 @@ class Bucket:
 def paid(cloud, storage, cycle, commit, leads, emit, *, tasks):
     for lead in leads:
         storage.objects[r2_keys.STATE_CHART_FIELDS("weathernext", cycle, lead)] = FIELDS
-    return {"task_seconds": 3800, "objects": len(leads) * daily.LEAD_OBJECTS, "bytes": len(leads) * 8_000_000}
+    return {"task_seconds": 3800, "objects": daily.planned(leads)["objects"], "bytes": len(leads) * 8_000_000}
 
 
 def frames(storage, store, ground, cycle, leads, emit):
@@ -107,6 +107,7 @@ class DailyTest(unittest.TestCase):
 
     def test_leads_end_at_240(self):
         self.assertEqual((daily.daily_leads()[0], daily.daily_leads()[-1], len(daily.daily_leads())), (6, 240, 28))
+        self.assertEqual(sorted(daily.averaged_leads()), list(range(6, 241, 6)))        # the model's own interval
 
     def test_only_recent_00_and_12(self):
         self.assertEqual(daily.candidate_cycles(NOW), ["2026122312", "2026122300"])
@@ -167,19 +168,19 @@ class DailyTest(unittest.TestCase):
         self.assertEqual([self.run_daily(cycles=cycles) for _ in range(4)], [1, 1, 1, 0])
         self.assertEqual(self.paid.call_count, 3)
         used = self.storage.json(USAGE)["2026-12"]["2026122312"]
-        self.assertEqual((used["tries"], used["objects"]), (3, 3 * 28 * daily.LEAD_OBJECTS))
+        self.assertEqual((used["tries"], used["objects"]), (3, 3 * daily.planned(daily.averaged_leads())["objects"]))
         self.assertEqual(self.names()[-1], "charts_not_paid")
 
     def test_pays_only_for_missing_leads(self):
         for lead in daily.daily_leads()[:20]:
             self.storage.objects[r2_keys.STATE_CHART_FIELDS("weathernext", "2026122312", lead)] = FIELDS
         self.run_daily(cycles=["2026122312"])
-        self.assertEqual(self.paid.call_args.args[4], daily.daily_leads()[20:])
+        self.assertEqual(self.paid.call_args.args[4], daily.averaged_leads()[20:])
 
     def test_the_month_has_a_limit(self):
-        run = {"tries": 1, "task_seconds": 3800, "objects": 28 * daily.LEAD_OBJECTS, "bytes": 28 * 8_000_000}
+        run = {"tries": 1, "task_seconds": 4300, "objects": daily.planned(daily.averaged_leads())["objects"], "bytes": 28 * 8_000_000}
         month = {f"202612{day:02}{hour}": run for day in range(1, 32) for hour in ("00", "12")}
-        self.assertLess(weathernext_cloud.month_cost(list(month.values())), 3.2)        # a whole month fits
+        self.assertLess(weathernext_cloud.month_cost(list(month.values())), 4)        # a whole month fits
         run["objects"] *= 3
         self.storage.objects[USAGE] = json.dumps({"2026-12": month}).encode()
         self.assertEqual(self.run_daily(cycles=["2026122312"]), 0)
@@ -231,7 +232,7 @@ class DailyTest(unittest.TestCase):
         self.assertEqual(cycles["2026122300"], old)
         self.assertIn("last_at", cycles["2026122312"])
 
-    def test_the_guidance_gets_every_chart_lead_once_the_surface_is_stored(self):
+    def test_the_guidance_gets_every_six_hours_once_the_surface_is_stored(self):
         with mock.patch.object(weathernext, "add_upper", lambda *arguments: False):
             self.assertEqual(self.run_daily(cycles=["2026122312"]), 0)
         entry = lambda: self.storage.json(INDEX)["cycles"]["2026122312"]
@@ -239,11 +240,19 @@ class DailyTest(unittest.TestCase):
         self.assertTrue([key for key in self.storage.objects if key.endswith(".npz")])      # kept for the next pass
         self.run_daily(cycles=["2026122312"])
         self.assertTrue(entry()["guidance"])
-        self.assertEqual([lead for _, lead, *_ in GUIDANCE], daily.daily_leads())
+        self.assertEqual([lead for _, lead, *_ in GUIDANCE], list(range(6, 241, 6)))
         self.assertEqual(GUIDANCE[0][2:], (sorted(daily.UPPER_NAMES), -13.15))
         self.assertFalse([key for key in self.storage.objects if key.endswith(".npz")])
         self.run_daily(cycles=["2026122312"])
-        self.assertEqual((len(GUIDANCE), self.paid.call_count), (28, 1))
+        self.assertEqual((len(GUIDANCE), self.paid.call_count), (40, 1))
+
+    def test_a_run_averaged_at_the_chart_leads_only_still_gets_its_guidance(self):
+        with mock.patch.object(weathernext, "add_upper", lambda *arguments: False):
+            self.run_daily(cycles=["2026122312"])
+        for lead in daily.guidance_only_leads():
+            self.storage.delete(r2_keys.STATE_CHART_FIELDS("weathernext", "2026122312", lead))
+        self.assertEqual(self.run_daily(cycles=["2026122312"]), 0)
+        self.assertEqual([lead for _, lead, *_ in GUIDANCE], daily.daily_leads())
 
     def test_a_run_whose_averages_are_gone_gives_the_guidance_the_verification_levels(self):
         self.run_daily(cycles=["2026122312"])
