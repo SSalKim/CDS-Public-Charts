@@ -301,6 +301,22 @@ class ReleaseStatusTest(unittest.TestCase):
         self.assertTrue(kma_gate.probe_kma(key, session=down))
         self.assertEqual(down.calls, ["dmdw.kma.go.kr", "data.kma.go.kr"])
 
+    def test_the_chart_gate_backs_off_data_kma_and_shares_its_limit_with_the_timetable(self):
+        from public_charts import kma_gate
+        key = ("ukmo", "2026122300", 0, "acptot", "hkor")
+        gate = kma_gate.DataGate(clock=Clock())
+        dead = Hosts({"dmdw.kma.go.kr": requests.ReadTimeout("x"), "data.kma.go.kr": requests.ReadTimeout("x")})
+        for _ in range(3):
+            self.assertIsNone(kma_gate.probe_kma(key, session=dead, data_gate=gate))
+        # One failed answer, then data.kma.go.kr rests; dmdw is still asked every time.
+        self.assertEqual(dead.calls.count("data.kma.go.kr"), 1)
+        self.assertEqual(dead.calls.count("dmdw.kma.go.kr"), 3)
+        closing = Hosts({"dmdw.kma.go.kr": requests.ReadTimeout("x")})
+        self.assertIsNone(kma_gate.probe_kma(key, session=closing, data_gate=kma_gate.DataGate(),
+                                             cancelled=lambda: True))
+        self.assertEqual(closing.calls, ["dmdw.kma.go.kr"])
+        self.assertIs(rs.ReleaseStatus(FakeClient()).prober.gate, kma_gate.DATA_GATE)
+
     def test_status_key_is_an_allowed_r2_object(self):
         self.assertTrue(r2.KEY_PATTERN.fullmatch(rs.STATUS_KEY))
 
