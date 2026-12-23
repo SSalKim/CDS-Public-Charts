@@ -1,0 +1,74 @@
+name: ECMWF ingest
+run-name: ECMWF ingest${{ inputs.dry_run && ' (dry run)' || '' }}
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Write to a run artifact instead of R2
+        type: boolean
+        default: true
+      minutes:
+        description: How long to stay and wait for new APIHUB files (minutes)
+        type: string
+        default: '55'
+permissions:
+  contents: read
+  # ecmwf_ingest.successor_queued: a run stuck on connection failures leaves only if another is queued.
+  actions: read
+concurrency:
+  # One ingest at a time; the Worker keeps one more waiting behind the running one.
+  group: cds-ecmwf-ingest
+  cancel-in-progress: false
+jobs:
+  ingest:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 70
+    env:
+      PYTHONUTF8: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /public_charts/
+            /public_charts_meteogram.py
+            /requirements-public-charts.txt
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12.15'
+          cache: pip
+          cache-dependency-path: requirements-public-charts.txt
+      - name: Install the runtime (pinned versions from the chart requirements)
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install $(grep -E '^(numpy|requests|eccodes|h5py)==' requirements-public-charts.txt)
+      - name: Run
+        shell: bash
+        env:
+          PUBLIC_CHARTS_R2_ACCOUNT_ID: ${{ secrets.PUBLIC_CHARTS_R2_ACCOUNT_ID }}
+          PUBLIC_CHARTS_R2_ACCESS_KEY_ID: ${{ secrets.PUBLIC_CHARTS_R2_ACCESS_KEY_ID }}
+          PUBLIC_CHARTS_R2_SECRET_ACCESS_KEY: ${{ secrets.PUBLIC_CHARTS_R2_SECRET_ACCESS_KEY }}
+          PUBLIC_CHARTS_R2_BUCKET: ${{ secrets.PUBLIC_CHARTS_R2_BUCKET }}
+          KMA_APIHUB_AUTH_KEY: ${{ secrets.KMA_APIHUB_AUTH_KEY }}
+          GITHUB_TOKEN: ${{ github.token }}
+          MINUTES: ${{ inputs.minutes }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          args=(ecmwf-ingest --minutes "$MINUTES" --work "$RUNNER_TEMP/ecmwf-ingest-work")
+          if [[ "$DRY_RUN" == true ]]; then
+            args+=(--dry-run --out "$RUNNER_TEMP/ecmwf-ingest-out")
+          fi
+          python public_charts_meteogram.py "${args[@]}"
+      - name: Keep dry-run output
+        if: inputs.dry_run && always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ecmwf-ingest-dry-run
+          path: ${{ runner.temp }}/ecmwf-ingest-out
+          if-no-files-found: ignore
+          retention-days: 1

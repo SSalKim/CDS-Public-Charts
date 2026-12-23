@@ -1,8 +1,8 @@
 """Selective display filtering of complete closed contours, never terrain holes."""
 import numpy as np
-from scipy.ndimage import gaussian_filter
 
 from . import policy
+from .fast_paths import smooth as gaussian_filter
 
 GRAVITY = 9.80665
 QUALITY_VERSION = 3
@@ -20,7 +20,7 @@ TERRAIN_SMOOTH_LOW, TERRAIN_SMOOTH_HIGH, TERRAIN_SMOOTH_KM = 700., 2000., 250.
 # overall smoothing plus ~75 km over high terrain (line positions fitted on 12 cases, pixel-aligned).
 # Each model gets the width that leaves the same small-scale roughness over Tibet as KMA's KIM
 # (0.51 hPa after the 30 km contour smoothing; 2 cycles x 6 leads per model, 2026-11-19/20).
-MODEL_TERRAIN_KM = {"ukmo": 75, "ecmwf": 100, "aifs": 100, "icon": 100, "gfs": 175, "aigfs": 175, "cmc": 175}
+MODEL_TERRAIN_KM = {"ukmo": 75, "ecmwf": 100, "ecmwf01": 100, "aifs": 100, "icon": 100, "gfs": 175, "aigfs": 175, "cmc": 175}
 # Low levels extrapolated below the terrain get the same width, fading in from 300 m above the
 # level's height to 1 km below it.
 BELOW_GROUND_LEVELS = (925, 850, 700)
@@ -82,7 +82,26 @@ def below_ground_levels(arrays, km):
     return out
 
 
+# display_fields of the last few inputs: every chart of a lead asks again with the same fields, and the
+# below-ground smoothing of all 925-700 hPa fields on UKMO's fine grid took ~0.5 s each time (12-21).
+_DISPLAY_CACHE = []
+_DISPLAY_CACHE_SIZE = 4
+
+
 def display_fields(arrays, cycle, domain="asia", model_id=None):
+    """``_display_fields`` reused while the same field objects are passed again (a new dict each call)."""
+    identity = (cycle, domain, model_id, tuple((key, id(value)) for key, value in arrays.items()))
+    for key, _, out in _DISPLAY_CACHE:
+        if key == identity:
+            return arrays if out is None else dict(out)
+    out = _display_fields(arrays, cycle, domain, model_id)
+    # The input values are kept, so the ids above cannot be reused by other arrays meanwhile.
+    _DISPLAY_CACHE.append((identity, tuple(arrays.values()), None if out is arrays else out))
+    del _DISPLAY_CACHE[:-_DISPLAY_CACHE_SIZE]
+    return out
+
+
+def _display_fields(arrays, cycle, domain="asia", model_id=None):
     """Fields as drawn: from the KMA-style cutover, Asia MSLP is terrain-smoothed for every model.
 
     From the smoothing cutover the width is per model and the 925-700 hPa fields are also smoothed

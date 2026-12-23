@@ -89,15 +89,30 @@ def prepare_laptop_checkpoints(work, revision):
     marker.write_text(revision,encoding="ascii")
 
 
-def prune_checkpoints(root, *, max_bytes=None):
+def _tree_bytes(directory):
+    return sum(path.stat().st_size for path in directory.rglob("*") if path.is_file() and not path.is_symlink())
+
+
+def prune_checkpoints(root, *, max_bytes=None, keep_cycles=None, emit=None):
+    """Remove derived checkpoints older than retention, then the oldest beyond the limits.
+
+    ``keep_cycles`` keeps only each model's newest cycles. Checkpoints are cumulative prefixes a
+    cycle's later leads build on; a pruned cycle that is still produced or rerendered recomputes
+    them from its sources. On the hosted coordinator they travel in the Actions cache, whose
+    restore and save time grows with their size (10 cycles a model reached ~2 GB in 2026-12).
+    """
     root = Path(root).resolve()
-    models = {model: [] for model in RETENTION}
+    if keep_cycles is not None and keep_cycles < 1:
+        raise ValueError("keep_cycles must be positive")
+    # ECMWF 00/12 UTC cycles read from KMA APIHUB keep their checkpoints under "ecmwf-kma".
+    retention = {**RETENTION, "ecmwf-kma": RETENTION["ecmwf"]}
+    models = {model: [] for model in retention}
     if not root.exists():
         return
     for directory in root.iterdir():
         if directory.is_symlink() or not directory.is_dir() or not re.fullmatch(r"\d{10}", directory.name):
             raise ValueError("Unexpected checkpoint directory")
-        for model in RETENTION:
+        for model in retention:
             if (directory / model).is_dir():
                 models[model].append(directory.name)
     def remove(target):
@@ -105,9 +120,14 @@ def prune_checkpoints(root, *, max_bytes=None):
             raise ValueError("Unsafe derived checkpoint path")
         shutil.rmtree(target)
 
+    before = _tree_bytes(root)
+    removed = 0
     for model, cycles in models.items():
-        for cycle in sorted(cycles, reverse=True)[RETENTION[model] + 1:]:
+        keep = retention[model] + 1 if keep_cycles is None else min(keep_cycles, retention[model] + 1)
+        for cycle in sorted(cycles, reverse=True)[keep:]:
             remove(root/cycle/model)
+            removed += 1
+        models[model] = sorted(cycles, reverse=True)[:keep]
     if max_bytes is not None:
         entries = []
         for model,cycles in models.items():
@@ -124,10 +144,14 @@ def prune_checkpoints(root, *, max_bytes=None):
             if total <= max_bytes:
                 break
             remove(root/cycle/model)
+            removed += 1
             total -= size
     for directory in root.iterdir():
         if directory.is_dir() and not any(directory.iterdir()):
             directory.rmdir()
+    (emit or (lambda item: print(json.dumps(item), flush=True)))(
+        {"event": "checkpoints_pruned", "bytes_before": before, "bytes_after": _tree_bytes(root),
+         "removed": removed, "keep_cycles": keep_cycles, "max_bytes": max_bytes})
 
 
 def main():
@@ -135,6 +159,7 @@ def main():
     parser.add_argument("--prepare-maps", action="store_true")
     parser.add_argument("--prune-checkpoints", type=Path)
     parser.add_argument("--checkpoint-max-mib", type=int)
+    parser.add_argument("--checkpoint-cycles", type=int)
     parser.add_argument("--prepare-laptop-checkpoints", nargs=2, metavar=("CACHE", "REVISION"))
     parser.add_argument("--prune-inputs", type=Path)
     parser.add_argument("--prune-without-rehashing", action="store_true")
@@ -158,8 +183,11 @@ def main():
     if args.prune_checkpoints:
         if args.checkpoint_max_mib is not None and args.checkpoint_max_mib <= 0:
             parser.error("--checkpoint-max-mib must be positive")
+        if args.checkpoint_cycles is not None and args.checkpoint_cycles <= 0:
+            parser.error("--checkpoint-cycles must be positive")
         prune_checkpoints(args.prune_checkpoints,max_bytes=(
-            None if args.checkpoint_max_mib is None else args.checkpoint_max_mib*1024**2))
+            None if args.checkpoint_max_mib is None else args.checkpoint_max_mib*1024**2),
+            keep_cycles=args.checkpoint_cycles)
     if args.prune_inputs:
         from public_charts.input_cache import prune
         prune(args.prune_inputs,verify_hash=not args.prune_without_rehashing)

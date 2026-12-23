@@ -19,14 +19,19 @@ from . import npz
 
 GRAVITY = 9.80665
 LEVELS = (200, 300, 500, 700, 850, 925)
+# (south, north, west, east): when set (the meteogram collector, 12-21), every decoded field is cut to
+# this box, the box grib_stage stages, so staged and downloaded fields share their axes.
+DECODE_BOX = None
 check_cancelled = lambda: None
 BOUNDS = (-5, 85, 20, 220)
 ECMWF_BASES = ("https://ecmwf-forecasts.s3.eu-central-1.amazonaws.com",
                "https://storage.googleapis.com/ecmwf-open-data", "https://data.ecmwf.int/forecasts")
 GFS_BASES = ("https://noaa-gfs-bdp-pds.s3.amazonaws.com",
              "https://nomads.ncep.noaa.gov/pub/data/nccf/com/gfs/prod")
-AIGFS_BASES = ("https://nomads.ncep.noaa.gov/pub/data/nccf/com/aigfs/prod",
-               "https://noaa-nws-graphcastgfs-pds.s3.amazonaws.com")
+# NOMADS only. The noaa-nws-graphcastgfs-pds bucket is not a mirror: on 2026-12-14 its
+# 2026121400 run differed from NOMADS by up to 39 K in 2 m T and posted ~4 h later, so a
+# fallback would silently mix another run into a cycle.
+AIGFS_BASES = ("https://nomads.ncep.noaa.gov/pub/data/nccf/com/aigfs/prod",)
 CANADA_BASES = ("https://dd.weather.gc.ca", "https://hpfx.collab.science.gc.ca")
 MODELS = {
     "aifs": {"name": "ECMWF AIFS-Single (N320)", "grid": .25, "interval": 6, "rain": 6, "max_hour": 360,
@@ -35,14 +40,17 @@ MODELS = {
             "attribution":"Data Sourced from NOAA NCEP","thermal_merge_version":3,"precipitation_source":"sflux"},
     "aigfs": {"name": "NCEP AIGFS (0.25\u00b0)", "grid": .25, "interval": 6, "rain": 6, "max_hour": 360,
               "attribution":"Data Sourced from NOAA NCEP","thermal_merge_version":3},
-    "cmc": {"name": "CMC GDPS (GEM 0.135\u02da L84)", "grid": .15, "interval": 3, "rain": 3,
+    "cmc": {"name": "CMC GDPS (GEM 0.135\u00b0 L84)", "grid": .15, "interval": 3, "rain": 3,
             "attribution":"Data Sourced from ECCC MSC"},
     "ecmwf": {"name": "ECMWF IFS (TCo1279 L137)", "grid": .25, "interval": 3, "rain": 3,
               "max_hour": 360, "attribution": "Data Sourced from ECMWF (CC BY 4.0)"},
+    # The 0.1 deg open data of ECMWF 06/18Z, cut to Korea (policy.ECMWF_FINE).
+    "ecmwf01": {"name": "ECMWF IFS (TCo1279 L137)", "grid": .1, "interval": 3, "rain": 3,
+                "max_hour": 144, "attribution": "Data Sourced from ECMWF (CC BY 4.0)"},
     "icon": {"name": "DWD ICON (R03B07 L120)", "grid": .125, "interval": 3, "rain": 3,
              "max_hour": 180, "attribution": "Data sourced from DWD (CC BY 4.0)"},
     "ukmo": {"name":"UKMO (UM N1280 L70)","grid":.140625,"interval":3,"rain":3,
-             "max_hour":168,"attribution":"Data sourced from UK Met Office"},
+             "max_hour":168,"attribution":"Data sourced from UK Met Office (CC BY-SA 4.0)"},
 }
 FAMILIES = {"z": "geopotential", "gh": "geopotential", "HGT": "geopotential",
             "t": "temperature", "TMP": "temperature", "u": "wind_u", "UGRD": "wind_u",
@@ -71,7 +79,7 @@ def forecast_hours(model):
 
 def native_steps(model, upto):
     """Accumulation boundaries the source publishes, 0..upto (ECMWF IFS is 6-hourly after 144 h)."""
-    if model == "ecmwf":
+    if model in {"ecmwf", "ecmwf01"}:
         steps = list(range(0, 145, 3)) + list(range(150, 361, 6))
     else:
         steps = list(range(0, upto + 1, MODELS[model]["rain"]))
@@ -82,6 +90,14 @@ def accumulation_hours(model,hour):
     hours=forecast_hours(model)
     index=hours.index(hour)
     return hour-hours[index-1] if index else None
+
+
+def snow_window_ends(model, upto):
+    """Ends of the display windows whose rain sets one SR snow depth (policy.kma_snow_window)."""
+    hours = forecast_hours(model)
+    if upto not in hours:
+        raise ValueError("SR snow windows end at displayed leads")
+    return [hour for hour in hours if 0 < hour <= upto]
 
 
 def required_fields(model=None, upper_level=None):
@@ -96,6 +112,32 @@ def required_fields(model=None, upper_level=None):
         result.add("terrain_height")
         if model != "aigfs":
             result.add("surface_pressure")
+    return result
+
+
+# Pressure levels integrated for precipitable water where a model publishes no column total
+# (AIFS, AIGFS, CMC; UKMO in ukmo.py). Above 300 hPa a tropical column holds well under 1 mm.
+PW_LEVELS = (1000, 925, 850, 700, 600, 500, 400, 300)
+NATIVE_PW_MODELS = frozenset({"gfs", "ecmwf", "ecmwf01", "icon"})
+
+
+def product_fields(model):
+    """Extra inputs of the anltpw/anlsfc charts, read with the surface phase, not the upper-air base.
+
+    Every model gets 2 m temperature and 10 m wind. Precipitable water is the model's own column total
+    where it publishes one (GFS PWAT, IFS tcwv, ICON TQV) and otherwise specific humidity on PW_LEVELS.
+    The 2 m dewpoint is the model's own except AIGFS, whose operational (NOMADS) files have none: it is
+    carried down from 1000/925/850 hPa like the winter charts' humidity (extended_sources).
+    """
+    result = {"temperature_2m", "wind_u_10m", "wind_v_10m"}
+    if model in NATIVE_PW_MODELS:
+        result.add("precipitable_water")
+    else:
+        result |= {f"specific_humidity_{level}" for level in PW_LEVELS}
+    if model == "aigfs":
+        result.add("temperature_1000")
+    else:
+        result.add("dewpoint_2m")
     return result
 
 
@@ -267,7 +309,7 @@ class HttpCache:
                           "bytes":len(value),"seconds":round(time.monotonic()-started,3),
                           "kind":"inventory" if url.endswith((".idx",".index")) else "field"}),flush=True)
         if cache:
-            temporary = path.with_suffix(".tmp")
+            temporary = path.with_name(path.name + f".{uuid.uuid4().hex}.tmp")
             temporary.write_bytes(value)
             temporary.replace(path)
             atomic_json(meta, record)
@@ -294,7 +336,8 @@ def ncep_field(entry):
           ("UGRD","10 m above ground"):"wind_u_10m",("VGRD","10 m above ground"):"wind_v_10m",
           ("CSNOW","surface"):"categorical_snow",("CRAIN","surface"):"categorical_rain",
           ("CICEP","surface"):"categorical_ice_pellets",("CFRZR","surface"):"categorical_freezing_rain",
-          ("LAND","surface"):"land_mask"}
+          ("LAND","surface"):"land_mask",
+          ("PWAT","entire atmosphere (considered as a single layer)"):"precipitable_water"}
     if (name,level) in near:
         return near[name,level] if "ave" not in entry["description"] else None
     if name == "PRMSL" and level == "mean sea level":
@@ -358,7 +401,8 @@ def decode(message, cycle, hour, key):
             raise ValueError(f"Wrong cycle in {key}: {meta}")
         if int(meta["endStep"]) != hour or meta["stepUnits"] not in (1, "h"):
             raise ValueError(f"Wrong forecast step in {key}: {meta}")
-        gaussian_keys={"precipitation_rate","temperature_2m","specific_humidity_2m","surface_pressure","wind_u_10m","wind_v_10m"}
+        gaussian_keys={"precipitation_rate","temperature_2m","specific_humidity_2m","surface_pressure","wind_u_10m","wind_v_10m",
+                       "terrain_height","land_mask"}
         if meta["gridType"] != "regular_ll" and not (key in gaussian_keys and meta["gridType"]=="regular_gg"):
             raise ValueError(f"Unsupported source grid: {meta}")
         if key.startswith("wind_") and meta["uvRelativeToGrid"] not in (0, None):
@@ -394,6 +438,8 @@ def decode(message, cycle, hour, key):
             raise ValueError(f"Unknown humidity unit: {unit}")
         elif key=="dewpoint_2m" and unit!="K":
             raise ValueError(f"Unknown dewpoint unit: {unit}")
+        elif key=="precipitable_water" and unit not in ("kg m**-2","kg m-2","mm"):
+            raise ValueError(f"Unknown precipitable water unit: {unit}")
         elif key=="relative_humidity_2m" and unit!="%":
             raise ValueError(f"Unknown relative humidity unit: {unit}")
         elif key.startswith("vertical_velocity") and unit not in ("Pa s**-1","Pa s-1"):
@@ -424,9 +470,31 @@ def decode(message, cycle, hour, key):
             meta["packing_error"] = error * (1000 if unit in {"m", "m of water equivalent"} else 1)
         if meta["numberOfMissing"] or not np.isfinite(values).all() or np.any(np.abs(values) >= 1e15):
             raise ValueError(f"Missing or invalid data in {key}")
-        return Decoded(values, lat[yi], lon[xi], meta)
+        result = Decoded(values, lat[yi], lon[xi], meta)
+        if DECODE_BOX is not None:
+            from .grib_stage import crop
+            result = crop(result, DECODE_BOX)
+        return result
     finally:
         ec.codes_release(handle)
+
+
+def decode_message(client, url, byte_range, cycle, hour, key):
+    """``decode(client.get(url, byte_range), ...)`` through the chart -> meteogram stage (grib_stage):
+    the meteogram takes a field the charts already decoded instead of downloading it; the charts record
+    what they decode for it."""
+    from . import grib_stage
+    reader = grib_stage.READER
+    if reader is not None:
+        hit = reader.lookup(url, byte_range, cycle, hour, key)
+        if hit is not None:
+            return Decoded(np.array(hit.values, dtype=np.float32), np.array(hit.latitude), np.array(hit.longitude),
+                           dict(hit.metadata))
+    field = decode(client.get(url, byte_range), cycle, hour, key)
+    recorder = grib_stage.RECORDER
+    if recorder is not None:
+        recorder.add(url, byte_range, cycle, hour, key, field)
+    return field
 
 
 # A mirror that cannot even be connected to (every attempt failed to connect) is tried last for
@@ -455,8 +523,11 @@ def demote_mirror(url, error):
 
 
 class Provider:
-    def __init__(self, model, client):
-        self.model, self.client = model, client
+    def __init__(self, model, client, *, apihub="nhem"):
+        """``apihub``: the KMA APIHUB grid ECMWF 00/12 UTC uses when switched on (apihub_ecmwf.use);
+        "nhem" (0.25 deg) for the chart base, "asia" (0.1 deg, Korea) for regional diagnostics,
+        False for open data only."""
+        self.model, self.client, self.apihub = model, client, apihub
 
     def fetch(self, cycle, hour, wanted):
         self.client.context={"model":self.model,"cycle":cycle,"hour":hour}
@@ -467,6 +538,8 @@ class Provider:
             return self._icon.fetch(cycle, hour, wanted)
         if self.model in {"aifs", "ecmwf"}:
             return self.ecmwf(cycle, hour, wanted)
+        if self.model == "ecmwf01":
+            return self.ecmwf_fine(cycle, hour, wanted)
         if self.model in ("gfs", "aigfs"):
             return self.noaa(cycle, hour, wanted)
         return self.canada(cycle, hour, wanted)
@@ -502,20 +575,47 @@ class Provider:
         return self.client.get(url, cache=False, attempts=1, timeout=(5, 15))
 
     def ecmwf(self, cycle, hour, wanted):
+        if self.apihub and self.model == "ecmwf":
+            from . import apihub_ecmwf
+            covered = apihub_ecmwf.korea if self.apihub == "asia" else apihub_ecmwf.use
+            if covered(self.model, cycle, self.client.root):
+                return apihub_ecmwf.fetch(self.client, cycle, hour, wanted, self.apihub)
         family = "ifs" if self.model == "ecmwf" else "aifs-single"
         relative = (f"{cycle[:8]}/{cycle[8:]}z/{family}/0p25/oper/"
                     f"{cycle}0000-{hour}h-oper-fc.grib2")
         return self._mirrors([f"{base}/{relative}" for base in ECMWF_BASES],
                              lambda url: self._ecmwf_file(url, cycle, hour, wanted))
 
-    def _ecmwf_file(self, url, cycle, hour, wanted):
+    def ecmwf_fine(self, cycle, hour, wanted):
+        """ECMWF open data at 0.1 deg: pressure levels (-pl) and surface (-sfc) are separate files. Each
+        global field is cut to the Korea region as it is decoded (the asia grid of the 00/12Z charts)."""
+        from .apihub_ecmwf import KOREA
+        south, north, west, east = KOREA
+
+        def cut(field):
+            lat, lon = np.round(field.latitude, 6), np.round(field.longitude, 6)
+            rows = np.flatnonzero((lat >= south) & (lat <= north))
+            cols = np.flatnonzero((lon >= west) & (lon <= east))
+            return Decoded(field.values[np.ix_(rows, cols)], lat[rows], lon[cols], field.metadata)
+
+        upper = {key for key in wanted if key.rsplit("_", 1)[-1].isdigit()}
+        result = {}
+        for part, keys in (("sfc", set(wanted)-upper), ("pl", upper)):
+            if keys:
+                relative = f"{cycle[:8]}/{cycle[8:]}z/ifs/0p1/oper/{cycle}0000-{hour}h-oper-fc-{part}.grib2"
+                result.update(self._mirrors([f"{base}/{relative}" for base in ECMWF_BASES],
+                                            lambda url: self._ecmwf_file(url, cycle, hour, keys, cut)))
+        return result
+
+    def _ecmwf_file(self, url, cycle, hour, wanted, cut=None):
         entries = [json.loads(line) for line in self._inventory(url.replace(".grib2", ".index")).decode().splitlines() if line.strip()]
         selected = {}
         for item in entries:
             parameter = item.get("param")
             key = {"msl": "pressure_msl", "tp": "precipitation","sp":"surface_pressure",
                    "2t":"temperature_2m","2d":"dewpoint_2m","10u":"wind_u_10m","10v":"wind_v_10m",
-                   "sf":"snowfall_water_equivalent","ptype":"precipitation_type"}.get(parameter)
+                   "sf":"snowfall_water_equivalent","ptype":"precipitation_type",
+                   "lsm":"land_mask","tcwv":"precipitable_water"}.get(parameter)
             if parameter=="z" and item.get("levtype")=="sfc":
                 key="terrain_height"
             if item.get("levtype") == "pl" and parameter in FAMILIES:
@@ -524,6 +624,8 @@ class Provider:
                 continue
             if "_offset" not in item or "_length" not in item:
                 raise NotReady("ECMWF index is incomplete")
+            if "/ifs/0p1/" in url and parameter == "z" and item.get("levtype") == "pl" and key in selected:
+                continue  # gh and z are the same height; at 0.1 deg gh is 3 MB smaller
             selected[key] = item
         if wanted - selected.keys():
             if (wanted-selected.keys()=={"snowfall_water_equivalent"} and
@@ -536,7 +638,8 @@ class Provider:
             offset, length = int(item["_offset"]), int(item["_length"])
             if offset < 0 or length <= 0:
                 raise NotReady("ECMWF index has an incomplete byte range")
-            result[key] = decode(self.client.get(url, (offset, offset+length-1)), cycle, hour, key)
+            field = decode_message(self.client, url, (offset, offset+length-1), cycle, hour, key)
+            result[key] = field if cut is None else cut(field)
         return result
 
     def noaa(self, cycle, hour, wanted):
@@ -566,7 +669,7 @@ class Provider:
             if item["length"] <= 0:
                 raise NotReady("NCEP final inventory offset exceeds the published GRIB size")
             first, length = item["offset"], item["length"]
-            result[key] = decode(self.client.get(url, (first, first+length-1)), cycle, hour, key)
+            result[key] = decode_message(self.client, url, (first, first+length-1), cycle, hour, key)
         return result
 
     def sflux(self, cycle, hour):
@@ -586,7 +689,7 @@ class Provider:
         if "length" not in item:
             raise NotReady("GFS sflux PRATE range is not fully indexed")
         first,length=item["offset"],item["length"]
-        return decode(self.client.get(url,(first,first+length-1)),cycle,hour,"precipitation_rate")
+        return decode_message(self.client,url,(first,first+length-1),cycle,hour,"precipitation_rate")
 
     def sflux_surface(self,cycle,hour,wanted):
         self.client.context={"model":self.model,"cycle":cycle,"hour":hour,"source_kind":"sflux"}
@@ -626,17 +729,20 @@ class Provider:
                     variables[family]="VerticalVelocity"
                 part = f"{variables[family]}_IsbL-{int(level):04}"
             name = f"{cycle[:8]}T{cycle[8:]}Z_MSC_{model}_{part}_LatLon{resolution}_PT{hour:03}H.grib2"
-            def retrieve(filename):
-                return self._mirrors([f"{base}/{relative}{filename}" for base in CANADA_BASES],
-                                     lambda url: decode(self.client.get(url), cycle, hour, key))
-            try:
-                result[key] = retrieve(name)
-            except NotReady:
-                if key != "precipitation" or geml:
+            def retrieve(url):
+                try:
+                    return decode_message(self.client, url, None, cycle, hour, key)
+                except SourceDeferred:
                     raise
-                # Long GDPS leads omit the standalone 3h field but retain run totals.
-                name = name.replace("Precip-Accum3h_Sfc", "Precip-Accum_Sfc")
-                result[key] = retrieve(name)
+                except NotReady:
+                    if key != "precipitation" or geml or total_precipitation:
+                        raise
+                    # GDPS has no standalone 3h field after +168 h but keeps run totals. Ask the same
+                    # mirror for the total before the next mirror: on 12-23 hpfx hung for 33 s per file
+                    # from the hosted runners, once for every 3 h step of the +180..240 h rain chain.
+                    return decode_message(self.client, url.replace("Precip-Accum3h_Sfc", "Precip-Accum_Sfc"),
+                                          None, cycle, hour, key)
+            result[key] = self._mirrors([f"{base}/{relative}{name}" for base in CANADA_BASES], retrieve)
         return result
 
 
@@ -708,23 +814,49 @@ def collect_rainfall(provider,cycle,hour,interval):
     return np.sum(pieces,axis=0).astype(np.float32),reference,components
 
 
-def collect(model, cycle, hour, root, *, include_precipitation=True, upper_level=None, deadline=None):
+def korea_grid(model, cycle, root):
+    """"asia" when the Korea map of this cycle is drawn from 0.1 deg fields (APIHUB's asia file or the open
+    data, apihub_ecmwf.korea_fields), else None (cut from the base grid, as every other model)."""
+    from . import apihub_ecmwf
+    return "asia" if apihub_ecmwf.korea(model, cycle, Path(root)/"grib-cache") else None
+
+
+def collect(model, cycle, hour, root, *, include_precipitation=True, upper_level=None, deadline=None,
+            include_products=False, grid=None):
+    """``include_products`` adds product_fields(model) (and, for AIGFS, the GFS land mask).
+
+    ``grid="asia"`` reads an APIHUB ECMWF cycle's 0.1 deg asia file (cut to apihub_ecmwf.KOREA) instead
+    of the 0.25 deg nhem base: the Korea map's own fields (user decision 12-18, Korea at 0.1 deg). It is
+    only valid where ``korea_grid(model, cycle, root)`` is "asia" and keeps its own cache file."""
     if model=="ukmo":
         from .ukmo import collect_ukmo
-        return collect_ukmo(cycle,hour,root,deadline=deadline,upper_level=upper_level)
+        return collect_ukmo(cycle,hour,root,deadline=deadline,upper_level=upper_level,include_products=include_products)
+    from .apihub_ecmwf import korea_tag, tag
+    source_tag = (korea_tag if grid else tag)(model, cycle, Path(root)/"grib-cache")
+    if grid not in (None, "asia"):
+        raise ValueError("Unsupported collect grid")
+    if grid and korea_grid(model, cycle, root) != grid:
+        raise ValueError("The asia grid is read only for APIHUB ECMWF cycles")
+    suffix = f"-{grid}" if grid else ""
+    if grid:
+        source_tag = f"{source_tag}-{grid}"
     directory = Path(root) / "fields" / cycle / model / f"{hour:03}"
     directory.mkdir(parents=True, exist_ok=True)
-    path, meta_path = directory/"fields.npz", directory/"metadata.json"
+    path, meta_path = directory/f"fields{suffix}.npz", directory/f"metadata{suffix}.json"
     arrays,meta={},{}
     rain = accumulation_hours(model,hour) if include_precipitation else None
     sflux_rain = model=="gfs" and rain is not None
     collector_version=4
-    expected=required_fields(model,upper_level)|({"precipitation"} if rain else set())
+    extra=product_fields(model) if include_products else set()
+    expected=required_fields(model,upper_level)|({"precipitation"} if rain else set())|extra
+    if include_products and model=="aigfs":
+        expected.add("land_mask")
     if sflux_rain:
         expected|={"precipitation_latitude","precipitation_longitude"}
     if path.exists() and meta_path.exists():
         meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        if (meta.get("model"),meta.get("cycle"),meta.get("hour")) == (model,cycle,hour):
+        if ((meta.get("model"),meta.get("cycle"),meta.get("hour")) == (model,cycle,hour)
+                and meta.get("source_tag", model) == source_tag):
             with np.load(path, allow_pickle=False) as archive:
                 arrays = {key: archive[key] for key in archive.files}
             if not all(np.isfinite(a).all() for a in arrays.values()):
@@ -734,13 +866,16 @@ def collect(model, cycle, hour, root, *, include_precipitation=True, upper_level
         else:
             meta={}
     client = HttpCache(Path(root)/"grib-cache",deadline=deadline)
-    provider = Provider(model, client)
-    wanted=required_fields(upper_level=upper_level)-arrays.keys()
+    provider = Provider(model, client, apihub=grid or "nhem")
+    wanted=(required_fields(upper_level=upper_level)|extra)-arrays.keys()
     started = time.perf_counter()
     fields = provider.fetch(cycle, hour, wanted) if wanted else {}
     if "terrain_height" not in arrays:
-        terrain_provider=Provider("gfs" if model=="aigfs" else model,client)
+        terrain_provider=Provider("gfs" if model=="aigfs" else model,client,apihub=grid or "nhem")
         fields.update(terrain_provider.fetch(cycle,0,{"terrain_height"}))
+    if "land_mask" in expected and "land_mask" not in arrays:
+        # AIGFS's sea correction of its carried-down humidity uses the GFS land mask, as in winter.
+        fields.update(Provider("gfs",client).fetch(cycle,0,{"land_mask"}))
     if model!="aigfs" and "surface_pressure" not in arrays:
         fields.update(provider.fetch(cycle,hour,{"surface_pressure"}))
     if not arrays:
@@ -767,7 +902,8 @@ def collect(model, cycle, hour, root, *, include_precipitation=True, upper_level
     previous_fields=meta.get("fields",{})
     previous_sources=meta.get("sources",[])
     meta = {"collector_version": collector_version, "model": model, "cycle": cycle, "hour": hour,
-            "precipitation_hours": rain, "grid_degrees": MODELS[model]["grid"],
+            "source_tag": source_tag,
+            "precipitation_hours": rain, "grid_degrees": .1 if grid else MODELS[model]["grid"],
             "precipitation_grid":rain_grid,
             "terrain_qc":{"terrain_source_model":"gfs" if model=="aigfs" else model,
                           "uses_reference_terrain":model=="aigfs","has_forecast_surface_pressure":model!="aigfs"},
@@ -775,7 +911,8 @@ def collect(model, cycle, hour, root, *, include_precipitation=True, upper_level
             "sources": previous_sources+client.records, "statistics": {"requests": client.requests, "bytes": client.bytes,
                                                       "cache_hits": client.hits,"field_cache_hits":client.field_cache_hits,
                                                       "seconds": round(time.perf_counter()-started, 2)}}
-    temporary = path.with_suffix(".tmp")
+    # A prepare worker and a render worker of one lead may store the same file at once: own temporary names.
+    temporary = path.with_suffix(f".{uuid.uuid4().hex}.tmp")
     with temporary.open("wb") as handle:
         npz.save(handle, **arrays)
     temporary.replace(path)

@@ -17,6 +17,7 @@ from threading import local
 from public_charts import policy
 from public_charts.dates import parse_cycle
 from public_charts.parallel import LeadQueue, child_path, cleanup_raw, cleanup_staging, execute_leads, model_workspace
+from public_charts.r2 import ImageNotStored
 from public_charts_drive import ChartDriveError
 from public_charts_publish import publish_manifest
 from public_charts.uploads import UploadPool, UploadBudgetExceeded, StreamingUploads
@@ -35,16 +36,20 @@ def read_json(path, default):
         return default
 
 
-def write_json(path, value):
+def write_bytes(path, payload):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_suffix(".tmp")
-    temporary.write_text(json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n", encoding="utf-8")
+    temporary.write_bytes(payload)
     temporary.replace(path)
 
 
 def manifest_bytes(payload):
     return (json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
+
+
+def write_json(path, value):
+    write_bytes(path, manifest_bytes(value))
 
 def current_render_keys(rows):
     return {key for key,row in rows.items() if policy.render_is_current(row)}
@@ -324,13 +329,24 @@ def run(args, store=None):
         use_r2_account()
     minutes = getattr(args, "time_budget_minutes", 0)
     cap = max(len(policy.hours(model))*policy.RETENTION[model] for model in args.models) if minutes else args.max_leads
-    public_before = (state if local else store.read_json("manifest.json", {}))
-    published = {policy.row_key(row) for row in public_before.get("charts", [])}
+    # What the page already shows: every stored row (state.json). An image a dead run had stored but still held
+    # back is released by this run's first snapshot, so it counts too.
+    published = set(rows) if not local else {policy.row_key(row) for row in state.get("charts", [])}
     queue = LeadQueue(plan, fresh, cap, args.force, published=published)
     counts = queue.counts
     for model in args.models:
         counts.setdefault(model, 0)
     errors = []
+    from public_charts.storage_failures import StorageFailures
+    storage_failures = StorageFailures(state.get("storage_failures"), code=os.environ.get("GITHUB_SHA", ""))
+    if not local:
+        storage_failures.remind()
+        resting = storage_failures.waiting()
+        for name, seconds in resting.items():
+            queue.rest(name, seconds)
+        if resting:
+            print(json.dumps({"event": "storage_resting", "seconds": {name: round(left) for name, left in resting.items()}}),
+                  flush=True)
     verified_cycles = set(state.get("verified_cycles", []))
     budget_blocked = False
     reserve_bytes = 0
@@ -343,18 +359,18 @@ def run(args, store=None):
     publication_dirty = order_recheck = False
     publication_metrics, pending_aliases, uploading_keys = {}, [], set()
     last_publication = 0.
-    publication_interval = getattr(args, "publish_interval_seconds", 15)
-    # Private Drive state and the Drive manifest copy are rewritten at most this often during a
-    # run; the final snapshot always writes both before cleanup can run.
-    state_interval = getattr(args, "state_interval_seconds", 60)
-    last_drive_write, state_dirty, drive_manifest = None, False, None
+    publication_interval = getattr(args, "publish_interval_seconds", 20)
+    # Private state is rewritten at most this often during a run. The final snapshot writes it and the private
+    # manifest copy, which only the cleanup after it reads.
+    state_interval = getattr(args, "state_interval_seconds", 180)
+    last_drive_write, state_dirty, written_manifest = None, False, None
     remote = None
     source_monitor = None
     from public_charts.kma_gate import KmaReleaseGate
     kma_gate=KmaReleaseGate() if not local else None
     from public_charts.publish_order import PublishOrder
     publish_order = PublishOrder(report=lambda event: print(json.dumps(event), flush=True))
-    r2 = None
+    r2 = r2_mode = None
     if not local:
         from public_charts import r2 as r2_publication
         try:
@@ -376,12 +392,26 @@ def run(args, store=None):
             print(json.dumps({"event": "r2_images", "mode": images}), flush=True)
     # KMA release times for the viewer's timetable, kept current in the background on R2.
     release_status = None
+    schedule_history = None
     if r2:
         from public_charts.release_status import ReleaseStatus
         try:
-            release_status = ReleaseStatus.from_env().start()
+            from public_charts import r2 as r2_client
+            from public_charts.schedule_history import ScheduleHistory
+            # Measured windows of the viewer's timetable (last 2 days), saved by the release thread.
+            schedule_history = ScheduleHistory(r2_client.client_from_env())
+            release_status = ReleaseStatus.from_env(history=schedule_history).start()
         except (KeyError, ValueError) as error:
+            schedule_history = None
             print(json.dumps({"event": "kma_release_status_disabled", "reason": type(error).__name__}), flush=True)
+    # Main-loop liveness for the scheduler, which cancels a run whose runner went silent.
+    heartbeat = None
+    if r2 and os.environ.get("GITHUB_RUN_ID"):
+        from public_charts.heartbeat import CoordinatorHeartbeat
+        try:
+            heartbeat = CoordinatorHeartbeat.from_env(os.environ).start()
+        except (KeyError, ValueError) as error:
+            print(json.dumps({"event": "coordinator_heartbeat_disabled", "reason": type(error).__name__}), flush=True)
 
     def save_state():
         if local:
@@ -390,12 +420,13 @@ def run(args, store=None):
             store.write_json("state.json", {"schema_version": 1, "pipeline_version": policy.PIPELINE_VERSION,
                              "rows": list(rows.values()), "errors": errors[-40:],
                              "verified_cycles": sorted(verified_cycles),
+                             **({"storage_failures": storage_failures.saved} if storage_failures.saved else {}),
                              **({"storage_layout": "balanced-v1", "storage_folders": store.storage_folders}
                                 if len(drive_accounts) > 1 else {}),
                              "pending_delete_after": state.get("pending_delete_after", {})})
 
     def snapshot(final=False):
-        nonlocal last_publication, publication_dirty, last_drive_write, state_dirty, drive_manifest, order_recheck
+        nonlocal last_publication, publication_dirty, last_drive_write, state_dirty, order_recheck, written_manifest
         state_dirty = state_dirty or publication_dirty
         drive_due = final or last_drive_write is None or time.monotonic() - last_drive_write >= state_interval
         drive_failed = False
@@ -419,32 +450,32 @@ def run(args, store=None):
         held = set() if final or local else publish_order.held(rows, publication_metrics.keys(), queue.unfinished_leads(),
                                                                 uploading_keys)
         manifest = policy.public_manifest([row for row in kept if policy.row_key(row) not in held] if held else kept)
-        previous = read_json(args.manifest, {})
+        # This process is the file's only writer, so the copy in memory saves parsing ~20 MB each time.
+        previous = written_manifest if written_manifest is not None else read_json(args.manifest, {})
         if previous.get("charts") == manifest["charts"] and previous.get("models") == manifest["models"]:
             manifest = previous
-        if drive_due and not drive_failed and (final or manifest != drive_manifest):
-            try:
-                store.write_json("manifest.json", manifest)
-                drive_manifest = manifest
-            except ChartDriveError as error:
-                if final or not error.transient:
-                    raise
-                drive_failed = True
-                print(json.dumps({"event": "drive_manifest_deferred", "reason": error.reason,
-                                  "http_status": error.http_status}), flush=True)
+        if final:
+            store.write_json("manifest.json", manifest)
         if drive_due and not drive_failed:
             last_drive_write = time.monotonic()
-        write_json(args.manifest, manifest)
+        payload = manifest_bytes(manifest)
+        write_bytes(args.manifest, payload)
+        written_manifest = manifest
         write_json(work / "cleanup-plan.json", {"namespace": "cds-public-charts-v1", "folder_id": store.folder_id,
-                   "manifest_sha256": hashlib.sha256(manifest_bytes(manifest)).hexdigest(), "delete_ids": delete_ids,
+                   "manifest_sha256": hashlib.sha256(payload).hexdigest(), "delete_ids": delete_ids,
                    **({"storage_folders": store.storage_folders} if len(drive_accounts) > 1 else {})})
         if args.publish_incremental:
             publish_manifest(ROOT)
+        status = None
         if r2:
             # Git stays authoritative during dual-write; R2 failures never stop production.
-            r2_publication.safe_publish(r2, manifest, force=final)
+            status = r2_publication.safe_publish(r2, manifest, force=final)
         last_publication = time.monotonic()
-        publication_dirty = False
+        # The page reads the R2 index: images it does not list yet are not published (nor reported so),
+        # and the next interval tries again.
+        publication_dirty = not final and r2_mode == "required" and status in ("deferred", "failed")
+        if publication_dirty:
+            return kept, delete_ids
         now = datetime.now(timezone.utc)
         retained_keys = {policy.row_key(row) for row in manifest["charts"]}
         queue.mark_published(retained_keys)
@@ -454,6 +485,10 @@ def run(args, store=None):
             event = {"event": "image_published", **item["target"], "product": item["product"],
                      "domain": item["domain"], "published_at": now.isoformat(),
                      "upload_seconds": item.get("upload_seconds", 0)}
+            if schedule_history is not None:
+                target = item["target"]
+                schedule_history.note_published(target["model"], target["cycle"], target["hour"], item["product"],
+                                                item["domain"], now)
             for source, label in (("observed_at", "ready_to_publish_seconds"),
                                   ("created_at", "encoded_to_publish_seconds"),
                                   ("source_last_modified_at", "source_last_modified_age_seconds")):
@@ -481,7 +516,12 @@ def run(args, store=None):
             if len(accounts) > 1:
                 verification_key += "/" + info.get("storage_account", "primary")
             if verification_key not in verified_cycles:
-                verify_public_url(info["url"])
+                try:
+                    verify_public_url(info["url"])
+                except (OSError, ValueError) as error:   # requests' errors are OSErrors
+                    if not info.get("r2"):
+                        raise
+                    raise ImageNotStored(item["key"], "transport") from error
                 verified_cycles.add(verification_key)
             if info["file_id"] not in before_ids:
                 image_bytes += int(info["size"])
@@ -495,6 +535,7 @@ def run(args, store=None):
                              **({"r2": info["r2"]} if info.get("r2") else {})}
         fresh.add(item["key"])
         uploading_keys.discard(item["key"])
+        storage_failures.stored(model, cycle, hour)
         publication_metrics[item["key"]] = item
         publication_dirty = True
 
@@ -518,18 +559,45 @@ def run(args, store=None):
         pending_bytes -= item["size"]
         pending_by_account[upload_account(item)] -= item["size"]
 
-    stream = StreamingUploads(uploader, reserve, release, record) if uploader else None
+    def alias_source(item):
+        return policy.key(item["target"]["model"], item["target"]["cycle"], item["target"]["hour"], *item["alias_of"])
+
+    def skip_image(item, exception):
+        """Go on without an image that R2 did not take, unless the storage itself fails."""
+        if not isinstance(exception, ImageNotStored):
+            return False
+        target = item["target"]
+        verdict = storage_failures.failed(target["model"], target["cycle"], target["hour"], exception.reason)
+        if verdict == "storage":
+            return False
+        lost = {item["key"]}
+        if verdict == "model":
+            lost.update(waiting["key"] for waiting in stream.waiting if waiting["target"]["model"] == target["model"])
+            stream.discard(lambda waiting: waiting["key"] in lost)
+        uploading_keys.difference_update(lost)
+        lost.update(alias["key"] for alias in pending_aliases if alias_source(alias) in lost)
+        pending_aliases[:] = [alias for alias in pending_aliases if alias["key"] not in lost]
+        queue.not_stored(target, lost)
+        for name in storage_failures.resting:
+            queue.rest(name, float("inf"))   # this run is done with it; a later run tries again
+        errors.append({**target, "status": "error", "error": "ImageNotStored", "reason": exception.reason,
+                       "chart_key": item["key"], "skipped": verdict})
+        print(json.dumps(errors[-1]), flush=True)
+        return True
+
+    stream = StreamingUploads(uploader, reserve, release, record, skip_image) if uploader else None
 
     def resolve_aliases():
         for item in list(pending_aliases):
-            target = item["target"]
-            source = policy.key(target["model"], target["cycle"], target["hour"], *item["alias_of"])
+            source = alias_source(item)
             if source in rows and source not in uploading_keys:
                 record(item, rows[source])
                 pending_aliases.remove(item)
 
     def tick(*, block=False):
         nonlocal reserve_bytes, budget_blocked, publication_dirty
+        if heartbeat:
+            heartbeat.beat()
         if stream:
             try:
                 stream.poll(block=block)
@@ -578,6 +646,8 @@ def run(args, store=None):
                     shutil.copyfile(path, destination)
                     record(item, {"file_id": item["key"], "url": destination.relative_to(output).as_posix(),
                                   "size": item["size"], "sha256": hashlib.sha256(path.read_bytes()).hexdigest()})
+            elif model in storage_failures.resting:
+                return   # drawn before its model came to rest
             else:
                 uploading_keys.update(item["key"] for item in images)
                 stream.enqueue(images)
@@ -683,8 +753,8 @@ def run(args, store=None):
                       "time_budget_minutes": minutes, "laptop_guard": lease.root is not None,
                       "same_model_parallelism": True, "source_refresh_seconds": getattr(args,"refresh_seconds",60),
                       "coordinator": "github", "helper_enabled": bool(remote and not remote.disabled),
-                      "source_monitor_enabled":bool(source_monitor),"source_probe_interval_seconds":60,
-                      "source_probe_workers":2,"source_probe_lookahead":4,
+                      "source_monitor_enabled":bool(source_monitor),"source_probe_interval_seconds":60,"source_probe_flowing_seconds":20,
+                      "source_probe_workers":4,"source_probe_lookahead":4,
                       "automatic_cycle_check_delay_hours": policy.SOURCE_CHECK_DELAY.total_seconds()/3600,
                       "cycle_check_delay_hours_by_model": {model: policy.source_check_delay(model).total_seconds()/3600
                                                             for model in args.models},
@@ -735,6 +805,8 @@ def run(args, store=None):
             kma_gate.poll(rows)
         if release_status:
             release_status.close()
+        if heartbeat:
+            heartbeat.close()
         cleanup_staging(work, args.models)
         resolve_aliases()
         lease.close()
@@ -792,11 +864,12 @@ def main():
     parser.add_argument("--adaptive-rollover",action="store_true",
                         help="Extend one automatic batch for ready operational work, at most 30 minutes")
     parser.add_argument("--publish-incremental", action="store_true", help="Push each completed lead's verified manifest")
-    parser.add_argument("--publish-interval-seconds", type=float, default=15,
+    parser.add_argument("--publish-interval-seconds", type=float, default=20,
                         help="Coalesce completed-image URL publication without waiting for an entire lead")
     parser.add_argument("--refresh-seconds", type=float, default=60)
-    parser.add_argument("--state-interval-seconds", type=float, default=60,
-                        help="Minimum spacing of private Drive state writes; the final snapshot always writes")
+    parser.add_argument("--state-interval-seconds", type=float, default=180,
+                        help="Minimum spacing of private state writes (two R2 objects each); the final snapshot always "
+                             "writes. A run lost without one redraws at most this much")
     parser.add_argument("--no-source-monitor",dest="source_monitor",action="store_false",default=True,
                         help="Use validated preparation directly without background discovery")
     parser.add_argument("--max-bytes", type=int, default=policy.MAX_IMAGE_BYTES)

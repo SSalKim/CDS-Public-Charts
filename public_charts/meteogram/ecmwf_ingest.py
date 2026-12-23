@@ -1,0 +1,375 @@
+"""Single ECMWF 00/12 UTC downloader (12-19, user): fetch each KMA APIHUB Asia gb1 file as soon as it
+is published, decode it once and stage the results on R2 (``ecmwf_stage``) for the Meteogram collector
+and the chart pipeline, which would otherwise each download the same ~68 MB file.
+
+Files are published one after another from ~5.8 h after the cycle (h0 14:47 KST for 00Z on 12-18, the
+last of ~145 within ~2 h), so the job downloads strictly one at a time (three parallel streams collapsed
+to 0.1-0.5 MB/s on 12-18), in lead order, waiting ``POLL_SECONDS`` when the next lead is not out yet.
+A run stays up to its time budget (GitHub's per-job limit is generous, the Worker keeps one run waiting
+behind the running one); a heartbeat in ``done.json`` tells consumers the ingest is alive.
+
+Hemisphere files (12-22, user): the charts' 0.25 deg nhem files (``stage.NHEM_LEADS``, 11 a cycle, 166 MB)
+are fetched here too, each as soon as the Asia file of its lead is staged, in the ~2 min before the next
+lead is published. Whatever goes wrong with one never fails or marks an Asia lead: after ``LEAD_ATTEMPTS``
+failures it is listed as given up and the chart run downloads it itself, as it did before.
+
+Writes only ``stage/ecmwf/`` keys, never meteogram/index.json, so it needs no lock with the collector.
+
+Connection failures (12-21, user: charts later than the open data): APIHUB often answers with connect
+timeouts for minutes. They used to share the quota backoff (60/120/300 s), so one burst cost 5-25 min
+(12-20 00Z: h0 waited 05:43-06:10 UTC), and on 12-21 00Z one runner timed out on every request from
+06:31 to 07:26 UTC while the next run, on a fresh runner, fetched h150-h360 at once. Now a connection
+failure is retried after ``NETWORK_RETRY_SECONDS``; once the cycle has started publishing, failures
+lasting ``NETWORK_STUCK_SECONDS`` end the run so the queued run starts on another machine.
+
+"Started publishing" used to mean "a lead is staged", so a cycle blocked from its first lead never left
+the runner: on 12-22 12Z every connection failed from 17:37 UTC, h0 came out ~17:47, and the run kept
+timing out until the user cancelled it at 18:02; the queued run, on a new runner, staged h0 and h1 40 s
+after it started. Now it also counts once ``FIRST_FILE_HOURS`` have passed since the cycle, when h0 is
+due; before that a connection gap only waits. The limit is 3 min (user, 12-23): the gaps that ended by
+themselves since 12-21 lasted 1-4 min, the one that did not 25+ min, and a new runner costs about a minute.
+When APIHUB itself is down every runner fails, so each run that leaves records it in the cycle's
+done.json (``handovers``) and the next waits twice as long before leaving (3, 6, 12, then 24 min), until
+a lead is staged again. A run leaves only when another ingest run is queued to take over
+(``successor_queued``, GitHub API); without one it keeps trying.
+"""
+from datetime import datetime, timedelta, timezone
+import json
+import os
+import socket
+import tempfile
+import time
+
+from .. import ecmwf_stage as stage
+from .. import sources as base
+from . import ecmwf_kma, sources as mg
+
+START_HOURS = 5.0          # begin polling this long after the cycle (first file ~5.8 h)
+GIVE_UP_HOURS = 9.0        # a lead still missing this long after its cycle is marked failed
+POLL_SECONDS = 10.0
+BACKOFF_SECONDS = (60.0, 120.0, 300.0)   # after a deferred answer (quota 403, 5xx, timeouts)
+HEARTBEAT_SECONDS = 120.0
+NETWORK_RETRY_SECONDS = 15.0    # after a connect/read timeout or a dropped connection (not quota, not 5xx)
+NETWORK_STUCK_SECONDS = 180.0   # connection failures this long once the cycle publishes end the run
+NETWORK_STUCK_MAX_SECONDS = 1440.0   # ... doubled after each run that left the same cycle, up to this
+FIRST_FILE_HOURS = 5.75         # h0 is out by then (05:47 UTC for 00Z on 12-21 and 12-22)
+HOST = "apihub-pub.kma.go.kr"
+LEAD_ATTEMPTS = 3
+KEEP_HOURS = 36            # staged cycles older than this are deleted
+LOOKBACK_HOURS = 20
+
+
+def cycles(now):
+    """00/12 UTC cycles whose files may be out, newest first, within ``LOOKBACK_HOURS``."""
+    latest = (now - timedelta(hours=START_HOURS)).replace(minute=0, second=0, microsecond=0)
+    result, current = [], latest
+    while current >= now - timedelta(hours=LOOKBACK_HOURS):
+        if current.hour in (0, 12):
+            result.append(current.strftime("%Y%m%d%H"))
+        current -= timedelta(hours=1)
+    return result
+
+
+def parse(cycle):
+    return datetime.strptime(cycle, "%Y%m%d%H").replace(tzinfo=timezone.utc)
+
+
+def successor_queued(env=None):
+    """True when another ecmwf_ingest run is queued or waiting, False when none is, None when unknown
+    (no token or no answer): then the run leaves as before, since the Worker keeps one queued."""
+    env = os.environ if env is None else env
+    token, repo = env.get("GITHUB_TOKEN"), env.get("GITHUB_REPOSITORY")
+    if not token or not repo:
+        return None
+    import requests
+    try:
+        for status in ("queued", "waiting", "pending"):
+            response = requests.get(f"https://api.github.com/repos/{repo}/actions/workflows/ecmwf_ingest.yml/runs",
+                                    params={"status": status, "per_page": 5}, timeout=(5, 10),
+                                    headers={"Authorization": f"Bearer {token}",
+                                             "Accept": "application/vnd.github+json"})
+            if response.status_code != 200:
+                return None
+            own = env.get("GITHUB_RUN_ID")
+            if any(str(run.get("id")) != own for run in response.json().get("workflow_runs", [])):
+                return True
+        return False
+    except (requests.RequestException, ValueError):
+        return None
+
+
+def network_failure(reason):
+    """True for a request that got no HTTP answer at all (``kma_ecmwf_<requests exception>``)."""
+    reason = str(reason)
+    return reason.startswith("kma_ecmwf_") and not reason.startswith(("kma_ecmwf_http_", "kma_ecmwf_quota"))
+
+
+def addresses(host=HOST):
+    """The host's resolved addresses, logged with connection failures (a dead address in rotation?)."""
+    try:
+        return sorted({item[4][0] for item in socket.getaddrinfo(host, 443, proto=socket.IPPROTO_TCP)})
+    except OSError:
+        return []
+
+
+class Ingest:
+    def __init__(self, storage, files, *, now=lambda: datetime.now(timezone.utc), sleep=time.sleep,
+                 clock=time.monotonic, emit=print, upper_leads=(), successor=None):
+        self.storage, self.files, self.now, self.sleep, self.clock = storage, files, now, sleep, clock
+        # successor(): True when another ingest run is queued to take over (None: unknown).
+        self.successor = successor or successor_queued
+        self.emit, self.upper_leads = emit, set(upper_leads)
+        self.state = {}      # cycle -> {"leads": set, "failed": set}
+        self.attempts = {}
+        self.nhem_attempts = {}
+        self.last_beat = {}
+        self.delay, self.deferrals = POLL_SECONDS, 0
+        self.network_since = None   # clock() of the first connection failure in a row
+        self.stuck = False
+        self.progress = {}          # cycle -> datetime of the last staged lead
+        self.summary = {"staged": 0, "failed": 0, "cycles": [], "nhem": 0}
+
+    # --- state ------------------------------------------------------------------------------
+    def load(self, cycle):
+        if cycle not in self.state:
+            body = self.storage.get(stage.done_key(cycle))
+            record = json.loads(body.decode("utf-8")) if body else {}
+            leads = set(record.get("leads", ()))
+            # A list written before the ingest collected nhem: the charts fetched those leads themselves.
+            given_up = record["nhem_failed"] if "nhem" in record else leads & set(stage.NHEM_LEADS)
+            handovers = record.get("handovers") if isinstance(record.get("handovers"), dict) else {}
+            self.state[cycle] = {"leads": leads, "failed": set(), "nhem": set(record.get("nhem", ())),
+                                 "nhem_failed": set(given_up), "handovers": dict(handovers)}
+            try:
+                self.progress[cycle] = datetime.fromisoformat(record["progress"])
+            except (KeyError, TypeError, ValueError):
+                pass
+        return self.state[cycle]
+
+    def beat(self, cycle, complete=False):
+        record = self.state[cycle]
+        self.storage.put(stage.done_key(cycle), stage.state_body(cycle, record["leads"], record["failed"],
+                                                                  complete, self.now(), self.progress.get(cycle),
+                                                                  record["nhem"], record["nhem_failed"],
+                                                                  record.get("handovers") or None),
+                         cache_control=stage.FRESH, content_type="application/json")
+        self.last_beat[cycle] = self.clock()
+
+    # --- one lead ---------------------------------------------------------------------------
+    def stage_lead(self, cycle, lead):
+        """Download, decode and upload one lead; NotReady when KMA has not published it."""
+        started = self.clock()
+        path = self.files.get(cycle, lead)
+        downloaded = self.clock()
+        size = os.path.getsize(path)
+        try:
+            # The charts first (user 12-21: the charts matter more than the Meteogram).
+            chart = self.stage_chart(path, cycle, lead) if stage.chart_lead(lead) else None
+            previous = mg.previous_lead("ecmwf", cycle, lead)
+            fields = ecmwf_kma.decode(path, lead, previous, upper=lead in self.upper_leads, meteogram_upper=True)
+            blob = stage.pack(stage.crop(fields), cycle, lead)
+            self.storage.put(stage.lead_key("mg", cycle, lead), blob, cache_control=stage.IMMUTABLE,
+                             content_type="application/octet-stream", max_bytes=stage.MAX_BYTES)
+        finally:
+            os.unlink(path)
+        self.emit({"event": "ecmwf_ingest_lead", "cycle": cycle, "lead": lead, "bytes": size,
+                   "download_seconds": round(downloaded - started, 1),
+                   "process_seconds": round(self.clock() - downloaded, 1), "stage_bytes": len(blob),
+                   "chart": chart, "published_after_cycle_min": round((self.now() - parse(cycle)).total_seconds() / 60)})
+
+    def stage_chart(self, path, cycle, lead):
+        """The chart decode for the Korea diagnostics; a failure here never fails the lead."""
+        try:
+            from .. import apihub_ecmwf
+            fields = apihub_ecmwf.decode(path, "asia", cycle, lead)
+            blob = stage.pack(fields, cycle, lead)
+            self.storage.put(stage.lead_key("asia", cycle, lead), blob, cache_control=stage.IMMUTABLE,
+                             content_type="application/octet-stream", max_bytes=stage.MAX_BYTES)
+            return len(blob)
+        except Exception as error:
+            self.emit({"event": "ecmwf_ingest_chart_skipped", "cycle": cycle, "lead": lead,
+                       "error": type(error).__name__, "detail": str(error)[:160]})
+            return None
+
+    def nhem_pending(self, cycle):
+        record = self.state[cycle]
+        return [lead for lead in stage.NHEM_LEADS if lead in record["leads"]
+                and lead not in record["nhem"] and lead not in record["nhem_failed"]]
+
+    def stage_nhem(self, cycle, deadline):
+        """Fetch the hemisphere files whose Asia lead is staged; never raises for a failed one."""
+        from .. import apihub_ecmwf
+        record = self.state[cycle]
+        for lead in self.nhem_pending(cycle):
+            if self.now() - parse(cycle) > timedelta(hours=GIVE_UP_HOURS):
+                self.give_up_nhem(cycle, lead, "late")
+                continue
+            if self.clock() >= deadline:
+                return
+            started = self.clock()
+            try:
+                path = self.files.get(cycle, lead, "nhem")
+                downloaded = self.clock()
+                try:
+                    size = os.path.getsize(path)
+                    blob = stage.pack(apihub_ecmwf.decode(path, "nhem", cycle, lead), cycle, lead)
+                finally:
+                    os.unlink(path)
+                self.storage.put(stage.lead_key("nhem", cycle, lead), blob, cache_control=stage.IMMUTABLE,
+                                 content_type="application/octet-stream", max_bytes=stage.MAX_BYTES)
+            except Exception as error:
+                if isinstance(error, base.NotReady) and not isinstance(error, base.SourceDeferred):
+                    return  # published in order, a little after the Asia file: ask again next pass
+                reason = str(getattr(error, "reason", error))[:160]
+                if reason.startswith(("kma_ecmwf_http_403", "kma_ecmwf_quota")):
+                    return  # the daily quota: the Asia leads wait for the reset the same way
+                count = self.nhem_attempts[cycle, lead] = self.nhem_attempts.get((cycle, lead), 0) + 1
+                self.emit({"event": "ecmwf_ingest_nhem_error", "cycle": cycle, "lead": lead, "attempt": count,
+                           "error": type(error).__name__, "detail": reason})
+                if count >= LEAD_ATTEMPTS:
+                    self.give_up_nhem(cycle, lead, reason)
+                return
+            record["nhem"].add(lead)
+            self.progress[cycle] = self.now()
+            self.summary["nhem"] += 1
+            self.beat(cycle)
+            self.emit({"event": "ecmwf_ingest_nhem", "cycle": cycle, "lead": lead, "bytes": size,
+                       "download_seconds": round(downloaded - started, 1),
+                       "process_seconds": round(self.clock() - downloaded, 1), "stage_bytes": len(blob)})
+
+    def give_up_nhem(self, cycle, lead, reason):
+        self.state[cycle]["nhem_failed"].add(lead)
+        self.emit({"event": "ecmwf_ingest_nhem_gave_up", "cycle": cycle, "lead": lead, "reason": reason})
+        self.beat(cycle)
+
+    # --- loop -------------------------------------------------------------------------------
+    def pass_cycle(self, cycle, deadline):
+        """Stage every published lead of ``cycle`` in order; returns True when all are staged or given up."""
+        record = self.load(cycle)
+        self.stage_nhem(cycle, deadline)
+        for lead in mg.leads("ecmwf", cycle):
+            if lead in record["leads"] or lead in record["failed"]:
+                continue
+            if self.clock() >= deadline:
+                return False
+            try:
+                self.stage_lead(cycle, lead)
+            except base.SourceDeferred as error:
+                # Quota (HTTP 403), server errors, timeouts: never a lead failure. Stop this pass and wait.
+                reason = str(getattr(error, "reason", error))[:80]
+                event = {"event": "ecmwf_ingest_deferred", "cycle": cycle, "lead": lead, "reason": reason}
+                if network_failure(reason):
+                    # No answer at all: retry soon instead of the quota backoff.
+                    self.delay = NETWORK_RETRY_SECONDS
+                    if self.network_since is None:
+                        self.network_since = self.clock()
+                    failing = self.clock() - self.network_since
+                    event.update(failing_seconds=round(failing), addresses=addresses())
+                    publishing = record["leads"] or self.now() - parse(cycle) >= timedelta(hours=FIRST_FILE_HOURS)
+                    handed = int(record.get("handovers", {}).get("count", 0))
+                    limit = min(NETWORK_STUCK_SECONDS * 2 ** handed, NETWORK_STUCK_MAX_SECONDS)
+                    if publishing and failing >= limit:
+                        queued = self.successor()
+                        if queued is False:
+                            # Nobody would take over: keep trying here (the Worker queues one within 10 min).
+                            self.emit({**event, "event": "ecmwf_ingest_network_stuck_staying", "limit_seconds": limit})
+                        else:
+                            self.stuck = True
+                            record["handovers"] = {"count": handed + 1, "at": self.now().isoformat(timespec="seconds")}
+                            self.beat(cycle)
+                            self.emit({**event, "event": "ecmwf_ingest_network_stuck", "limit_seconds": limit,
+                                       "handovers": handed + 1, "successor_queued": queued})
+                            return False
+                else:
+                    # HTTP 403/429/5xx: wait longer each time, so a spent quota costs a few tiny requests.
+                    self.network_since = None
+                    self.delay = BACKOFF_SECONDS[min(self.deferrals, len(BACKOFF_SECONDS) - 1)]
+                    self.deferrals += 1
+                    until = getattr(self.files, "blocked_until", None)
+                    if until is not None:   # quota spent: nothing to ask before the reset
+                        self.delay = max(self.delay, (until - self.now()).total_seconds())
+                self.emit({**event, "wait_seconds": self.delay})
+                return False
+            except base.NotReady:
+                self.network_since = None
+                self.delay, self.deferrals = POLL_SECONDS, 0
+                if self.now() - parse(cycle) > timedelta(hours=GIVE_UP_HOURS):
+                    record["failed"].add(lead)
+                    self.emit({"event": "ecmwf_ingest_gave_up", "cycle": cycle, "lead": lead})
+                    continue
+                return False  # files are published in order: later leads are not out either
+            except (ecmwf_kma.KmaEcmwfError, ValueError, OSError, KeyError) as error:
+                count = self.attempts[cycle, lead] = self.attempts.get((cycle, lead), 0) + 1
+                self.emit({"event": "ecmwf_ingest_error", "cycle": cycle, "lead": lead, "attempt": count,
+                           "error": type(error).__name__, "detail": str(error)[:160]})
+                if count >= LEAD_ATTEMPTS:
+                    record["failed"].add(lead)
+                    self.summary["failed"] += 1
+                    self.beat(cycle)
+                continue
+            record["leads"].add(lead)
+            record["handovers"] = {}    # connected again: the next stuck run waits the shortest time
+            self.progress[cycle] = self.now()
+            self.network_since = None
+            self.delay, self.deferrals = POLL_SECONDS, 0
+            self.summary["staged"] += 1
+            self.beat(cycle)
+            if lead in stage.NHEM_LEADS:
+                self.stage_nhem(cycle, deadline)
+        return not self.nhem_pending(cycle)
+
+    def run(self, deadline, order=None):
+        order = order or cycles(self.now())
+        self.cleanup()
+        for cycle in order:
+            self.load(cycle)
+        pending = [cycle for cycle in order if not self.done(cycle)]
+        while pending and self.clock() < deadline and not self.stuck:
+            for cycle in list(pending):
+                if self.pass_cycle(cycle, deadline):
+                    self.beat(cycle, complete=True)
+                    pending.remove(cycle)
+                    self.emit({"event": "ecmwf_ingest_complete", "cycle": cycle,
+                               "leads": len(self.state[cycle]["leads"]), "failed": sorted(self.state[cycle]["failed"])})
+                if self.stuck:
+                    break
+            if not pending or self.clock() >= deadline or self.stuck:
+                break
+            for cycle in pending:
+                if self.clock() - self.last_beat.get(cycle, -1e9) >= HEARTBEAT_SECONDS:
+                    self.beat(cycle)
+            self.sleep(max(0.0, min(self.delay, deadline - self.clock())))
+        self.summary["cycles"] = [{"cycle": cycle, "leads": len(self.state[cycle]["leads"]),
+                                   "failed": len(self.state[cycle]["failed"])} for cycle in order]
+        if self.stuck:
+            # Leave now: the run the Worker keeps queued starts on another runner (another address).
+            self.summary["stopped"] = "network_stuck"
+        self.emit({"event": "ecmwf_ingest_summary", **self.summary})
+        return self.summary
+
+    def done(self, cycle):
+        """All leads staged already (a previous run finished the cycle)."""
+        record = self.state[cycle]
+        return all(lead in record["leads"] for lead in mg.leads("ecmwf", cycle)) and not self.nhem_pending(cycle)
+
+    def cleanup(self):
+        """Delete staged cycles older than KEEP_HOURS (their done.json lists what to remove)."""
+        limit = self.now() - timedelta(hours=KEEP_HOURS)
+        day = limit.replace(hour=limit.hour // 12 * 12, minute=0, second=0, microsecond=0)
+        for step in range(4):
+            cycle = (day - timedelta(hours=12 * step)).strftime("%Y%m%d%H")
+            body = self.storage.get(stage.done_key(cycle))
+            if not body:
+                continue
+            try:
+                record = json.loads(body.decode("utf-8"))
+            except ValueError:
+                record = {}
+            leads = record.get("leads", [])
+            for lead in leads:
+                for kind in ("mg", "asia"):
+                    self.storage.delete(stage.lead_key(kind, cycle, lead))
+            for lead in record.get("nhem", []):
+                self.storage.delete(stage.lead_key("nhem", cycle, lead))
+            self.storage.delete(stage.done_key(cycle))
+            self.emit({"event": "ecmwf_ingest_expired", "cycle": cycle, "leads": len(leads)})

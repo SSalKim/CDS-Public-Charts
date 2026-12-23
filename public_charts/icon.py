@@ -36,7 +36,9 @@ FIELD_SECONDS = 60
 FIELD_CONNECTIONS = 4
 SURFACE = {"pressure_msl": "PMSL", "surface_pressure": "PS", "terrain_height": "HSURF",
            "temperature_2m": "T_2M", "dewpoint_2m": "TD_2M", "relative_humidity_2m": "RELHUM_2M",
-           "wind_u_10m": "U_10M", "wind_v_10m": "V_10M", "precipitation": "TOT_PREC"}
+           "wind_u_10m": "U_10M", "wind_v_10m": "V_10M", "precipitation": "TOT_PREC",
+           "precipitable_water": "TQV"}
+CONSTANT = {"HSURF", "FR_LAND"}
 PRESSURE = {"geopotential": "FI", "temperature": "T", "wind_u": "U", "wind_v": "V",
             "relative_humidity": "RELHUM"}
 
@@ -206,8 +208,9 @@ def field_tokens(wanted):
 
 
 class IconProvider:
-    def __init__(self, client, grid_root=None):
+    def __init__(self, client, grid_root=None, *, bounds=None):
         self.client = client
+        self.bounds = tuple(BOUNDS if bounds is None else bounds)
         self.grid_root = Path(grid_root or os.environ.get("PUBLIC_CHARTS_ICON_GRID_DIR", client.root.parent / "icon-grid"))
         self.field_cache_root = os.environ.get("PUBLIC_CHARTS_FIELD_CACHE_DIR")
 
@@ -234,9 +237,20 @@ class IconProvider:
         return fields
 
     def field(self, cycle, hour, parameter, level=None):
+        from . import grib_stage
+        constant = parameter in CONSTANT
+        url = source_url(cycle, hour, parameter, level, constant=constant)
+        staged = grib_stage.icon_lookup(url, cycle, hour, parameter, level, self.bounds)
+        if staged is not None:
+            return staged
+        result = self._field(cycle, hour, parameter, level)
+        grib_stage.icon_record(url, cycle, hour, parameter, level, result)
+        return result
+
+    def _field(self, cycle, hour, parameter, level=None):
         from . import field_cache
         signature = {"version":1,"grid_version":GRID_VERSION,"cycle":cycle,"hour":hour,
-                     "parameter":parameter,"level":level,"bounds":list(BOUNDS),"spacing":.125}
+                     "parameter":parameter,"level":level,"bounds":list(self.bounds),"spacing":.125}
         if self.field_cache_root:
             cached = field_cache.read(self.field_cache_root,signature)
             if cached is not None:
@@ -245,12 +259,13 @@ class IconProvider:
                 self.client.field_cache_hits = getattr(self.client,"field_cache_hits",0)+1
                 return Decoded(data,lat,lon,meta)
         record_start = len(self.client.records)
-        constant = parameter == "HSURF"
+        constant = parameter in CONSTANT
         values, meta = native(self.client, cycle, hour, parameter, level, constant=constant)
-        identity = (str(self.grid_root.resolve()), meta["uuidOfHGrid"], len(values))
+        identity = (str(self.grid_root.resolve()), meta["uuidOfHGrid"], len(values), self.bounds)
         with _GRID_LOCK:
             if identity not in _REMAPPERS:
-                _REMAPPERS[identity] = IconRemapper(self.client, cycle, meta["uuidOfHGrid"], len(values), self.grid_root)
+                _REMAPPERS[identity] = IconRemapper(self.client, cycle, meta["uuidOfHGrid"], len(values), self.grid_root,
+                                                    bounds=self.bounds)
             remap = _REMAPPERS[identity]
         data = remap(values)
         unit = meta["units"]
@@ -269,6 +284,8 @@ class IconProvider:
             raise ValueError("Expected ICON relative humidity in percent")
         elif parameter == "HSURF" and unit != "m":
             raise ValueError("Expected ICON terrain height in m")
+        elif parameter == "TQV" and unit not in {"kg m**-2", "kg m-2"}:
+            raise ValueError("Expected ICON column water vapour in kg/m2")
         elif parameter in {"TOT_PREC", "SNOW_GSP", "SNOW_CON"}:
             if unit not in {"kg m**-2", "kg m-2", "mm"} or meta["stepType"] != "accum":
                 raise ValueError("Expected ICON accumulated precipitation mass")

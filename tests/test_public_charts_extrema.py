@@ -189,3 +189,42 @@ class ExtremaTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SmoothingReuseTest(unittest.TestCase):
+    """12-21: the smoothings are reused within a chart; results must not change."""
+
+    def test_cached_search_equals_fresh_search(self):
+        rng = np.random.default_rng(3)
+        latitude, longitude = np.linspace(20, 50, 61), np.linspace(110, 150, 81)
+        value = 1010 + 8 * np.sin(np.add.outer(latitude / 4, longitude / 6)) + rng.normal(0, .3, (61, 81))
+        mask = np.ones_like(value, dtype=bool)
+        mask[:5] = False
+        cache = {}
+        for radius in (300, 600):
+            for high in (True, False):
+                for prominence in (1, .5):
+                    for valid in (None, mask):
+                        fresh = extrema_candidates(value, latitude, longitude, radius, prominence, high, valid,
+                                                   smooth_km=100)
+                        cached = extrema_candidates(value, latitude, longitude, radius, prominence, high, valid,
+                                                    smooth_km=100, cache=cache)
+                        self.assertEqual(fresh, cached)
+        # one smoothing per mask, one background per mask and radius, one search per those and direction
+        self.assertEqual(len(cache), 2 + 4 + 8)
+
+    def test_display_fields_reuse_keeps_values(self):
+        from public_charts import quality
+        latitude, longitude = np.linspace(30, 45, 31), np.linspace(120, 140, 41)
+        terrain = np.zeros((31, 41))
+        terrain[10:20, 10:20] = 3000
+        arrays = {"latitude": latitude, "longitude": longitude, "terrain_height": terrain,
+                  "geopotential_850": np.full((31, 41), 1500 * 9.80665), "temperature_850": np.add.outer(latitude, longitude)}
+        first = quality.display_fields(dict(arrays), "2026122100", "hkor", model_id="ukmo")
+        again = quality.display_fields(dict(arrays), "2026122100", "hkor", model_id="ukmo")
+        self.assertIsNot(first, again)
+        for key in first:
+            np.testing.assert_array_equal(first[key], again[key])
+        changed = dict(arrays, temperature_850=arrays["temperature_850"] + 1)
+        np.testing.assert_array_equal(quality.display_fields(changed, "2026122100", "hkor", model_id="ukmo")["temperature_850"],
+                                      quality._display_fields(changed, "2026122100", "hkor", model_id="ukmo")["temperature_850"])

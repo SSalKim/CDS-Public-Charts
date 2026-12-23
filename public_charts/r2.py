@@ -20,16 +20,25 @@ from urllib.parse import quote
 
 import requests
 
-from . import policy
+from . import policy, r2_keys, r2_refusals
+from .r2_keys import R2Error
 
 SCHEMA = 2
-INDEX_KEY = "manifest/index.json"
+INDEX_KEY = r2_keys.MANIFEST_INDEX
 INDEX_CACHE = "public, max-age=15"
 IMMUTABLE_CACHE = "public, max-age=31536000, immutable"
-MIN_INDEX_SECONDS = 30
-# A fresh process re-uploads every run fragment (about 55 small PUTs). One at a time that took
-# about 25 s at the start of each run and again in the final publication step, so fragments go up
-# on a few connections; the index is still written only after all of them succeeded.
+# Never above the coordinator's --publish-interval-seconds (20): a longer spacing defers every other
+# snapshot. At 30 s, charts reached the page's index a median 35 s after their encode while the log said
+# 20 s (12-20/21, 18,147 charts). 15 s until 12-22; 20 s writes about a fifth fewer index and fragment
+# objects (R2 Class A, free below 1 M a month) for ~3 s of median delay.
+MIN_INDEX_SECONDS = 20
+# The bucket's lifecycle rule deletes manifest/runs/ objects two days after upload, while a run whose
+# charts do not change keeps its revision for as long as it is retained (CMC: five 12-hourly cycles).
+# The index records when each listed fragment was last uploaded, and a fragment is uploaded again
+# once that is this old, so every listed fragment stays at least a day inside the rule. Before this
+# every process re-uploaded all ~55 fragments (twice per production run, ~3.6k Class A writes/day).
+FRAGMENT_REUPLOAD_SECONDS = 24 * 3600
+# Fragments go up on a few connections; the index is still written only after all of them succeeded.
 FRAGMENT_UPLOAD_WORKERS = 8
 # Rewrite an unchanged index periodically so readers can trust generated_at as a clock.
 INDEX_REFRESH_SECONDS = 300
@@ -39,13 +48,12 @@ ENV_PREFIX = "PUBLIC_CHARTS_R2_"
 IMAGE_STORE = "drive"
 DRIVE_URL = "https://drive.usercontent.google.com/download?id={}&export=view&authuser=0"
 EXTRA_FIELDS = ("kma_confirmed_at", "kma_reference_hour", "r2")
-RUN_PATTERN = re.compile(r"(aifs|gfs|aigfs|cmc|ecmwf|icon|ukmo)/\d{10}\Z")
+# Every model of policy.RETENTION, so a new one can be stored from its first image.
+MODELS = "|".join(map(re.escape, policy.RETENTION))
+RUN_PATTERN = re.compile(rf"({MODELS})/\d{{10}}\Z")
 # charts/{model}/{cycle}/{model}_{domain}_{product}_s{HHH}_{cycle}_{digest}.webp, immutable.
-IMAGE_NAME = re.compile(r"(aifs|gfs|aigfs|cmc|ecmwf|icon|ukmo)_(asia|hkor)_([a-z0-9]+)_s(\d{3})_(\d{10})_([a-f0-9]{16})\.webp\Z")
-KEY_PATTERN = re.compile(r"manifest/(?:index|runs/[a-z]+/\d{10}\.[a-f0-9]{16})\.json\Z"
-                         r"|charts/[a-z]+/\d{10}/[a-z0-9_]+\.webp\Z"
-                         r"|state/(?:state|manifest)\.json\.gz\Z"
-                         r"|status/releases\.json\Z")
+IMAGE_NAME = re.compile(rf"({MODELS})_(asia|hkor)_([a-z0-9]+)_s(\d{{3}})_(\d{{10}})_([a-f0-9]{{16}})\.webp\Z")
+KEY_PATTERN = r2_keys.PATTERN   # object names are declared in r2_keys.py
 IMAGE_MODES = ("off", "dual", "only")
 # R2-only images: rows use this storage account and a synthetic file ID; the object is served from
 # the bucket's custom domain. Drive receives an image only when its R2 upload failed.
@@ -57,11 +65,8 @@ PUBLIC_BASE = "https://cds.uzo1o1.party/"
 LEGACY_PUBLIC_BASES = ("https://cds4.uzo1o1.party/",)
 
 
-class R2Error(RuntimeError):
-    def __init__(self, message, *, operation=None, http_status=None):
-        super().__init__(message)
-        self.details = {key: value for key, value in
-                        {"operation": operation, "http_status": http_status}.items() if value is not None}
+MULTIPART_THRESHOLD = 96 * 1024 ** 2
+MULTIPART_PART_BYTES = 64 * 1024 ** 2
 
 
 def _hmac(key, text):
@@ -69,7 +74,7 @@ def _hmac(key, text):
 
 
 def sigv4_headers(method, host, path, headers, payload_hash, access_key, secret_key, *,
-                  region="auto", service="s3", now=None):
+                  region="auto", service="s3", now=None, query=""):
     """Return request headers with an AWS Signature Version 4 Authorization header.
 
     ``path`` must already be URI-encoded.  Every header in ``headers`` is signed.
@@ -79,7 +84,7 @@ def sigv4_headers(method, host, path, headers, payload_hash, access_key, secret_
     signed = {name.lower(): " ".join(str(value).strip().split()) for name, value in headers.items()}
     signed.update({"host": host, "x-amz-content-sha256": payload_hash, "x-amz-date": amz_date})
     names = sorted(signed)
-    canonical = "\n".join([method, path, "", *(f"{name}:{signed[name]}" for name in names), "",
+    canonical = "\n".join([method, path, query, *(f"{name}:{signed[name]}" for name in names), "",
                            ";".join(names), payload_hash])
     scope = f"{day}/{region}/{service}/aws4_request"
     string_to_sign = "\n".join(["AWS4-HMAC-SHA256", amz_date, scope,
@@ -110,23 +115,25 @@ class R2Client:
         self.reads = 0
         self.counter_lock = threading.Lock()
 
-    def _request(self, method, key, body=b"", headers=None):
-        if not KEY_PATTERN.fullmatch(key):
-            raise R2Error("Unexpected R2 object key", operation=method.lower())
+    def _request(self, method, key, body=b"", headers=None, query=None, timeout=(10, 30)):
+        r2_keys.check(key, method.lower())
         path = "/" + quote(self.bucket) + "/" + quote(key, safe="/-_.~")
+        canonical_query = "&".join(f"{quote(str(name), safe='-_.~')}={quote(str(value), safe='-_.~')}"
+                                   for name, value in sorted((query or {}).items()))
+        url = f"https://{self.host}{path}" + (f"?{canonical_query}" if canonical_query else "")
         payload_hash = hashlib.sha256(body).hexdigest()
         last = None
         for attempt in range(self.attempts):
             signed = sigv4_headers(method, self.host, path, headers or {}, payload_hash,
-                                   self.access_key, self.secret_key)
+                                   self.access_key, self.secret_key, query=canonical_query)
             try:
-                response = self.http.request(method, f"https://{self.host}{path}", data=body or None,
-                                             headers=signed, timeout=(10, 30), allow_redirects=False)
+                response = self.http.request(method, url, data=body or None,
+                                             headers=signed, timeout=timeout, allow_redirects=False)
             except requests.RequestException as error:
                 last = R2Error(f"R2 transport failed: {type(error).__name__}", operation=method.lower())
             else:
                 with self.counter_lock:
-                    if method == "PUT":
+                    if method in ("PUT", "POST"):
                         self.writes += 1
                     else:
                         self.reads += 1
@@ -140,13 +147,78 @@ class R2Client:
                 self.sleep(2 ** attempt)
         raise last
 
-    def put(self, key, body, *, cache_control, content_type="application/json", max_bytes=MAX_OBJECT_BYTES):
+    def put(self, key, body, **options):
+        try:
+            self._put(key, body, **options)
+        except R2Error as error:
+            r2_refusals.note(key, error)   # reaches the user through the stall alert
+            raise
+
+    def _put(self, key, body, *, cache_control, content_type="application/json", max_bytes=MAX_OBJECT_BYTES):
         if len(body) > max_bytes:
             raise R2Error("R2 object exceeds its byte limit", operation="put")
+        if len(body) > MULTIPART_THRESHOLD:
+            self.put_multipart(key, body, cache_control=cache_control, content_type=content_type)
+            return
         self._request("PUT", key, body, {"cache-control": cache_control, "content-type": content_type})
 
+    def put_multipart(self, key, body, *, cache_control, content_type, part_bytes=MULTIPART_PART_BYTES):
+        """S3 multipart upload for large objects (e.g. the ~1.1 GB meteogram DEM): one long single PUT
+        drops its connection, so the body goes in parts that are each retried on their own."""
+        response = self._request("POST", key, b"", {"cache-control": cache_control, "content-type": content_type},
+                                 query={"uploads": ""})
+        match = re.search(r"<UploadId>([^<]+)</UploadId>", response.text)
+        if not match:
+            raise R2Error("R2 multipart upload returned no UploadId", operation="post")
+        upload = match.group(1)
+        try:
+            parts = []
+            for number, start in enumerate(range(0, len(body), part_bytes), 1):
+                part = self._request("PUT", key, bytes(body[start:start + part_bytes]),
+                                     query={"partNumber": number, "uploadId": upload}, timeout=(10, 300))
+                etag = part.headers.get("ETag") or part.headers.get("etag")
+                if not etag:
+                    raise R2Error("R2 multipart part returned no ETag", operation="put")
+                parts.append((number, etag))
+            xml = "<CompleteMultipartUpload>" + "".join(
+                f"<Part><PartNumber>{number}</PartNumber><ETag>{etag}</ETag></Part>" for number, etag in parts
+            ) + "</CompleteMultipartUpload>"
+            self._request("POST", key, xml.encode(), {"content-type": "application/xml"},
+                          query={"uploadId": upload}, timeout=(10, 120))
+        except Exception:
+            try:
+                self._request("DELETE", key, query={"uploadId": upload})
+            except R2Error:
+                pass
+            raise
+
+    def signed_put(self, key, seconds, *, now=None):
+        """An address that stores exactly this object for ``seconds``, for a worker that holds no R2 key."""
+        r2_keys.check(key, "put")
+        now = now or datetime.now(timezone.utc)
+        path = "/" + quote(self.bucket) + "/" + quote(key, safe="/-_.~")
+        amz_date, day = now.strftime("%Y%m%dT%H%M%SZ"), now.strftime("%Y%m%d")
+        scope = f"{day}/auto/s3/aws4_request"
+        query = "&".join(f"{name}={quote(value, safe='-_.~')}" for name, value in (
+            ("X-Amz-Algorithm", "AWS4-HMAC-SHA256"), ("X-Amz-Credential", f"{self.access_key}/{scope}"),
+            ("X-Amz-Date", amz_date), ("X-Amz-Expires", str(int(seconds))), ("X-Amz-SignedHeaders", "host")))
+        canonical = "\n".join(["PUT", path, query, f"host:{self.host}", "", "host", "UNSIGNED-PAYLOAD"])
+        text = "\n".join(["AWS4-HMAC-SHA256", amz_date, scope, hashlib.sha256(canonical.encode()).hexdigest()])
+        secret = _hmac(_hmac(_hmac(_hmac(("AWS4" + self.secret_key).encode(), day), "auto"), "s3"), "aws4_request")
+        signature = hmac.new(secret, text.encode(), hashlib.sha256).hexdigest()
+        return f"https://{self.host}{path}?{query}&X-Amz-Signature={signature}"
+
+    def delete(self, key):
+        self._request("DELETE", key)
+
     def get(self, key, *, max_bytes=MAX_OBJECT_BYTES):
-        response = self._request("GET", key)
+        try:
+            response = self._request("GET", key)
+        except R2Error as error:
+            # Jobs that merge into an object read it first: a key outside the rules is refused here.
+            if r2_refusals.reason(error) == "rule":
+                r2_refusals.note(key, error)
+            raise
         if response.status_code == 404:
             return None
         if len(response.content) > max_bytes:
@@ -205,7 +277,15 @@ def image_name(model, cycle, hour, product, domain, sha256):
 
 
 def image_key(model, cycle, name):
-    return f"charts/{model}/{cycle}/{name}"
+    return r2_keys.CHART_IMAGE(model, cycle, name)
+
+
+class ImageNotStored(RuntimeError):
+    """R2 did not take one chart image and there is no other place for it."""
+
+    def __init__(self, chart_key, reason):
+        super().__init__(f"R2 did not store a chart image ({reason})")
+        self.chart_key, self.reason = chart_key, reason
 
 
 class ImageMirror:
@@ -227,7 +307,8 @@ class ImageMirror:
             self.local.client = self.client_factory()
         return self.local.client
 
-    def mirror(self, path, chart_key, sha256):
+    def mirror(self, path, chart_key, sha256, *, only=False):
+        """The R2 name, or ``None`` after a failure; with ``only`` a failure raises ImageNotStored."""
         match = policy.KEY_PATTERN.fullmatch(chart_key or "")
         try:
             if not match:
@@ -245,6 +326,10 @@ class ImageMirror:
                 self.failures += 1
             self.emit({"event": "r2_image_failed", "key": chart_key, "error": type(error).__name__,
                        "message": str(error)[:200], **(error.details if isinstance(error, R2Error) else {})})
+            if not isinstance(error, R2Error):   # refused before R2Client.put could note it
+                r2_refusals.note_reason(r2_refusals.chart_family(str(chart_key).split("/")[0]), r2_refusals.reason(error))
+            if only:
+                raise ImageNotStored(chart_key, r2_refusals.reason(error)) from error
             return None
         with self.lock:
             self.writes += 1
@@ -281,7 +366,7 @@ def state_client_from_env(env=None):
 def state_key(name):
     if name not in STATE_NAMES:
         raise ValueError("Only state.json and manifest.json are private state")
-    return f"state/{name}.gz"
+    return r2_keys.STATE(name)
 
 
 class StateMirroredStore:
@@ -362,7 +447,7 @@ def encode(value):
 
 def fragment_key(run, rev):
     model, cycle = run.split("/")
-    return f"manifest/runs/{model}/{cycle}.{rev}.json"
+    return r2_keys.MANIFEST_RUN(model, cycle, rev)
 
 
 def split_manifest(manifest):
@@ -400,22 +485,44 @@ def revision(fragment):
     return hashlib.sha256(encode(fragment)).hexdigest()[:16]
 
 
-def build_index(models, revisions, counts, generated_at):
+def build_index(models, revisions, counts, generated_at, uploaded=None):
+    """``uploaded`` maps a run to the ISO time its fragment was last uploaded (readers ignore it)."""
+    uploaded = uploaded or {}
     return {"schema": SCHEMA, "pipeline_version": policy.PIPELINE_VERSION, "generated_at": generated_at,
             "images": IMAGE_STORE, "models": models,
-            "runs": {run: {"rev": revisions[run], "count": counts[run]} for run in sorted(revisions)}}
+            "runs": {run: {"rev": revisions[run], "count": counts[run],
+                           **({"uploaded": uploaded[run]} if run in uploaded else {})}
+                     for run in sorted(revisions)}}
+
+
+def _index_content(index):
+    """The part of an index that readers act on; upload times alone never force a rewrite."""
+    runs = index.get("runs") if isinstance(index.get("runs"), dict) else {}
+    return {"models": index.get("models"), "pipeline_version": index.get("pipeline_version"),
+            "runs": {run: {"rev": item.get("rev"), "count": item.get("count")}
+                     for run, item in runs.items() if isinstance(item, dict)}}
+
+
+def _parse_time(value):
+    try:
+        moment = datetime.fromisoformat(str(value))
+    except ValueError:
+        return None
+    return moment if moment.tzinfo is not None else None
 
 
 class R2Publisher:
     """Upload changed fragments, then swap the index; never raises from ``publish`` in-run."""
 
     def __init__(self, client, *, clock=time.monotonic, wall=None, emit=None,
-                 min_seconds=MIN_INDEX_SECONDS, refresh_seconds=INDEX_REFRESH_SECONDS):
+                 min_seconds=MIN_INDEX_SECONDS, refresh_seconds=INDEX_REFRESH_SECONDS,
+                 reupload_seconds=FRAGMENT_REUPLOAD_SECONDS):
         self.client, self.clock = client, clock
         self.wall = wall or (lambda: datetime.now(timezone.utc))
         self.emit = emit or (lambda item: print(json.dumps(item), flush=True))
         self.min_seconds, self.refresh_seconds = min_seconds, refresh_seconds
-        self.uploaded = set()
+        self.reupload_seconds = reupload_seconds
+        self.uploaded = {}  # fragment key -> aware datetime of its last known upload
         self.published = None
         self.last_write = None
         self.loaded = False
@@ -432,11 +539,9 @@ class R2Publisher:
     def load(self):
         """Read the live index once (one Class B read) to know what is already published.
 
-        Its fragments are not trusted to exist: the bucket's lifecycle rule deletes
-        ``manifest/runs/`` objects two days after upload, while a run whose charts do not change
-        keeps the same revision for as long as it is retained (CMC: five 12-hourly cycles). So each
-        process uploads every fragment again on its first publish, which also restores any that
-        were removed; within the process unchanged fragments are not uploaded twice.
+        A listed fragment counts as present only while the index says it was uploaded less than
+        ``reupload_seconds`` ago (the lifecycle rule removes it two days after upload). One with
+        no, an unreadable or a future upload time is uploaded again on the first publish.
         """
         payload = self.client.get(INDEX_KEY)
         self.loaded = True
@@ -445,7 +550,23 @@ class R2Publisher:
         index = json.loads(payload)
         if index.get("schema") != SCHEMA or not isinstance(index.get("runs"), dict):
             return
-        self.published = {key: index.get(key) for key in ("models", "runs", "pipeline_version")}
+        self.published = _index_content(index)
+        # A new process goes on with the index's own clock: an unchanged index written minutes ago is not
+        # written again until its refresh is due.
+        written = _parse_time(index.get("generated_at"))
+        age = (self.wall() - written).total_seconds() if written is not None else -1
+        if 0 <= age < self.refresh_seconds:
+            self.last_write = self.clock() - age
+        for run, item in index["runs"].items():
+            if not isinstance(item, dict) or not RUN_PATTERN.fullmatch(run):
+                continue
+            moment = _parse_time(item.get("uploaded"))
+            if moment is not None and re.fullmatch(r"[a-f0-9]{16}", str(item.get("rev"))):
+                self.uploaded[fragment_key(run, item["rev"])] = moment
+
+    def _fresh(self, key, now):
+        moment = self.uploaded.get(key)
+        return moment is not None and 0 <= (now - moment).total_seconds() < self.reupload_seconds
 
     def publish(self, manifest, *, force=False):
         """Return a status string; ``force`` bypasses the write coalescing window."""
@@ -460,18 +581,20 @@ class R2Publisher:
         models, fragments = split_manifest(manifest)
         revisions = {run: revision(fragment) for run, fragment in fragments.items()}
         counts = {run: len(fragment["charts"]) for run, fragment in fragments.items()}
-        candidate = build_index(models, revisions, counts, None)
-        content = {key: candidate[key] for key in ("models", "runs", "pipeline_version")}
-        # A fresh process always writes once, then only on change or the periodic clock refresh.
+        content = _index_content(build_index(models, revisions, counts, None))
+        # Only on change or the periodic clock refresh (load() starts that clock at the index's own time).
         if (content == self.published and self.last_write is not None
                 and now - self.last_write < self.refresh_seconds):
             self.dirty = False
             return "unchanged"
-        pending = [(fragment_key(run, revisions[run]), fragment) for run, fragment in fragments.items()
-                   if fragment_key(run, revisions[run]) not in self.uploaded]
-        self._upload_fragments(pending)
+        wall = self.wall()
+        pending = [(run, revisions[run], fragment) for run, fragment in fragments.items()
+                   if not self._fresh(fragment_key(run, revisions[run]), wall)]
+        self._upload_fragments(pending, wall)
         uploads = len(pending)
-        candidate["generated_at"] = self.wall().isoformat()
+        uploaded = {run: self.uploaded[fragment_key(run, rev)].isoformat(timespec="seconds")
+                    for run, rev in revisions.items()}
+        candidate = build_index(models, revisions, counts, wall.isoformat(), uploaded)
         body = encode(candidate)
         self.client.put(INDEX_KEY, body, cache_control=INDEX_CACHE)
         self.published, self.last_write, self.dirty = content, now, False
@@ -479,21 +602,22 @@ class R2Publisher:
                    "index_bytes": len(body), "r2_writes": self.client.writes, "r2_reads": self.client.reads})
         return "published"
 
-    def _upload_fragments(self, pending):
+    def _upload_fragments(self, pending, wall):
         """Upload fragments concurrently; raise the first failure once every upload has finished."""
         def upload(item):
-            key, fragment = item
+            run, rev, fragment = item
+            key = fragment_key(run, rev)
             self.client.put(key, encode(fragment), cache_control=IMMUTABLE_CACHE)
             return key
         if len(pending) < 2:
             for item in pending:
-                self.uploaded.add(upload(item))
+                self.uploaded[upload(item)] = wall
             return
         failure = None
         with ThreadPoolExecutor(min(FRAGMENT_UPLOAD_WORKERS, len(pending))) as pool:
             for future in [pool.submit(upload, item) for item in pending]:
                 try:
-                    self.uploaded.add(future.result())
+                    self.uploaded[future.result()] = wall
                 except Exception as error:
                     failure = failure or error
         if failure is not None:

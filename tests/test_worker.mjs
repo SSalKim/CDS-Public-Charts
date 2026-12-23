@@ -327,8 +327,8 @@ test("health endpoint and retired manual URLs never call GitHub", async () => {
   const health = await dispatcher.fetch(new Request("https://worker.example/"), env);
   assert.equal(health.status, 200);
   const status=await health.json();
-  assert.equal(status.version, "20261208-stale-queued-v3");
-  assert.deepEqual(status.crons,{charts:"*/1 * * * *",vtg:"9,19,29,39,49,59 * * * *"});
+  assert.equal(status.version, "20261219-ecmwf-ingest-v8");
+  assert.deepEqual(status.crons,{charts:"*/1 * * * *",vtg:"9,19,29,39,49,59 * * * *",meteogram:"4,14,24,34,44,54 * * * *"});
   for (const target of ["gdm", "gdm-check", "dmdw"]) {
     assert.equal((await dispatcher.fetch(new Request(`https://worker.example/?target=${target}`), env)).status, 410);
   }
@@ -370,4 +370,183 @@ test("a queued run stuck for hours no longer blocks dispatch", async () => {
     ? Response.json({ workflow_runs: [{ id: 44, status: "queued",
       created_at: new Date(Date.now() - 3 * 60 * 60 * 1000).toISOString() }] }) : null);
   assert.equal((await dispatcher.runTarget("charts", env)).skipped, false);
+});
+
+function watchdogFixture({ startedMinutes = 20, beat, beatStatus = 200, attempt = 1, waiting = null }) {
+  const calls = [];
+  const run = { id: 42, status: "in_progress", run_attempt: attempt, run_started_at: startedMinutesAgo(startedMinutes) };
+  const dispatcher = createDispatcher(async (url, options) => {
+    calls.push({ url, ...options });
+    if (url.startsWith("https://cds.uzo1o1.party/")) {
+      if (beat === undefined) return new Response("missing", { status: 404 });
+      return new Response(typeof beat === "string" ? beat : JSON.stringify(beat), { status: beatStatus });
+    }
+    if (options.method === "POST") return new Response(null, { status: /cancel$/.test(url) ? 202 : 204 });
+    const status = new URL(url).searchParams.get("status");
+    if (!status) return Response.json({ workflow_runs: [] });
+    if (status === "in_progress") return Response.json({ workflow_runs: [run] });
+    if (waiting && status === waiting.status) return Response.json({ workflow_runs: [waiting] });
+    return Response.json({ workflow_runs: [] });
+  }, () => NOW);
+  return { dispatcher, calls };
+}
+const beatMinutesAgo = (minutes, extra = {}) => ({ schema: 1, run_id: 42, attempt: 1,
+  loop_at: new Date(NOW - minutes * 60000).toISOString(), ...extra });
+
+test("a run whose heartbeat stopped eight minutes ago is cancelled instead of dispatched behind", async () => {
+  const { dispatcher, calls } = watchdogFixture({ beat: beatMinutesAgo(9) });
+  const result = await dispatcher.runTarget("charts", env);
+  assert.equal(result.ok, true);
+  assert.equal(result.watchdog, "cancel");
+  assert.equal(result.heartbeat_age_seconds, 540);
+  const posts = calls.filter(call => call.method === "POST");
+  assert.equal(posts.length, 1);
+  assert.match(posts[0].url, /SSalKim\/CDS-Public-Charts\/actions\/runs\/42\/cancel$/);
+  const probe = calls.find(call => call.url.startsWith("https://cds.uzo1o1.party/"));
+  assert.match(probe.url, /^https:\/\/cds\.uzo1o1\.party\/status\/coordinator\.json\?cb=\d+$/);
+  assert.equal(probe.headers.Authorization, undefined);
+});
+
+test("after twelve silent minutes the run is force-cancelled", async () => {
+  // A later attempt of the same run, with the next run already waiting behind it.
+  const { dispatcher, calls } = watchdogFixture({ beat: beatMinutesAgo(13, { attempt: 2 }), attempt: 2,
+    waiting: { id: 43, status: "pending" } });
+  const result = await dispatcher.runTarget("charts", env);
+  assert.equal(result.watchdog, "force-cancel");
+  const posts = calls.filter(call => call.method === "POST");
+  assert.equal(posts.length, 1);
+  assert.match(posts[0].url, /\/actions\/runs\/42\/force-cancel$/);
+});
+
+test("a fresh, foreign, missing or unreadable heartbeat or a young run never cancels", async () => {
+  for (const options of [
+    { beat: beatMinutesAgo(7) },
+    { beat: beatMinutesAgo(30, { run_id: 41 }) },
+    { beat: beatMinutesAgo(30, { attempt: 2 }) },
+    { beat: beatMinutesAgo(30, { loop_at: "not a time" }) },
+    { beat: "not json" },
+    { beat: beatMinutesAgo(30), beatStatus: 500 },
+    {},
+    { beat: beatMinutesAgo(30), startedMinutes: 9 }]) {
+    const { dispatcher, calls } = watchdogFixture(options);
+    const result = await dispatcher.runTarget("charts", env);
+    assert.equal(result.watchdog, undefined, JSON.stringify(options));
+    assert(!calls.some(call => call.method === "POST" && /cancel$/.test(call.url)), JSON.stringify(options));
+  }
+});
+
+test("a failed cancel request is reported", async () => {
+  const calls = [];
+  const run = { id: 42, status: "in_progress", run_attempt: 1, run_started_at: startedMinutesAgo(20) };
+  const dispatcher = createDispatcher(async (url, options) => {
+    calls.push({ url, ...options });
+    if (url.startsWith("https://cds.uzo1o1.party/")) return Response.json(beatMinutesAgo(9));
+    if (options.method === "POST") return new Response("no", { status: 403 });
+    const status = new URL(url).searchParams.get("status");
+    return Response.json({ workflow_runs: status === "in_progress" ? [run] : [] });
+  }, () => NOW);
+  const result = await dispatcher.runTarget("charts", env);
+  assert.equal(result.ok, false);
+  assert.equal(result.status, 403);
+  assert.equal(result.reason, "Silent chart run: cancel failed");
+});
+
+test("meteogram collect dispatches on its own ten-minute trigger", async () => {
+  const { dispatcher, calls } = fixture();
+  const pending = [];
+  dispatcher.scheduled({ cron: "4,14,24,34,44,54 * * * *" }, env, { waitUntil: task => pending.push(task) });
+  await Promise.all(pending);
+  const posts = calls.filter(call => call.method === "POST");
+  assert.equal(posts.length, 1);
+  assert.match(posts[0].url, /CDS-Public-Charts\/actions\/workflows\/meteogram.yml\/dispatches$/);
+  assert.deepEqual(JSON.parse(posts[0].body), { ref: "main", inputs: { command: "collect", dry_run: false } });
+});
+
+test("a waiting meteogram run, on any branch, prevents another dispatch", async () => {
+  for (const status of ["queued", "pending", "waiting", "requested"]) {
+    const { dispatcher, calls } = fixture((url, options) => options.method === "POST" ? null
+      : Response.json({ workflow_runs: [
+        { id: 6, status: "in_progress", head_branch: "main", created_at: new Date().toISOString() },
+        { id: 7, status, head_branch: "claude/x", created_at: new Date().toISOString() }] }));
+    const result = await dispatcher.runTarget("meteogram", env);
+    assert.equal(result.skipped, true, status);
+    assert.equal(result.run_id, 7);
+    assert(!calls.some(call => call.method === "POST"));
+  }
+});
+
+test("a running meteogram run with none waiting gets one more run queued behind it", async () => {
+  const { dispatcher, calls } = fixture((url, options) => options.method === "POST" ? null
+    : Response.json({ workflow_runs: [{ id: 9, status: "in_progress", created_at: new Date().toISOString() }] }));
+  const result = await dispatcher.runTarget("meteogram", env);
+  assert.equal(result.skipped, false);
+  assert.equal(result.behind_run_id, 9);
+  assert.equal(calls.filter(call => call.method === "POST").length, 1);
+});
+
+test("a meteogram run stuck unstarted for hours or an unreadable list behave like charts", async () => {
+  const old = new Date(Date.now() - 3 * 60 * 60 * 1000).toISOString();
+  let { dispatcher, calls } = fixture((url, options) => options.method === "POST" ? null
+    : Response.json({ workflow_runs: [{ id: 8, status: "queued", created_at: old }] }));
+  assert.equal((await dispatcher.runTarget("meteogram", env)).skipped, false);
+  ({ dispatcher, calls } = fixture((url, options) => options.method === "POST" ? null
+    : new Response("x", { status: 500 })));
+  const result = await dispatcher.runTarget("meteogram", env);
+  assert.equal(result.ok, false);
+  assert(!calls.some(call => call.method === "POST"));
+});
+
+test("verify obs rides the meteogram trigger once an hour, at minute 14", async () => {
+  for (const [minute, expected] of [[14, ["meteogram.yml", "verify.yml"]], [24, ["meteogram.yml"]]]) {
+    const { dispatcher, calls } = fixture();
+    const pending = [];
+    dispatcher.scheduled({ cron: "4,14,24,34,44,54 * * * *", scheduledTime: Date.UTC(2026, 11, 19, 5, minute) },
+      env, { waitUntil: task => pending.push(task) });
+    await Promise.all(pending);
+    const posts = calls.filter(call => call.method === "POST");
+    assert.deepEqual(posts.map(post => post.url.match(/workflows\/([^/]+)\/dispatches$/)[1]), expected);
+    if (minute === 14) {
+      assert.deepEqual(JSON.parse(posts[1].body), { ref: "main", inputs: { command: "obs", dry_run: false } });
+    }
+  }
+});
+
+test("any unfinished verify run prevents a verify obs dispatch", async () => {
+  const { dispatcher, calls } = fixture((url, options) => options.method === "POST" ? null
+    : Response.json({ workflow_runs: [{ id: 9, status: "queued", created_at: new Date().toISOString() }] }));
+  const result = await dispatcher.runTarget("verify-obs", env);
+  assert.equal(result.skipped, true);
+  assert.equal(result.reason, "A verify run is already active or waiting");
+  assert.match(calls[0].url, /verify.yml\/runs/);
+  assert(!calls.some(call => call.method === "POST"));
+});
+
+test("ecmwf ingest rides the meteogram trigger only in the APIHUB publication windows", async () => {
+  for (const [hour, minute, expected] of [[5, 24, ["meteogram.yml"]], [5, 34, ["meteogram.yml", "ecmwf_ingest.yml"]],
+    [8, 24, ["meteogram.yml", "ecmwf_ingest.yml"]], [8, 34, ["meteogram.yml"]],
+    [17, 44, ["meteogram.yml", "ecmwf_ingest.yml"]], [12, 4, ["meteogram.yml"]]]) {
+    const { dispatcher, calls } = fixture();
+    const pending = [];
+    dispatcher.scheduled({ cron: "4,14,24,34,44,54 * * * *", scheduledTime: Date.UTC(2026, 11, 19, hour, minute) },
+      env, { waitUntil: task => pending.push(task) });
+    await Promise.all(pending);
+    const posts = calls.filter(call => call.method === "POST");
+    assert.deepEqual(posts.map(post => post.url.match(/workflows\/([^/]+)\/dispatches$/)[1]), expected, `${hour}:${minute}`);
+    if (expected.length > 1) {
+      assert.deepEqual(JSON.parse(posts[1].body), { ref: "main", inputs: { dry_run: false, minutes: "55" } });
+    }
+  }
+});
+
+test("a waiting ecmwf ingest run prevents another and a running one gets one queued behind it", async () => {
+  let { dispatcher, calls } = fixture((url, options) => options.method === "POST" ? null
+    : Response.json({ workflow_runs: [{ id: 3, status: "queued", created_at: new Date().toISOString() }] }));
+  let result = await dispatcher.runTarget("ecmwf-ingest", env);
+  assert.equal(result.skipped, true);
+  assert.match(calls[0].url, /ecmwf_ingest.yml\/runs/);
+  ({ dispatcher, calls } = fixture((url, options) => options.method === "POST" ? null
+    : Response.json({ workflow_runs: [{ id: 4, status: "in_progress", created_at: new Date().toISOString() }] })));
+  result = await dispatcher.runTarget("ecmwf-ingest", env);
+  assert.equal(result.skipped, false);
+  assert.equal(result.behind_run_id, 4);
 });

@@ -31,6 +31,10 @@ KIM_PRODUCT_LAYOUT = {
     ("hkor", "gph500"): _NARROW_KOREA,
     ("hkor", "wnd850"): _NARROW_KOREA,
     ("hkor", "wnd925"): _NARROW_KOREA,
+    # Measured on KMA's KIM anlsfc/anltpw PNGs of 2026121406 +48 h.
+    ("asia", "anlsfc"): {"canvas": (899, 660), "frame": (1.5, 19.5, 856.5, 618.5), "bar": (874, 21, 887, 617)},
+    ("hkor", "anlsfc"): {"canvas": (641, 735)},
+    ("hkor", "anltpw"): {"canvas": (644, 735)},
 }
 WINTER_PANELS = 3
 # Latitude/longitude lines like KMA's: 1 px mid-gray dashes, about 3 px on and 2.5 px off.
@@ -344,13 +348,41 @@ KMA_CENTER_RULES = {
 # Korean precipitation: the 30% floor is taken against the heaviest amount within 300 km, so a lone
 # light maximum far from a heavy area is still labelled; at most 26 labels, spread by widening the spacing.
 KMA_NUMERIC_RULES = {
-    "asia": {"precipitation": {"radius": 260, "prominence": .4, "minimum": 1, "smooth_km": 45},
+    "asia": {"precipitable_water": {"radius": 600, "prominence": 3, "minimum": 20, "smooth_km": 60, "spacing_px": 90},"precipitation": {"radius": 260, "prominence": .4, "minimum": 1, "smooth_km": 45},
              "wind": {"radius": 450, "prominence": 4, "minimum": 0, "smooth_km": 45},
              "vorticity": {"radius": 500, "prominence": 2, "minimum": 5, "smooth_km": 45}},
-    "hkor": {"precipitation": {"radius": 60, "prominence": .15, "minimum": 1, "smooth_km": 10, "spacing_px": 60, "relative_minimum": .3, "relative_radius_km": 300, "limit": 26},
+    "hkor": {"precipitable_water": {"radius": 220, "prominence": 2, "minimum": 20, "smooth_km": 22, "spacing_px": 70},
+             "precipitation": {"radius": 60, "prominence": .15, "minimum": 1, "smooth_km": 10, "spacing_px": 60, "relative_minimum": .3, "relative_radius_km": 300, "limit": 26},
              "wind": {"radius": 200, "prominence": 2.5, "minimum": 0, "smooth_km": 22},
              "vorticity": {"radius": 220, "prominence": 1.2, "minimum": 4, "smooth_km": 22}},
 }
+
+
+# Surface moisture charts, colour bars sampled from KMA's KIM anlsfc/anltpw PNGs (2026121406 +48 h).
+# Dewpoint depression (C): the Asia map shades 0-4 by 1, the Korea map 0, .2, .5, 1, 2, 3, 4.
+DEPRESSION_LEVELS = {"asia": (0, 1, 2, 3, 4), "hkor": (0, .2, .5, 1, 2, 3, 4)}
+DEPRESSION_COLORS = {"asia": ("#5a995a", "#70b170", "#b1d1b1", "#e1f1e1"),
+                     "hkor": ("#007200", "#008900", "#5a9b5a", "#70b170", "#b1d1b1", "#e1f1e1")}
+# Precipitable water (mm): green under 10, blue 10-30, pink to dark brown from 30; white under 2.
+PW_LEVELS_SHADED = (2, 5, 10, 15, 20, 25, 30, 40, 50, 60, 70, 80, 90, 100, 150)
+PW_COLORS = ("#cdffb5", "#9bff81", "#d9ebff", "#c7d9ff", "#b3c7ff", "#99b3fb", "#f1e1e1",
+             "#dfcfd1", "#d1b1b1", "#c19191", "#b26f6e", "#8f4043", "#710100", "#4c0203")
+PW_LINE_LEVELS = tuple(range(10, 151, 10))
+# KMA's surface moisture charts: isobars every 4 hPa (bold every 16 from 1000, numbered every 8) on
+# the Asia map and every 2 hPa (bold every 4, all numbered) on the Korea map; dewpoint every 5 C, bold
+# every 20 C (0, +-20), numbered every 10 C on the Asia map and every 5 C on the Korea map.
+MOISTURE_ISOBARS = {"asia": {"minor": 4, "major": 16, "label": 8}, "hkor": {"minor": 2, "major": 4, "label": 2}}
+DEWPOINT_LINES = {"asia": {"minor": 5, "major": 20, "label": 10}, "hkor": {"minor": 5, "major": 20, "label": 5}}
+# KMA's Asia dewpoint field is far smoother than a 0.25-degree model's 2 m dewpoint over terrain:
+# lines and shading are smoothed this much (km) on the Asia map; the Korea map keeps the usual 20 km.
+DEWPOINT_SMOOTH_KM = {"asia": {"lines": 75., "shading": 40.}, "hkor": None}
+# Thin gray outline of the shaded area (T-Td <= 4 C), as on KMA's charts.
+DEPRESSION_EDGE = {"color": "#808080", "width": .35}
+# anlsfc: blue #0000cd isobars, H black, L dark red; anltpw: pure blue isobars, H black, L red,
+# precipitable water maxima in blue.
+MOISTURE_CENTER_COLORS = {"anlsfc": {"H": "#000000", "L": "#8b0000"}, "anltpw": {"H": "#000000", "L": "#ff0000"}}
+MOISTURE_ISOBAR_COLORS = {"anlsfc": "#0000cd", "anltpw": "#0000ff"}
+PW_EXTREMA_COLOR = "#0000ff"
 
 
 def kma_center_rule(domain, kind):

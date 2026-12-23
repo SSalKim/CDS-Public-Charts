@@ -11,11 +11,13 @@ import numpy as np
 import metpy.calc as mpcalc
 from metpy.units import units
 
-from .sources import Decoded,HttpCache,Provider,NotReady,SnowfallUnavailable,MODELS,atomic_json,collect_rainfall,native_steps,rainfall_interval
+from .sources import Decoded,HttpCache,Provider,NotReady,SnowfallUnavailable,MODELS,atomic_json,collect_rainfall,native_steps,rainfall_interval,snow_window_ends
 from .diagnostics import interpolate,snow_ratio,surface_snow_possible,wet_bulb_psychrometric
 from .chart_style import precipitation_threshold,SNOW_THRESHOLD
 from . import policy
 from . import npz
+
+ECMWF_OPEN=frozenset({"aifs","ecmwf",policy.ECMWF_FINE})   # sf and ptype, 2 m dewpoint
 
 
 class DiagnosticDeferred(NotReady):
@@ -26,12 +28,16 @@ class DiagnosticDeferred(NotReady):
 
 class ExtraFields:
     def __init__(self,root,model,cycle,*,deadline=None,progress=None):
-        self.root=Path(root)/"extended-fields"/cycle/model
-        self.model,self.cycle=model,cycle
+        from .apihub_ecmwf import korea_tag
         self.client=HttpCache(Path(root)/"grib-cache",deadline=deadline)
-        self.provider=Provider(model,self.client)
+        # ECMWF 00/12 UTC: these Korea-only diagnostics read 0.1 deg fields (APIHUB's asia files or the open
+        # data), under their own cache and checkpoint names (self.tag) so they never mix with 0.25 deg ones.
+        self.tag=korea_tag(model,cycle,self.client.root)
+        self.root=Path(root)/"extended-fields"/cycle/self.tag
+        self.model,self.cycle=model,cycle
+        self.provider=Provider(model,self.client,apihub="asia")
         self.notes=[]
-        self.checkpoints=Path(root)/"checkpoints"/cycle/model
+        self.checkpoints=Path(root)/"checkpoints"/cycle/self.tag
         self.deadline=deadline
         self.progress=progress
 
@@ -152,7 +158,8 @@ class ExtraFields:
     def save(self,path,field):
         path=Path(path)
         path.parent.mkdir(parents=True,exist_ok=True)
-        temporary=path.with_suffix(".tmp")
+        # Its own name: the background surface fetch and the lead's next preparation may save one field at once.
+        temporary=path.with_name(path.name+f".{uuid.uuid4().hex}.tmp")
         with temporary.open("wb") as stream:
             npz.save(stream,values=field.values,latitude=field.latitude,longitude=field.longitude)
         temporary.replace(path)
@@ -169,6 +176,11 @@ class ExtraFields:
                 with np.load(legacy,allow_pickle=False) as data:
                     field=regional(Decoded(data["values"],data["latitude"],data["longitude"],{}))
                 self.save_checkpoint(f"rain/{hour:03}.npz",{"values":field.values,"latitude":field.latitude,"longitude":field.longitude})
+        if self.tag!=self.model:
+            # tp of APIHUB and of the open data is the run total itself: no chain of earlier files is needed.
+            field=regional(self.provider.fetch(self.cycle,hour,{"precipitation"})["precipitation"])
+            return Decoded(field.values.astype(np.float32),field.latitude,field.longitude,
+                           {"startStep":0,"endStep":hour,"units":"mm","source":"ECMWF run total"})
         start=0
         total=None
         steps=native_steps(self.model,hour)
@@ -223,7 +235,7 @@ def surface_moisture_fields(extra,base,hour):
         q=values("specific_humidity_2m")
         pressure=values("surface_pressure")
         dew=mpcalc.dewpoint_from_specific_humidity(pressure*units.Pa,np.maximum(q,1e-9)*units("kg/kg")).to("K").m
-    elif extra.model in {"aifs","ecmwf"}:
+    elif extra.model in ECMWF_OPEN:
         dew=values("dewpoint_2m")
     else:
         rh=values("relative_humidity_2m")
@@ -332,6 +344,8 @@ def gfs_sampled_snow(extra,hour,interval,latitude,longitude):
 
 
 def snow_checkpoint_name(extra,name):
+    if policy.kma_snow_window(extra.cycle):
+        name="kma-window-v1/"+name
     if extra.model=="aigfs" and policy.aigfs_sea_full(extra.cycle):
         return "aigfs-sea-v3/"+name
     if extra.model=="aigfs" and policy.aigfs_sea_ramp(extra.cycle):
@@ -370,12 +384,45 @@ def aigfs_sea_rh_correction(rh,temperature_2m,temperature_925,temperature_850):
     return np.clip(a+b*(temperature_2m-temperature_925)+c*(temperature_2m-temperature_850)+d*rh,*AIGFS_SEA_RH_LIMITS)
 
 
+def aigfs_carried_rh(cycle,temperature_2m,pressure_msl,terrain,temperature,humidity,*,sea=None,wind_925=None):
+    """2 m RH (%) and surface pressure (Pa) for AIGFS, which publishes no 2 m humidity.
+
+    RH is carried down from 1000/925/850 hPa to a surface pressure estimated from MSLP and the GFS
+    terrain (linear in ln p; at or above 1000 hPa use 1000 hPa). From policy.aigfs_sea_rh sea cells
+    (``sea``: boolean, needed then) get the fitted sea correction; the full correction also needs
+    ``temperature[700]`` and ``wind_925`` (m/s). ``temperature``/``humidity`` map a level to K and
+    kg/kg on the same grid as temperature_2m.
+    """
+    t=np.asarray(temperature_2m,dtype=np.float64)
+    pressure=pressure_msl*np.exp(-9.80665*terrain/(287.04*(t+0.0065*np.maximum(terrain,0)/2)))
+    def level_rh(level):
+        return np.clip(mpcalc.relative_humidity_from_specific_humidity(np.full_like(t,level*100.)*units.Pa,
+                       temperature[level]*units.K,np.maximum(humidity[level],1e-9)*units("kg/kg")).to("percent").m,0,100)
+    r1000,r925,r850=(level_rh(level) for level in AIGFS_PROXY_LEVELS)
+    lp=np.log(pressure/100.);a,b,c=np.log(1000.),np.log(925.),np.log(850.)
+    rh=np.where(lp>=a,r1000,np.where(lp>=b,r925+(r1000-r925)*(lp-b)/(a-b),
+                np.where(lp>=c,r850+(r925-r850)*(lp-c)/(b-c),r850)))
+    if policy.aigfs_sea_rh(cycle):
+        t925,t850=temperature[925],temperature[850]
+        if policy.aigfs_sea_full(cycle):
+            correction=aigfs_sea_rh_full_correction(np.clip(rh,0,100),t,t925,t850,temperature[700],r925,r850,wind_925)
+        else:
+            correction=aigfs_sea_rh_correction(np.clip(rh,0,100),t,t925,t850)
+        if policy.aigfs_sea_ramp(cycle):
+            from scipy.ndimage import binary_dilation
+            low,high=AIGFS_SEA_RAMP_K
+            correction=correction*np.clip((t-t850-low)/(high-low),0,1)
+            sea=binary_dilation(sea,iterations=1)   # plus land cells touching the sea
+        rh=np.where(sea,np.clip(rh+correction,0,100),rh)
+    return np.clip(rh,0,100),pressure
+
+
 def aigfs_surface_fields(extra,end):
-    """AIGFS has no 2 m humidity: carry RH down from 1000/925/850 hPa to a surface pressure
-    estimated from MSLP and the GFS terrain (linear in ln p; at or above 1000 hPa use 1000 hPa)."""
+    """AIGFS has no 2 m humidity: see aigfs_carried_rh."""
     keys=("temperature_2m","pressure_msl")+tuple(f"{name}_{level}" for level in AIGFS_PROXY_LEVELS
                                                   for name in ("temperature","specific_humidity"))
-    if policy.aigfs_sea_full(extra.cycle):
+    full=policy.aigfs_sea_full(extra.cycle)
+    if full:
         keys+=("temperature_700","wind_u_925","wind_v_925")
     extra.prefetch(end,keys)
     surface=regional(extra.get(end,"temperature_2m"))
@@ -383,41 +430,21 @@ def aigfs_surface_fields(extra,end):
     t=surface.values.astype(np.float64)
     def at(field):
         return interpolate(field,lat,lon)
-    mslp=at(extra.get(end,"pressure_msl"))
-    terrain=at(extra.reference_terrain)
-    pressure=mslp*np.exp(-9.80665*terrain/(287.04*(t+0.0065*np.maximum(terrain,0)/2)))
-    def level_rh(level):
-        q=at(extra.get(end,f"specific_humidity_{level}"))
-        temperature=at(extra.get(end,f"temperature_{level}"))
-        return np.clip(mpcalc.relative_humidity_from_specific_humidity(np.full_like(t,level*100.)*units.Pa,
-                       temperature*units.K,np.maximum(q,1e-9)*units("kg/kg")).to("percent").m,0,100)
-    r1000,r925,r850=(level_rh(level) for level in AIGFS_PROXY_LEVELS)
-    lp=np.log(pressure/100.);a,b,c=np.log(1000.),np.log(925.),np.log(850.)
-    rh=np.where(lp>=a,r1000,np.where(lp>=b,r925+(r1000-r925)*(lp-b)/(a-b),
-                np.where(lp>=c,r850+(r925-r850)*(lp-c)/(b-c),r850)))
-    if policy.aigfs_sea_rh(extra.cycle):
-        sea=interpolate(extra.reference_land,lat,lon,nearest=True)<.5
-        t925=at(extra.get(end,"temperature_925")); t850=at(extra.get(end,"temperature_850"))
-        if policy.aigfs_sea_full(extra.cycle):
-            wind=np.hypot(at(extra.get(end,"wind_u_925")),at(extra.get(end,"wind_v_925")))
-            correction=aigfs_sea_rh_full_correction(np.clip(rh,0,100),t,t925,t850,at(extra.get(end,"temperature_700")),r925,r850,wind)
-        else:
-            correction=aigfs_sea_rh_correction(np.clip(rh,0,100),t,t925,t850)
-        if policy.aigfs_sea_ramp(extra.cycle):
-            from scipy.ndimage import binary_dilation
-            low,high=AIGFS_SEA_RAMP_K
-            correction=correction*np.clip((t-t850-low)/(high-low),0,1)
-            sea=binary_dilation(sea,iterations=1)   # plus land cells touching the sea
-        rh=np.where(sea,np.clip(rh+correction,0,100),rh)
+    temperature={level:at(extra.get(end,f"temperature_{level}")) for level in AIGFS_PROXY_LEVELS+((700,) if full else ())}
+    humidity={level:at(extra.get(end,f"specific_humidity_{level}")) for level in AIGFS_PROXY_LEVELS}
+    sea=interpolate(extra.reference_land,lat,lon,nearest=True)<.5 if policy.aigfs_sea_rh(extra.cycle) else None
+    wind=np.hypot(at(extra.get(end,"wind_u_925")),at(extra.get(end,"wind_v_925"))) if full else None
+    rh,pressure=aigfs_carried_rh(extra.cycle,t,at(extra.get(end,"pressure_msl")),at(extra.reference_terrain),
+                                 temperature,humidity,sea=sea,wind_925=wind)
     return {"latitude":lat,"longitude":lon,"temperature_2m":t,
-            "relative_humidity_2m":np.clip(rh,0,100),"surface_pressure":pressure}
+            "relative_humidity_2m":rh,"surface_pressure":pressure}
 
 
 def near_surface_fields(extra,end):
     if extra.model=="aigfs":
         return aigfs_surface_fields(extra,end)
     keys=("temperature_2m","specific_humidity_2m","surface_pressure") if extra.model=="gfs" else (
-        "temperature_2m","dewpoint_2m" if extra.model in {"aifs","ecmwf"} else "relative_humidity_2m","surface_pressure")
+        "temperature_2m","dewpoint_2m" if extra.model in ECMWF_OPEN else "relative_humidity_2m","surface_pressure")
     extra.prefetch(end,keys,sflux=extra.model=="gfs")
     surface=regional(extra.get(end,"temperature_2m",sflux=extra.model=="gfs"))
     lat,lon=surface.latitude,surface.longitude
@@ -426,7 +453,7 @@ def near_surface_fields(extra,end):
         q=regional(extra.get(end,"specific_humidity_2m",sflux=True)).values
         pressure=regional(extra.get(end,"surface_pressure",sflux=True)).values
         rh=np.clip(mpcalc.relative_humidity_from_specific_humidity(pressure*units.Pa,t*units.K,q*units("kg/kg")).to("percent").m,0,100)
-    elif extra.model in {"aifs","ecmwf"}:
+    elif extra.model in ECMWF_OPEN:
         dew=regional(extra.get(end,"dewpoint_2m")).values
         rh=np.clip(mpcalc.relative_humidity_from_dewpoint(t*units.K,dew*units.K).to("percent").m,0,100)
         pressure=regional(extra.get(end,"surface_pressure")).values
@@ -470,7 +497,7 @@ def snow_step(extra,end,cadence):
         try:
             extra.prefetch(end,("temperature_850","snowfall_water_equivalent"))
         except SnowfallUnavailable:
-            if extra.model not in {"ecmwf","aifs"}:
+            if extra.model not in ECMWF_OPEN:
                 raise
             extra.prefetch(end,("temperature_850","precipitation_type"))
             diagnostic=True
@@ -498,7 +525,7 @@ def snow_step(extra,end,cadence):
                 previous=(None if int(current.metadata["startStep"])==end-cadence else
                           extra.get(end-cadence,"snowfall_water_equivalent"))
             except SnowfallUnavailable:
-                if extra.model not in {"ecmwf","aifs"}:
+                if extra.model not in ECMWF_OPEN:
                     raise
                 diagnostic=True
         if diagnostic:
@@ -507,10 +534,29 @@ def snow_step(extra,end,cadence):
             amount=rainfall_interval(current,previous,end,cadence)
             snow=interpolate(Decoded(amount,current.latitude,current.longitude,{}),lat,lon)
     snow_flag=snow>SNOW_THRESHOLD
-    return {"latitude":lat,"longitude":lon,"temperature_2m":t,"relative_humidity_2m":rh,
+    result={"latitude":lat,"longitude":lon,"temperature_2m":t,"relative_humidity_2m":rh,
             "surface_pressure":pressure,"snow_ratio":ratio,"snow_expected":snow_flag.astype(float),
             "snowfall_water_equivalent":snow,"snowfall_depth_diagnostic":depth,
             "snowfall_diagnostic":np.array(float(diagnostic))}
+    if policy.kma_snow_window(extra.cycle):
+        # The depth is settled where a display window ends (window_snow_depth), from these.
+        result.update(interval_rain=rain,temperature_850_c=t850)
+    return result
+
+
+def window_snow_depth(cycle,step,carried,closes):
+    """KMA's SR depth: a display window's whole rain, T/RH/T850 at its end, nothing before that.
+
+    ``carried`` is the rain of the window's earlier native steps, kept in the checkpoint so that a
+    chain resumed inside a window still has it.
+    """
+    rain=step["interval_rain"] if carried is None else carried+step["interval_rain"]
+    zero=np.zeros_like(rain)
+    if not closes:
+        return {"snow_ratio":zero,"snowfall_depth_diagnostic":zero,"snow_window_rain":rain}
+    ratio,depth,_=snow_ratio(rain,step["temperature_2m"]-273.15,step["relative_humidity_2m"],step["temperature_850_c"],
+                             interval_hours=None,cap_humidity=policy.winter_rh_cap(cycle))
+    return {"snow_ratio":ratio,"snowfall_depth_diagnostic":depth,"snow_window_rain":zero}
 
 
 def cached_snow_step(extra,end,cadence):
@@ -535,6 +581,12 @@ def winter_fields(extra,base,hour,interval,*,cumulative=True):
     version=("v4-rhproxy-sea-full" if policy.aigfs_sea_full(extra.cycle) else "v3-rhproxy-sea-ramp" if policy.aigfs_sea_ramp(extra.cycle) else "v2-rhproxy-sea" if policy.aigfs_sea_rh(extra.cycle)
              else "v1-rhproxy") if extra.model=="aigfs" else (("v4-gapfill" if policy.gfs_snow_gapfill(extra.cycle) else "v3-hourly")
              if extra.model=="gfs" and policy.hourly_gfs_snow(extra.cycle) else "v2")
+    if extra.tag!=extra.model:
+        # ECMWF 00/12 UTC: from 12-21 the base fields (MSLP, rain, 925/850 hPa) are the asia 0.1 deg file's own.
+        version+="-asia0p1"
+    windows=set(snow_window_ends(extra.model,hour)) if policy.kma_snow_window(extra.cycle) else None
+    if windows is not None:
+        version+="-kma-window"
     target=extra.root/f"{hour:03}"/(f"winter-{version}.npz" if cumulative else f"winter-window-{version}.npz")
     metadata_path=target.with_suffix(".json")
     if target.exists() and metadata_path.exists():
@@ -544,7 +596,7 @@ def winter_fields(extra,base,hour,interval,*,cumulative=True):
                 cached={key:archive[key] for key in archive.files}
             cached["snow_expected"]=(cached["snowfall_water_equivalent"]>SNOW_THRESHOLD).astype(float)
             return cached,metadata
-    total_snow=total_depth=window_snow=window_depth=None
+    total_snow=total_depth=window_snow=window_depth=window_rain=None
     diagnostic=False
     start=0 if cumulative else max(0,hour-interval)
     steps=native_steps(extra.model,hour)
@@ -554,6 +606,7 @@ def winter_fields(extra,base,hour,interval,*,cumulative=True):
         if previous is not None:
             total_snow=previous["total_snowfall_water_equivalent"].copy()
             total_depth=previous["total_snowfall_depth_diagnostic"].copy()
+            window_rain=previous.get("snow_window_rain")
             diagnostic=bool(previous.get("snowfall_diagnostic",0))
             start=previous_end
             break
@@ -572,6 +625,8 @@ def winter_fields(extra,base,hour,interval,*,cumulative=True):
         current=extra.checkpoint(snow_checkpoint_name(extra,f"snow/{end:03}.npz")) if cumulative else None
         if current is None:
             current=dict(cached_snow_step(extra,end,end-step_start))
+            if windows is not None:
+                current.update(window_snow_depth(extra.cycle,current,window_rain,end in windows))
             snow=current["snowfall_water_equivalent"]
             depth=current["snowfall_depth_diagnostic"]
             if total_snow is None:
@@ -589,6 +644,7 @@ def winter_fields(extra,base,hour,interval,*,cumulative=True):
                     extra.save_checkpoint(snow_checkpoint_name(extra,f"snow/{end:03}.npz"),current)
         total_snow=current["total_snowfall_water_equivalent"]
         total_depth=current["total_snowfall_depth_diagnostic"]
+        window_rain=current.get("snow_window_rain")
         snow=current["snowfall_water_equivalent"]
         depth=current["snowfall_depth_diagnostic"]
         if window_snow is None:
@@ -628,11 +684,13 @@ def winter_fields(extra,base,hour,interval,*,cumulative=True):
                                     if policy.aigfs_sea_rh(extra.cycle) else "")) if extra.model=="aigfs" else
                                  "interval tp x endpoint ptype solid fraction; native sf not disseminated" if diagnostic else
                                  "native accumulated snowfall water equivalent"),
-              "ratio_convention":"KMA 2024 manual p88; natural logarithm; rain normalized to 3h-equivalent intensity; cm=mm*ratio/10",
+              "ratio_convention":"KMA 2024 manual p88; natural logarithm; "
+                                 +("each display window's rain as is (KMA charts)" if windows is not None else "rain normalized to 3h-equivalent intensity")
+                                 +"; cm=mm*ratio/10",
               "depth_caveat":"fresh-snow diagnostic; no melting, compaction, blowing snow or existing snowpack",
               "wet_bulb_method":"MetPy WMO psychrometric vapor pressure inversion",
               "cutoff_convention":"display only; light precipitation remains in interval/cumulative physical totals"}
-    temporary=target.with_suffix(".tmp")
+    temporary=target.with_name(target.name+f".{uuid.uuid4().hex}.tmp")
     target.parent.mkdir(parents=True,exist_ok=True)
     with temporary.open("wb") as stream:
         npz.save(stream,**last)

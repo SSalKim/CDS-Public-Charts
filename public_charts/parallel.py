@@ -21,7 +21,7 @@ from queue import Queue, Empty, Full
 from threading import Event, Thread, RLock
 from urllib.parse import urlsplit
 
-from . import policy
+from . import apihub_ecmwf, policy
 from .resources import WorkerMemoryBudget
 from . import input_cache
 
@@ -40,6 +40,17 @@ MAX_POOL_RESTARTS = 2
 # therefore fetches its surface and earlier-step inputs on a prepare worker, and a render worker
 # is claimed only once all inputs are local. UKMO's own pipeline gathers its inputs in the render.
 SURFACE_PREFETCH_EXCLUDED = frozenset({"ukmo"})
+# Charts start as soon as their own inputs are in (12-21, user). The upper-air charts need only the
+# lead's base fields, so a prepare worker waits at most this long for the surface inputs (earlier
+# steps, the Korea diagnostics chain) before it hands the lead over for its upper-air charts; the
+# surface fetch goes on in the background and the lead comes back for the rest after
+# SURFACE_RETRY_SECONDS. On 2026-12-21 00Z ECMWF h252 had its base at 16:11 KST but waited for the
+# h240 step (42 min) and published at 17:03. The second prepare of a lead waits for everything, so a
+# render worker still only ever draws from local inputs. Typical surface prefetch: ICON 9-14 s,
+# ECMWF APIHUB 15-125 s (12-21 logs).
+SURFACE_WAIT_SECONDS = 20.0
+SURFACE_RETRY_SECONDS = 10.0
+SURFACE_DEFERRED_MARKER = "surface-deferred"
 # A model whose prepare is taking, or last took, longer than this, or last hit a transient source
 # error, leaves the last free prepare worker to a quicker model that has a lead waiting. Median
 # prepare times with surface and window inputs (2026-12-01/02 logs): GFS/AIGFS/AIFS ~10 s (p90
@@ -149,6 +160,9 @@ def initialize_renderer(events=None, cancelled=None, task_flags=None, work=None)
         os.environ[name] = "1"
     if work is not None:
         os.environ["PUBLIC_CHARTS_FIELD_CACHE_DIR"] = str(child_path(input_cache.storage_work(work),"raw-cache","partial-fields"))
+        # One decoded APIHUB ECMWF cache for every lead on this machine (apihub_ecmwf.SHARED_ENV).
+        from .apihub_ecmwf import SHARED_ENV
+        os.environ[SHARED_ENV] = str(child_path(input_cache.storage_work(work),"raw-cache","apihub-ecmwf"))
     if os.environ.get("MPLCONFIGDIR"):
         os.environ["MPLCONFIGDIR"] = str(Path(os.environ["MPLCONFIGDIR"]) / str(os.getpid()))
 
@@ -207,30 +221,56 @@ def report_worker(phase, target):
 
 def prepare_lead(target, work):
     """Bounded disk-backed lookahead; no image allocation or Drive credentials."""
-    from .sources import collect
+    from .sources import NotReady, collect, korea_grid
     from .producer import prefetch_surface
+    from . import grib_stage
+    grib_stage.recorder_from_env()  # charts -> meteogram stage (12-21); None without R2 or with GRIB_STAGE=off
     root = child_path(lead_workspace(work, target), "raw-cache")
     report_worker("prepare",target)
     started = time.monotonic()
     surface_started = None
     try:
         restored=input_cache.restore(work,target,root)
+        korea_staged = policy.korea_staged(target["model"], target["cycle"], target["hour"])
+        if korea_staged:
+            from .apihub_ecmwf import stage_only
+            stage_only(root)
+            if korea_grid(target["model"], target["cycle"], root) is None:
+                raise NotReady("ECMWF Korea charts need the APIHUB cycle")
         arrays, metadata, statistics = collect(target["model"], target["cycle"], target["hour"], root,
                                                 include_precipitation=False,
                                                 upper_level=300 if "gph300" in policy.products(target["cycle"]) else 200,
-                                                deadline=started+180)
+                                                deadline=started+180, grid="asia" if korea_staged else None)
+        if not korea_staged and korea_grid(target["model"], target["cycle"], root):
+            try:
+                # An APIHUB ECMWF Korea map is drawn from the 0.1 deg asia file (producer.korea_fields): read
+                # it here too. A lead the ECMWF ingest is still staging is read again by the render.
+                collect(target["model"], target["cycle"], target["hour"], root, include_precipitation=False,
+                        upper_level=300 if "gph300" in policy.products(target["cycle"]) else 200,
+                        deadline=started+180, grid="asia")
+            except NotReady:
+                pass
         input_cache.save(work,target,root)
         status = input_status({"observed_at": datetime.now(timezone.utc).isoformat(),
                                "seconds": round(time.monotonic() - started, 3),
                                "sources": metadata.get("sources", [])})
+        surface_pending = None
         if target["model"] not in SURFACE_PREFETCH_EXCLUDED:
             surface_started = time.monotonic()
-            prefetch_surface(target["model"], target["cycle"], target["hour"], root, arrays,
-                             child_path(input_cache.storage_work(work), "raw-cache", "checkpoints"))
+            marker = child_path(lead_workspace(work, target), SURFACE_DEFERRED_MARKER)
+            surface_pending = prefetch_or_defer(
+                lambda: prefetch_surface(target["model"], target["cycle"], target["hour"], root, arrays,
+                                         child_path(input_cache.storage_work(work), "raw-cache", "checkpoints")),
+                None if marker.exists() else SURFACE_WAIT_SECONDS)
+            if surface_pending is not None:
+                marker.parent.mkdir(parents=True, exist_ok=True)
+                marker.write_text(surface_pending, encoding="utf-8")
         del arrays
         result = {"error": None, "inputs": status, "pid":os.getpid(), "requests": statistics.get("requests", 0),
                   "bytes": statistics.get("bytes", 0),"reused_prepared":restored,
                   "field_cache_hits":statistics.get("field_cache_hits",0)}
+        if surface_pending is not None:
+            result["surface_pending"] = surface_pending
         if surface_started is not None:
             result["surface_seconds"] = round(time.monotonic() - surface_started, 3)
         return result
@@ -241,13 +281,48 @@ def prepare_lead(target, work):
             error["phase"] = "surface"
         return {"error": error,"pid":os.getpid()}
     finally:
+        grib_stage.flush()  # uploads in a background thread; never delays the lead
         gc.collect()
+
+
+def prefetch_or_defer(fetch, wait_seconds):
+    """Run ``fetch`` (a lead's surface prefetch). Returns None once it is done; a reason when the
+    upper-air charts should go ahead without it: policy.SURFACE_LOADING after ``wait_seconds`` (the fetch
+    goes on in a background thread and fills the same caches), or the reason of a pending
+    (NotReady) error. ``wait_seconds`` None waits for the end and raises as before."""
+    from .sources import NotReady
+    if wait_seconds is None:
+        fetch()
+        return None
+    outcome = {}
+
+    def run():
+        try:
+            fetch()
+        except BaseException as exception:   # kept for the caller; a late background error is dropped
+            outcome["error"] = exception
+        finally:
+            outcome["done"] = True
+
+    worker = Thread(target=run, name="chart-surface-prefetch", daemon=True)
+    worker.start()
+    worker.join(wait_seconds)
+    if not outcome.get("done"):
+        return policy.SURFACE_LOADING
+    error = outcome.get("error")
+    if error is None:
+        return None
+    if isinstance(error, NotReady):
+        return getattr(error, "reason", None) or "surface_not_ready"
+    raise error
 
 
 def stage_lead(target, work, existing, force=False, raw_override=None, renderer=None, preparation=None):
     """Keep validated WebPs until the coordinator uploads them; never write Drive."""
     from .producer import produce_lead
     from .sources import NotReady
+    from . import grib_stage
+    grib_stage.recorder_from_env()
 
     model, cycle, hour = target["model"], target["cycle"], target["hour"]
     expected = policy.expected_keys(model, cycle, hour)
@@ -308,14 +383,21 @@ def stage_lead(target, work, existing, force=False, raw_override=None, renderer=
         kwargs = {"force": force, "checkpoint_root": checkpoints}
         if renderer is None:
             kwargs["progress"] = progress
+            if preparation and preparation.get("surface_pending"):
+                # The prepare worker is still fetching the surface inputs: draw the upper-air charts now.
+                kwargs["with_surface"] = False
         result = (renderer or produce_lead)(model, cycle, hour, raw, set(existing), emit, **kwargs)
         if result.get("pending") and not result.get("complete"):
             error = {"type": "NotReady", "pending": True, "phase": "surface"}
             if result.get("pending_reason"):
                 error["reason"] = result["pending_reason"]
+            if kwargs.get("with_surface") is False:
+                # Why the surface was left out: still loading, or a source not out yet (usual retry).
+                error["reason"] = preparation["surface_pending"]
     except Exception as exception:
         error = error_record(exception)
     finally:
+        grib_stage.flush()
         if not raw_override:
             input_cache.save(work,target,raw)
             if error is None:
@@ -355,6 +437,8 @@ class LeadQueue:
         self.source_ready_at = {}
         self.attempts = 0
         self.retry_after = {}
+        # Models whose images R2 refuses rest until this time (storage_failures.py).
+        self.resting = {}
         self.local_retry_until = {}
         # Leads the helper already failed or let expire stay with the GitHub runner for this run.
         self.remote_excluded = set()
@@ -381,13 +465,17 @@ class LeadQueue:
 
     @_queue_locked
     def priority(self, target):
-        return (int(self.expected(target) <= self.published),-int(target["cycle"]))
+        # ECMWF Korea charts of KMA's leads come after every other chart: KMA's image is already there.
+        korea = policy.korea_staged(target["model"],target["cycle"],target["hour"])
+        return (2 if korea else int(self.expected(target) <= self.published),-int(target["cycle"]))
 
     def _candidates(self, active, preparing,remote=False):
         if self.attempts >= self.max_leads * len(self.queues) * 4:
             return
         now = time.monotonic()
         for index,model in enumerate(self.order):
+            if self.resting.get(model,0) > now:
+                continue
             active_count = sum(item == model if isinstance(item,str) else item[0] == model for item in active)
             limit = self.model_parallel_limit
             if preparing:
@@ -398,7 +486,8 @@ class LeadQueue:
             for target in self.queues[model]:
                 cycle, hour = target["cycle"], target["hour"]
                 identity = model, cycle, hour
-                if remote and (self.local_retry_until.get(identity,0)>now or identity in self.remote_excluded):
+                if remote and (self.local_retry_until.get(identity,0)>now or identity in self.remote_excluded
+                               or policy.korea_only(*identity) or apihub_ecmwf.covers(model,cycle)):
                     continue
                 if identity in self.issued:
                     continue
@@ -518,7 +607,7 @@ class LeadQueue:
                 for target in targets:
                     model,cycle,hour = identity = target["model"],target["cycle"],target["hour"]
                     if (identity not in self.source_ready or identity in self.blocked
-                            or (model,cycle) in self.blocked
+                            or (model,cycle) in self.blocked or self.resting.get(model,0) > now
                             or max(self.retry_after.get((model,cycle),0),self.retry_after.get(identity,0)) > now):
                         continue
                     expected = self.expected(target)
@@ -541,6 +630,14 @@ class LeadQueue:
             self.counts[model] += 1
         elif error["pending"]:
             key = model, cycle
+            if error.get("phase") == "surface" and error.get("reason") == policy.SURFACE_LOADING:
+                # Upper-air charts are out and the surface inputs are still arriving on a prepare
+                # worker: take the lead again shortly instead of waiting for the next plan refresh.
+                self.retry_after[model,cycle,target["hour"]] = time.monotonic() + SURFACE_RETRY_SECONDS
+                queued = self.queues.setdefault(model, deque())
+                if target not in queued:
+                    queued.appendleft(target)
+                return
             if self.source_monitor or error.get("phase") == "surface":
                 self.retry_after[model,cycle,target["hour"]] = time.monotonic() + self.retry_seconds
                 if self.source_monitor and error.get("phase") != "surface":
@@ -561,6 +658,23 @@ class LeadQueue:
                 self.blocked.add(cycle_key)
 
     @_queue_locked
+    def rest(self, name, seconds):
+        """Leave a model ("gfs") or one lead ("gfs/2026122212/048") alone for a while."""
+        model,*lead = name.split("/")
+        until = time.monotonic()+seconds
+        if lead:
+            self.retry_after[model,lead[0],int(lead[1])] = until
+        else:
+            self.resting[model] = until
+
+    @_queue_locked
+    def not_stored(self, target, keys):
+        """Drawn, but R2 did not take these images: the lead is still to do."""
+        self.existing.difference_update(keys)
+        identity = target["model"],target["cycle"],target["hour"]
+        self.retry_after[identity] = max(self.retry_after.get(identity,0),time.monotonic()+self.retry_seconds)
+
+    @_queue_locked
     def prefer_local_retry(self,target,*,seconds=None):
         if seconds is not None or target["model"]=="icon":
             self.local_retry_until[target["model"],target["cycle"],target["hour"]]=time.monotonic()+(seconds or 180)
@@ -576,10 +690,12 @@ class LeadQueue:
 
     @_queue_locked
     def monitor_targets(self, lookahead=4):
-        groups = {}
+        groups, now = {}, time.monotonic()
         for targets in self.queues.values():
             for target in targets:
                 model,cycle,hour = target["model"],target["cycle"],target["hour"]
+                if self.resting.get(model,0) > now:
+                    continue
                 key = model,cycle,hour
                 if (key in self.issued or key in self.source_ready or key in self.blocked
                         or (model,cycle) in self.blocked
@@ -948,8 +1064,12 @@ def execute_leads(queue, work, workers, consume, *, force=False, raw_override=No
                                 if keep_alive and keep_alive():
                                     stop.wait(.2)
                                     continue
-                                if not finishing or not scheduling and not prepared or (scheduling and not prepared and
-                                        (not refresh or time.monotonic() - last_progress >= idle_seconds)):
+                                # Nothing is running and no new lead may start any more: hand over now. can_schedule()
+                                # above already had its chance to extend the window for ready work. Waiting out
+                                # the rest left every quiet run ~2 minutes deaf before the next one could start.
+                                handover = scheduling and not preparation_allowed
+                                if not finishing or not scheduling and not prepared or (not prepared and (handover or
+                                        scheduling and (not refresh or time.monotonic() - last_progress >= idle_seconds))):
                                     break
                                 stop.wait(.2)
                                 continue

@@ -50,6 +50,20 @@ The [CDS viewer](https://ssalkim.github.io/CDS/) and VTG remain in
   aliases from earlier cycles are accepted at their published revisions and are
   not rebuilt for these changes. Missing older products may still be completed;
   nothing already published is rolled back or deleted for a style update.
+- From initialization `2026122212` winter leads save only the horizontal composites
+  (`acptot`, `acrain`). The vertical ones (`acptot1`, `acrain1`) held the same panels, so
+  the viewer now stacks the horizontal image for model comparison; earlier cycles keep both.
+- From initialization `2026122212` ECMWF 00/12 UTC also gets our own 0.1 deg Korea charts for 0-240 h,
+  the leads KMA draws at 0.25 deg (`policy.ECMWF_KOREA_CUTOVER`; `None` makes none). They use only the
+  asia files the ECMWF ingest staged on R2, run after every other chart on the main runner, and need
+  the viewer's own switch to be shown.
+- From initialization `2026122206` ECMWF 06/18 UTC also gets 0.1 deg Korea charts (0-144 h) as a model of its
+  own, `ecmwf01` (`policy.ECMWF_FINE`), beside the 0.25 deg `ecmwf` charts. The input is ECMWF's 0.1 deg open
+  data, published 2 h after the 0.25 deg files. The charts stage its messages for the weekly guidance, which
+  reads the same files, so neither downloads them twice (`meteogram.sources.charts_stage`).
+- From initialization `2026122206` the ECMWF charts' title names the grid that was drawn: "ECMWF IFS 0.1° (TCo1279
+  L137)" or "ECMWF IFS 0.25° (TCo1279 L137)" (`policy.chart_title`). Other models keep their titles, and earlier
+  images are not redrawn.
 - UKMO Asia longitude wrapping starts at initialization `2026111812`. Native
   -180..180 coordinates are converted to 0..360 and the 20..180 / 180..220 slabs
   are read separately, with values and terrain flags reordered together. The
@@ -106,7 +120,7 @@ The [CDS viewer](https://ssalkim.github.io/CDS/) and VTG remain in
   Only the coordinator uploads to Drive, updates manifests, publishes Git commits,
   and plans cleanup. Completed images stream to the coordinator before the whole
   lead finishes. One shared queue fills three independent upload slots across leads.
-  Verified URLs are coalesced into publications every 15 seconds (plus the final
+  Verified URLs are coalesced into publications every 20 seconds (plus the final
   flush); the first image is published immediately. Aliases wait for their source
   image's verification, and staged files remain until all uploads drain.
   The upload executor also accepts a bounded lookahead of eight reserved files

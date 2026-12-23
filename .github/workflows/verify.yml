@@ -1,0 +1,168 @@
+name: Model verification
+run-name: Verify ${{ inputs.command || 'run (scheduled)' }}${{ inputs.dry_run && ' (dry run)' || '' }}${{ inputs.retry > 0 && format(' (retry {0})', inputs.retry) || '' }}
+# Four runs a day (user 12-18: start collecting after the first dry run). Upper-air sources (ICON,
+# CMC) are deleted within about a day, so every 00/12 UTC cycle gets at least two runs in 36 h.
+# A scheduled run is a real run (dry_run false) with the default steps and models.
+# GitHub starts these hours late or never, so the first automatic run after each of the four times,
+# the Worker's hourly one included, does the full work and the others only fetch observations
+# (12-22, public_charts/verify/due.py; keep its times equal to the cron below).
+on:
+  schedule:
+    - cron: '35 2,8,14,20 * * *'
+    # Hourly obs-only run (12-19): the weekly guidance OBS line reads verify/obs/asos, and GitHub
+    # drops or delays scheduled runs (the 20:35 UTC run on 12-18 never started), so OBS stalled.
+    # This cron alone was not enough either (12-19: 2 of 8 hourly runs between 22 and 05 UTC
+    # started), so the Cloudflare Worker also dispatches `command: obs` every hour (worker.js,
+    # target verify-obs). Kept as a backup; a duplicate obs run is cheap and idempotent.
+    - cron: '10 * * * *'
+  workflow_dispatch:
+    inputs:
+      command:
+        description: run = upper-air packs, obs, scores, summary; obs = hourly obs (8 min; without dry_run, the full run instead when one is due); probe-kma-obs / probe-kma-kim-upper = log KMA answers only
+        type: choice
+        options: [run, obs, probe-kma-obs, probe-kma-obs-v2, probe-kma-kim-upper]
+        default: run
+      dry_run:
+        description: Write to a run artifact instead of R2 (reads R2 read-only)
+        type: boolean
+        default: true
+      steps:
+        description: Steps of run
+        type: string
+        default: obs,guests,upper,score,summary
+      models:
+        description: Upper-air models to cut
+        type: string
+        default: ecmwf,aifs,gfs,aigfs,cmc,icon,ukmo,kim
+      minutes:
+        description: Time budget (minutes)
+        type: string
+        default: '25'
+      retry:
+        description: Set by the workflow itself when it asks KMA again from a new runner (which retry this is)
+        type: choice
+        options: ['0', '1', '2', '3']
+        default: '0'
+permissions:
+  contents: read
+  # The last step starts the next try on a new runner.
+  actions: write
+concurrency:
+  # One writer of verify/index.json at a time.
+  group: cds-verify
+  cancel-in-progress: false
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      PYTHONUTF8: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+      VERIFY_MAX_DZ_M: ${{ vars.VERIFY_MAX_DZ_M }}
+      # Charts -> meteogram -> verification GRIB stage (grib_stage.py); off turns it off on this side.
+      GRIB_STAGE: ${{ vars.GRIB_STAGE }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /public_charts/
+            /public_charts_verify.py
+            /requirements-public-charts.txt
+            /requirements-icon-charts.txt
+      - name: Choose the full run or observations only
+        id: plan
+        shell: bash
+        env:
+          EVENT: ${{ github.event_name }}
+          SCHEDULE: ${{ github.event.schedule }}
+          COMMAND: ${{ inputs.command || 'run' }}
+          DRY_RUN: ${{ github.event_name != 'schedule' && inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          command="$COMMAND"
+          if [[ "$EVENT" == schedule && "$SCHEDULE" != '10 * * * *' ]]; then
+            command=$(python3 -m public_charts.verify.due --scheduled-full)
+          elif [[ "$EVENT" == schedule || ( "$COMMAND" == obs && "$DRY_RUN" != true ) ]]; then
+            command=$(python3 -m public_charts.verify.due)
+          fi
+          echo "command=$command" >> "$GITHUB_OUTPUT"
+          echo "::notice::Verify: $command"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12.15'
+          cache: pip
+          cache-dependency-path: |
+            requirements-public-charts.txt
+            requirements-icon-charts.txt
+      - name: Install the runtime (pinned versions from the chart requirements)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ '${{ steps.plan.outputs.command }}' == run && ! '${{ inputs.steps || 'obs,guests,upper,score,summary' }}' =~ ^(obs|guests|obs,guests)$ ]]; then
+            # ICON remapping and UKMO NetCDF use the chart stack.
+            python -m pip install -r requirements-icon-charts.txt
+          else
+            # The CLI imports the meteogram collector (eccodes) even for the probes.
+            python -m pip install -r requirements-public-charts.txt
+          fi
+      - name: Run
+        id: run
+        shell: bash
+        env:
+          PUBLIC_CHARTS_R2_ACCOUNT_ID: ${{ secrets.PUBLIC_CHARTS_R2_ACCOUNT_ID }}
+          PUBLIC_CHARTS_R2_ACCESS_KEY_ID: ${{ secrets.PUBLIC_CHARTS_R2_ACCESS_KEY_ID }}
+          PUBLIC_CHARTS_R2_SECRET_ACCESS_KEY: ${{ secrets.PUBLIC_CHARTS_R2_SECRET_ACCESS_KEY }}
+          PUBLIC_CHARTS_R2_BUCKET: ${{ secrets.PUBLIC_CHARTS_R2_BUCKET }}
+          # Private bucket: WeatherNext 3 forecasts wait here until they are scored (verify/openmeteo.py).
+          PUBLIC_CHARTS_R2_STATE_ACCESS_KEY_ID: ${{ secrets.PUBLIC_CHARTS_R2_STATE_ACCESS_KEY_ID }}
+          PUBLIC_CHARTS_R2_STATE_SECRET_ACCESS_KEY: ${{ secrets.PUBLIC_CHARTS_R2_STATE_SECRET_ACCESS_KEY }}
+          PUBLIC_CHARTS_R2_STATE_BUCKET: ${{ secrets.PUBLIC_CHARTS_R2_STATE_BUCKET }}
+          KMA_APIHUB_AUTH_KEY: ${{ secrets.KMA_APIHUB_AUTH_KEY }}
+          # Small calls (KIM box API, ASOS, radiosonde) use the auxiliary account when this secret exists.
+          KMA_APIHUB_AUTH_KEY_2: ${{ secrets.KMA_APIHUB_AUTH_KEY_2 }}
+          # `obs` is the hourly run: the CLI's run command with only the obs and guests steps and a short
+          # budget. A WeatherNext 3 run can be read for 6 h only, so the four full runs are too few.
+          COMMAND: ${{ steps.plan.outputs.command == 'obs' && 'run' || steps.plan.outputs.command }}
+          STEPS: ${{ steps.plan.outputs.command == 'obs' && 'obs,guests' || inputs.steps || 'obs,guests,upper,score,summary' }}
+          MODELS: ${{ inputs.models || 'ecmwf,aifs,gfs,aigfs,cmc,icon,ukmo,kim' }}
+          MINUTES: ${{ steps.plan.outputs.command == 'obs' && '8' || inputs.minutes || '25' }}
+          DRY_RUN: ${{ github.event_name == 'schedule' && 'false' || inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          args=("$COMMAND" --steps "$STEPS" --models "$MODELS" --minutes "$MINUTES" --work "$RUNNER_TEMP/verify-work")
+          if [[ "$DRY_RUN" == true ]]; then
+            args+=(--dry-run --out "$RUNNER_TEMP/verify-out")
+          fi
+          python public_charts_verify.py "${args[@]}"
+      - name: Keep dry-run output
+        if: github.event_name != 'schedule' && inputs.dry_run && always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: verify-dry-run
+          path: ${{ runner.temp }}/verify-out
+          if-no-files-found: ignore
+          retention-days: 3
+      # 12-22/23: in 6 of 25 runs every APIHUB connection timed out while runs before and after got
+      # through (user 12-23: do not wait an hour). A new runner has another address. At most three
+      # retries, 2, 5 and 10 min apart, so they end before the next hourly run; no HTTP answer at all is
+      # the only reason (a spent quota or a server error waits for the next hourly run).
+      - name: Ask KMA again from a new runner
+        if: ${{ !cancelled() && steps.run.outputs.no_answer == 'true' }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RETRY: ${{ inputs.retry || '0' }}
+        run: |
+          set -euo pipefail
+          waits=(120 300 600)
+          if (( RETRY >= ${#waits[@]} )); then
+            echo "::warning::KMA APIHUB still does not answer after $RETRY retries; the next hourly run asks again"
+            exit 0
+          fi
+          sleep "${waits[RETRY]}"
+          gh workflow run verify.yml --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME" \
+            -f command=obs -f dry_run=false -f retry="$(( RETRY + 1 ))" ||
+            echo "::warning::Could not start the retry; the next hourly run asks again"

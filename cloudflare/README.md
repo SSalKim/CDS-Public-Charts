@@ -10,12 +10,13 @@ does not deploy the Worker or change its Cron Triggers.
 2. Keep its existing `GITHUB_TOKEN` secret. The token must have Actions read/write
    access to both `SSalKim/CDS` and `SSalKim/CDS-Public-Charts`. For a fine-grained
    token, add the new repository to its selected-repository list.
-3. Under Settings / Trigger Events / Cron Triggers, keep only these two schedules:
+3. Under Settings / Trigger Events / Cron Triggers, keep only these three schedules:
 
 | Target | Cron (UTC) | GitHub workflow |
 | --- | --- | --- |
 | Public charts | `*/1 * * * *` | `SSalKim/CDS-Public-Charts`, `public_charts.yml` |
 | Existing VTG | `9,19,29,39,49,59 * * * *` | `SSalKim/CDS`, `vtg.yml` |
+| Meteogram collect | `4,14,24,34,44,54 * * * *` | `SSalKim/CDS-Public-Charts`, `meteogram.yml` (`command=collect`, `dry_run=false`; skipped while any meteogram run is unfinished) |
 
 Replace the previous chart trigger `3,13,23,33,43,53 * * * *` with the every-minute
 trigger; do not leave both installed. Deploy the new code before changing the
@@ -54,6 +55,16 @@ See [Cloudflare Cron Triggers](https://developers.cloudflare.com/workers/configu
   five runs: GitHub's status-filtered lists can lag a new run by about a minute, so a
   run created in the last three minutes that has not completed counts as already
   dispatched. An unreadable list skips the dispatch.
+- Silent-run watchdog. The coordinator's main loop writes its latest pass to
+  `status/coordinator.json` on R2 every two minutes (run id, attempt, `loop_at`).
+  For the run in progress, once it has been going for 10 minutes, the Worker reads
+  `https://cds.uzo1o1.party/status/coordinator.json?cb=<now>`. If the file names that
+  run and attempt and `loop_at` is 8 or more minutes old, the Worker requests
+  `cancel`. At 12 or more minutes it requests `force-cancel`, because a lost runner
+  cannot acknowledge an ordinary cancel. That tick dispatches nothing; the run
+  already waiting behind it, or the next tick's dispatch, takes over. A missing,
+  unreadable or other-run heartbeat never cancels. Run 2156 (2026-12-15) lost its
+  runner at about 22:35Z, and GitHub failed it only at 23:21Z.
 - A queued, waiting, pending or requested run created two or more hours ago is
   treated as a stuck GitHub record and does not block dispatch.
 - One verified empty benchmark record, run `43883299059` (#87), is ignored only
@@ -63,7 +74,7 @@ See [Cloudflare Cron Triggers](https://developers.cloudflare.com/workers/configu
   it also blocks dispatch normally. Remove this explicit exception after GitHub
   repairs the orphan record. Deploy the updated Worker JavaScript to apply it;
   this explicit exception remains in place when upgrading to one-minute checks.
-  The read-only `GET /` health response reports version `20261208-stale-queued-v3`
+  The read-only `GET /` health response reports version `20261216-silent-run-watchdog-v4`
   for this replacement, allowing deployment verification without a dispatch.
 - An active production run costs one GitHub status GET per minute for its first
   15 minutes, then up to five per minute (300 requests/hour) while the waiting
@@ -113,3 +124,63 @@ node --test tests/test_worker.mjs
 ```
 
 The tests use mocked HTTP only and do not dispatch real GitHub workflows.
+
+## Stall alert (watch.js)
+
+[watch.js](watch.js) is a second, separate Worker. Every ten minutes it reads the public status
+files on R2 and posts to one Discord channel when something stalls, and once more when it ends.
+It runs on Cloudflare, so a stop of GitHub Actions is itself reported. It uses no GitHub token.
+
+| Alert | Fires when | Read from |
+| --- | --- | --- |
+| Production stopped | the coordinator's main loop is 20 minutes old | `status/coordinator.json` |
+| Charts late | a model cycle has no chart by its first limit, or not all by its second | `due` in that file, `manifest/index.json` |
+| ECMWF source late or stalled | nothing staged by 6 h 40, not complete by 8 h 30, or no new lead for 45 minutes | `stage/ecmwf/{cycle}/done.json` |
+| Observations stopped | no ASOS fetch for 150 minutes, or the newest hour is 270 minutes old | `verify/index.json` |
+| R2 write refused | a job's status file carries `refused` (`public_charts/r2_refusals.py`) | the files above, `meteogram/index.json` |
+| R2 unreadable | two ticks in a row without the heartbeat or the manifest | |
+
+The per-model limits are in `public_charts/watch_targets.py` and reach the Worker through the
+heartbeat, so changing them needs a merge, not a deployment. What is already reported is kept in
+one KV value; an alert that Discord rejects is tried again at the next tick.
+
+What it cannot tell: a stop of Cloudflare itself (the images are served from there too), or a
+job that crashed before it could write any status file, until that job's own limit above passes.
+
+Setup, once:
+
+1. Discord: server settings, Integrations, Webhooks, New Webhook; choose the channel and copy the URL.
+2. Cloudflare: create a Worker (for example `cds-watch`), replace its code with `watch.js`, deploy.
+3. Storage & Databases, KV: create a namespace. In the Worker's Settings, Bindings, add it as `WATCH_KV`.
+4. Settings, Variables and Secrets: add `DISCORD_WEBHOOK_URL` with type **Secret**. Never paste it
+   into code, an issue or a chat; anyone who has it can post to the channel.
+5. Settings, Trigger Events: add the Cron Trigger `*/10 * * * *`. The free plan allows five per account
+   and the scheduler uses three.
+
+The first tick posts a "connected" message. `GET /` shows the version, the last tick and the number
+of open alerts. Test offline with `node --test tests/test_watch.mjs`; it sends nothing.
+
+## Signed-in forecasts (private.js)
+
+[private.js](private.js) is a third Worker. It gives the WeatherNext 3 forecasts and charts in the **private** R2 bucket to
+people who signed in, because Google's terms do not allow publishing them. Cloudflare Access asks for the sign-in;
+the Worker checks Access's token again and refuses everything when a setting is missing.
+
+Setup, once:
+
+1. Create a Worker (for example `cds-private`), replace its code with `private.js`, deploy.
+2. Its Settings, Bindings: add an **R2 bucket** binding named `PRIVATE` to the private bucket (the one in the GitHub
+   secret `PUBLIC_CHARTS_R2_STATE_BUCKET`, not the public chart bucket).
+3. Its Settings, Domains & Routes: add the custom domain `wn.uzo1o1.party`, and turn the `workers.dev` address off.
+4. Zero Trust, Integrations, Identity providers: add **One-time PIN** (new accounts do not have it). Then Access
+   controls, Applications: add a **self-hosted** application for `wn.uzo1o1.party` with the One-time PIN login and one
+   Allow policy that lists the e-mail addresses. The session duration may be up to a month.
+5. Copy the application's **AUD tag** (Additional settings). In the Worker's Settings, Variables: add `ACCESS_AUD` with it, and
+   `ACCESS_TEAM` with the team address, for example `https://NAME.cloudflareaccess.com`.
+
+Check: `https://wn.uzo1o1.party/weathernext/index.json` asks for the sign-in and then lists the cycles. In a private
+window, without signing in, it must show only the sign-in page.
+
+To use it: open `https://wn.uzo1o1.party/login` once in each browser. After the sign-in it leads to the viewer, where
+WeatherNext 3 is now one more model on the chart, guidance and verification pages. Everyone else sees no sign of it.
+When the sign-in expires, that browser is offered to sign in again; `?wn3=0` makes it forget. Test offline with `node --test tests/test_private.mjs`.

@@ -54,10 +54,10 @@ class PolicyTests(unittest.TestCase):
         for model in policy.RETENTION:
             timeline = policy.hours(model)
             self.assertEqual(timeline[0], 0)
-            self.assertEqual(timeline[-1], 144 if model=="ecmwf" else 168 if model=="ukmo" else 180 if model == "icon" else 240)
-            self.assertEqual(len(timeline), 35 if model=="ecmwf" else 37 if model=="ukmo" else 38 if model == "icon" else 29 if model in {"aifs", "aigfs"} else 43)
+            self.assertEqual(timeline[-1], 144 if model in {"ecmwf","ecmwf01"} else 168 if model=="ukmo" else 180 if model == "icon" else 240)
+            self.assertEqual(len(timeline), 35 if model in {"ecmwf","ecmwf01"} else 37 if model=="ukmo" else 38 if model == "icon" else 29 if model in {"aifs", "aigfs"} else 43)
             self.assertTrue({84, 90, 96, 108, 120} <= set(timeline))
-            keys = policy.expected_keys(model, "2026111606" if model == "ecmwf" else "2026111500", 0)
+            keys = policy.expected_keys(model, "2026111606" if model in {"ecmwf","ecmwf01"} else "2026111500", 0)
             self.assertEqual(any("/surfce/" in key for key in keys),model!="ukmo")
             self.assertFalse(any("/acrain" in key for key in keys))
 
@@ -69,7 +69,7 @@ class PolicyTests(unittest.TestCase):
 
     def test_zero_total_accumulation_starts_at_twelve_utc_cutover(self):
         for model in policy.RETENTION:
-            before, after = (("2026111606", "2026111618") if model == "ecmwf" else
+            before, after = (("2026111606", "2026111618") if model in {"ecmwf","ecmwf01"} else
                              ("2026111600", "2026111612"))
             for cycle, expected in ((before, False), (after, True)):
                 with self.subTest(model=model, cycle=cycle):
@@ -83,7 +83,7 @@ class PolicyTests(unittest.TestCase):
 
     def test_exact_model_names(self):
         self.assertEqual(policy.TITLES["aifs"], "ECMWF AIFS-Single (N320)")
-        self.assertEqual(policy.TITLES["cmc"], "CMC GDPS (GEM 0.135\u02da L84)")
+        self.assertEqual(policy.TITLES["cmc"], "CMC GDPS (GEM 0.135\u00b0 L84)")
         self.assertEqual(policy.TITLES["ecmwf"], "ECMWF IFS (TCo1279 L137)")
 
     def test_common_six_utc_run_skips_cmc_instead_of_substituting_cycle(self):
@@ -105,7 +105,9 @@ class PolicyTests(unittest.TestCase):
                 if not policy.supports_cycle(model, cycle):
                     continue
                 with self.subTest(model=model, cycle=cycle):
-                    delay = timedelta(hours=2, minutes=30) if model == "icon" else timedelta(hours=3)
+                    delay = policy.source_check_delay(model)
+                    self.assertEqual(delay, timedelta(hours=2, minutes=30) if model == "icon" else
+                                     timedelta(hours=8, minutes=15) if model == "ecmwf01" else timedelta(hours=3))
                     start = (datetime(2026, 11, 17, hour, tzinfo=timezone.utc) + delay).astimezone(kst)
                     before = start - timedelta(microseconds=1)
                     self.assertFalse(policy.source_check_due(cycle, before, model=model))
@@ -143,7 +145,7 @@ class PolicyTests(unittest.TestCase):
                 if start is not None:
                     with self.subTest(model=model, hour=hour):
                         self.assertGreaterEqual(start, policy.source_check_delay(model))
-                        self.assertLessEqual(start, timedelta(hours=8))
+                        self.assertLessEqual(start, timedelta(hours=8, minutes=20) if model == "ecmwf01" else timedelta(hours=8))
         with self.assertRaisesRegex(ValueError, "Timezone-aware"):
             policy.source_probe_wait("gfs", "2026111600", datetime(2026, 11, 16, 3))
 
@@ -332,7 +334,10 @@ class ProductionTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
         self.base = {"latitude": np.array([30., 40.]), "longitude": np.array([120., 130.]),
-                     "terrain_height": np.zeros((2, 2)), "pressure_msl": np.full((2, 2), 101000.)}
+                     "terrain_height": np.zeros((2, 2)), "pressure_msl": np.full((2, 2), 101000.),
+                     # anltpw/anlsfc inputs (policy.surface_products) of a native-PW model.
+                     "precipitable_water": np.full((2, 2), 20.), "temperature_2m": np.full((2, 2), 290.),
+                     "dewpoint_2m": np.full((2, 2), 285.), "surface_pressure": np.full((2, 2), 101000.)}
 
     @staticmethod
     def picture(*args, **kwargs):
@@ -407,6 +412,43 @@ class ProductionTests(unittest.TestCase):
             self.assertTrue(all(call.kwargs["precipitation_hours"] == 0 for call in calls))
             self.assertTrue(all(call.kwargs["diagnostic_label"]==("Diagnostic" if model=="gfs" else None) for call in calls))
 
+    def test_vertical_composites_stop_at_the_cutover(self):
+        for model in ("gfs", "cmc", "aifs", "aigfs", "icon", "ukmo"):
+            before, after = (policy.expected_keys(model, cycle, 24) for cycle in ("2026122200", "2026122212"))
+            names = lambda keys: {tuple(key.split("/")[3:]) for key in keys}
+            with self.subTest(model=model):
+                self.assertEqual(names(before) - names(after), {("acptot1", "hkor"), ("acrain1", "hkor")})
+                self.assertFalse(names(after) - names(before))
+        # Outside winter the ...1 names are aliases of the same file, so they cost nothing and stay.
+        self.assertIn(policy.key("gfs", "2027070100", 24, "acrain1", "hkor"),
+                      policy.expected_keys("gfs", "2027070100", 24))
+
+    def test_only_the_horizontal_winter_composite_is_made_from_the_cutover(self):
+        for existing_hour_done in (False, True):
+            entries, sizes = [], {}
+            def publish(product, domain, path, alias_of=None):
+                entries.append((product, domain, alias_of))
+                if path and product in ("acptot", "acrain"):
+                    with Image.open(path) as frame:
+                        sizes[product] = frame.size
+            cycle = "2026122212"
+            surface = {policy.key("aifs", cycle, 0, product, domain)
+                       for product in policy.surface_products(cycle) for domain in ("asia", "hkor")}
+            existing = policy.expected_keys("aifs", cycle, 0) if existing_hour_done else surface
+            with self.subTest(done=existing_hour_done), \
+                    patch.object(producer, "collect", return_value=(self.base, {}, {})), \
+                    patch.object(producer, "draw_surface_products"), \
+                    patch.object(producer, "winter_fields", side_effect=lambda extra,base,hour,interval,**kwargs:(base,{})), \
+                    patch.object(ExtraFields, "total_rain", side_effect=AssertionError("No accumulation at zero")), \
+                    patch.object(producer, "render", side_effect=self.picture):
+                result = producer.produce_lead("aifs", cycle, 0, self.root, existing, publish)
+            self.assertTrue(result["complete"])
+            self.assertFalse([entry for entry in entries if entry[0] in ("acptot1", "acrain1")])
+            if not existing_hour_done:
+                self.assertEqual(set(sizes), {"acptot", "acrain"})
+                self.assertTrue(all(width > height for width, height in sizes.values()))
+                self.assertIn(("surfce", "hkor", ("acptot", "hkor")), entries)
+
     def test_zero_total_rain_only_and_summer_keep_single_frame_alias(self):
         for model, cycle in (("aigfs", "2026111612"), ("gfs", "2027070100")):
             entries = []
@@ -456,6 +498,42 @@ class ProductionTests(unittest.TestCase):
         self.assertFalse(result["complete"])
         self.assertEqual(len(entries), 14)
         self.assertIn(("wnd850", "asia"), entries)
+
+    def test_upper_air_first_then_surface_publishes_the_same_images(self):
+        """Drawing a lead in two passes (with_surface=False, then the rest) publishes the same
+        products, byte for byte, as one pass; only the order and the timing change."""
+        def picture(arrays, cycle, hour, product, domain, *args, **kwargs):
+            data = np.tile(np.array([0, 255], dtype=np.uint8), (16, 8))
+            data[0, :4] = sum(map(ord, product + domain)) % 256, len(arrays) % 256, hour % 256, \
+                int(np.nansum(arrays.get("pressure_msl", 0))) % 256
+            return Image.fromarray(data).convert("RGB")
+        def winter(extra, base, hour, interval, **kwargs):
+            return {**base, "total_snowfall_water_equivalent": np.ones((2, 2)),
+                    "total_snowfall_depth_diagnostic": np.ones((2, 2))}, {}
+        def run(passes):
+            images = {}
+            def publish(product, domain, path, alias_of=None):
+                images[product, domain] = (Path(path).read_bytes() if path else None, alias_of)
+            existing, results = set(), []
+            for with_surface in passes:
+                with patch.object(producer, "collect", return_value=(self.base, {}, {})), \
+                        patch.object(producer, "winter_fields", side_effect=winter), \
+                        patch.object(ExtraFields, "total_rain",
+                                     return_value=Decoded(np.ones((2, 2)), self.base["latitude"],
+                                                          self.base["longitude"], {})), \
+                        patch.object(producer, "render", side_effect=picture):
+                    results.append(producer.produce_lead("ecmwf", "2026122100", 252, self.root, existing,
+                                                         publish, with_surface=with_surface))
+                existing |= {policy.key("ecmwf", "2026122100", 252, product, domain) for product, domain in images}
+            return images, results
+        single, (one,) = run([True])
+        split, (upper, rest) = run([False, True])
+        self.assertTrue(one["complete"])
+        self.assertEqual((upper["complete"], upper["pending_reason"]), (False, policy.SURFACE_LOADING))
+        self.assertTrue(rest["complete"])
+        self.assertEqual(split, single)
+        upper_keys = {(product, domain) for product in policy.products("2026122100") for domain in ("asia", "hkor")}
+        self.assertLess(upper_keys, set(single))
 
     def test_lossless_encoder_preserves_pixels(self):
         original = self.picture()
@@ -515,6 +593,41 @@ class ProductionTests(unittest.TestCase):
         prune_checkpoints(root)
         self.assertEqual(len(list(root.iterdir())), 6)
         self.assertEqual(outside.read_text(encoding="utf-8"), "untouched")
+
+    def test_prune_keeps_each_models_newest_cycles_and_reports_bytes(self):
+        root = self.root / "checkpoints"
+        now = datetime(2026, 11, 16, tzinfo=timezone.utc)
+        for model in ("gfs", "cmc"):
+            for cycle in policy.cycle_candidates(model, now, 5):
+                (root / cycle / model).mkdir(parents=True, exist_ok=True)
+                (root / cycle / model / "total.npz").write_bytes(b"x" * 10)
+        events = []
+        prune_checkpoints(root, keep_cycles=3, emit=events.append)
+        for model in ("gfs", "cmc"):
+            kept = sorted(path.parent.name for path in root.glob(f"*/{model}"))
+            self.assertEqual(kept, sorted(policy.cycle_candidates(model, now, 5))[-3:])
+        self.assertEqual(events, [{"event": "checkpoints_pruned", "bytes_before": 100, "bytes_after": 60,
+                                   "removed": 4, "keep_cycles": 3, "max_bytes": None}])
+        with self.assertRaises(ValueError):
+            prune_checkpoints(root, keep_cycles=0)
+
+    def test_coordinator_prunes_checkpoints_and_superseded_caches_after_saving(self):
+        workflow = (Path(__file__).resolve().parents[1]/".github/workflows/public_charts.yml").read_text(encoding="utf-8")
+        steps = workflow.split("\n      - ")
+        def step(name):
+            return next(index for index, item in enumerate(steps) if item.startswith(f"name: {name}"))
+        prune, save = step("Limit derived checkpoint cache"), step("Save verified checkpoints")
+        delete = step("Delete superseded checkpoint and input caches")
+        self.assertIn("--checkpoint-cycles 3", steps[prune])
+        self.assertIn("id: prefix-save", steps[save])
+        input_save = next(index for index, item in enumerate(steps) if "id: input-save" in item)
+        self.assertLess(save, delete)
+        self.assertLess(input_save, delete)
+        body = steps[delete]
+        self.assertIn("steps.prefix-save.outcome == 'success' && steps.prefix-cache.outputs.cache-primary-key", body)
+        self.assertIn("steps.input-save.outcome == 'success' && steps.input-cache.outputs.cache-primary-key", body)
+        self.assertIn("entries.some(entry => entry.key === current)", body, "a save that did not land deletes nothing")
+        self.assertIn("continue-on-error: true", body)
 
 
 class CleanupTests(unittest.TestCase):

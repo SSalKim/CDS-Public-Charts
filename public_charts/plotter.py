@@ -1,5 +1,6 @@
 """Shared KIM-style charts from native public model fields."""
 from datetime import timedelta
+from collections import OrderedDict
 from functools import lru_cache
 import json
 from pathlib import Path
@@ -9,6 +10,8 @@ import numpy as np
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+import matplotlib.text
+from matplotlib.backends.backend_agg import RendererAgg
 import matplotlib.patheffects as effects
 from scipy.interpolate import LinearNDInterpolator, RegularGridInterpolator
 from scipy.spatial import Delaunay, cKDTree
@@ -20,6 +23,7 @@ from matplotlib.textpath import TextPath, TextToPath, text_to_path
 from matplotlib.patches import PathPatch,FancyArrowPatch
 from matplotlib.transforms import Affine2D
 from matplotlib.collections import LineCollection
+from matplotlib.lines import Line2D
 from matplotlib.ticker import FixedLocator
 import cartopy
 import cartopy.crs as ccrs
@@ -30,12 +34,15 @@ from shapely.geometry import shape
 import metpy.calc as mpcalc
 from metpy.units import units
 from pyproj import CRS
-from scipy.ndimage import gaussian_filter, maximum_filter, minimum_filter, label, find_objects, binary_erosion
+from scipy.ndimage import maximum_filter, minimum_filter, label, find_objects, binary_erosion
 
 from .chart_style import (map_spec, heading_style, source_note_alpha, STYLE_VERSION, CENTER_MARKER_SIZE, CENTER_MARKER_WIDTH, UPPER_CENTER_COLORS, BARB_LENGTH,
                          ISOTACH_LEVELS, ISOTACH_COLORS, THETA_LEVELS, THETA_COLORS, barb_stride,
                          center_parameters, numeric_extrema_parameters, BARB_WIDTH, BARB_SIZES, contour_steps, surface_steps, upper_level,
                          kma_center_rule, kma_numeric_rule,
+                         DEPRESSION_LEVELS, DEPRESSION_COLORS, PW_LEVELS_SHADED, PW_COLORS, PW_LINE_LEVELS,
+                         MOISTURE_ISOBARS, DEWPOINT_LINES, MOISTURE_CENTER_COLORS, MOISTURE_ISOBAR_COLORS, PW_EXTREMA_COLOR,
+                         DEWPOINT_SMOOTH_KM, DEPRESSION_EDGE,
                          stream_isotach_levels,stream_isotach_bold_levels,stream_shading,WIND_EXTREMA_COLORS,STREAM_DENSITY,
                          KMA_RED,KMA_BLUE,KMA_BLACK,KMA_GRAY,KMA_WET_BULB,KMA_SNOW_HATCH,LINE_THIN,LINE_THICK,
                          VORT_LEVELS,VORT_COLORS,VORT_OVER,VORT_LINE_COLOR,vorticity_smoothing_km,VORT_LABEL_SPACING,
@@ -47,6 +54,7 @@ from .chart_style import (map_spec, heading_style, source_note_alpha, STYLE_VERS
 from .dates import parse_cycle
 from .policy import WINTER_REGION_CUTOVER, kma_style, model_smoothing
 from .streamlines import streamlines as fast_streamlines
+from .fast_paths import NearestContour, path_extents, smooth as gaussian_filter
 from .chart_titles import product_title
 
 import os
@@ -105,6 +113,37 @@ def draw_time_footer(figure,pos,init,hour,size,*,public,korea):
     return blocks
 
 
+@lru_cache(maxsize=8192)
+def _text_metrics(renderer_type,renderer_dpi,text,font,ismath,dpi):
+    return _TEXT_RENDERERS[renderer_type,renderer_dpi].get_text_width_height_descent(text,font,ismath)
+
+
+_TEXT_RENDERERS={}
+
+
+def _shared_text_metrics(renderer,text,fontprop,ismath,dpi):
+    """matplotlib caches text sizes per renderer, so every chart measured the same tick labels, contour
+    numbers and titles again. Agg renderers of one resolution all measure a text alike."""
+    if type(renderer) is not RendererAgg:
+        return _matplotlib_text_metrics(renderer,text,fontprop,ismath,dpi)
+    key=RendererAgg,renderer.dpi
+    if key not in _TEXT_RENDERERS:
+        _TEXT_RENDERERS[key]=RendererAgg(8,8,renderer.dpi)
+    return _text_metrics(*key,text,fontprop.copy(),ismath,dpi)
+
+
+_matplotlib_text_metrics=matplotlib.text._get_text_metrics_with_cache
+matplotlib.text._get_text_metrics_with_cache=_shared_text_metrics
+
+
+@lru_cache(maxsize=512)
+def _glyph_outline(text,size,family,weight):
+    """TextPath and its ink box, built once per string: the footer and titles repeat the same few
+    strings on every chart, and the ink box of curved glyphs took ~0.2 s a chart (12-21)."""
+    glyphs=TextPath((0,0),text,size=size,prop=FontProperties(family=family,weight=weight))
+    return glyphs,path_extents(glyphs).frozen()
+
+
 def kma_text(figure,canvas,text,style,family,*,baseline,color,gid,x=None,right=None,center=None,origin=None,
              limit=None,weight="normal"):
     """Glyph outlines at KMA's canvas-pixel position: x is the ink's left edge, right its right edge,
@@ -112,8 +151,7 @@ def kma_text(figure,canvas,text,style,family,*,baseline,color,gid,x=None,right=N
 
     The glyphs are condensed by style["xscale"] (further, if the ink would be wider than limit pixels),
     never shrunk in height. Returns the ink's (left, right) edges and the horizontal scale used."""
-    glyphs=TextPath((0,0),text,size=style["size"],prop=FontProperties(family=family,weight=weight))
-    bounds=glyphs.get_extents()
+    glyphs,bounds=_glyph_outline(text,style["size"],family,weight)
     xscale=style["xscale"]
     if limit is not None and bounds.width*xscale>limit:
         xscale=limit/bounds.width
@@ -182,6 +220,14 @@ def korean_admin_boundaries():
     south=[shape(feature["geometry"]) for feature in collection["features"]]
     if collection.get("type")!="FeatureCollection" or len(south)<2 or any(geometry.is_empty for geometry in south):
         raise ValueError("MAP Korean province boundary snapshot is incomplete")
+    # KMA still draws the former Gwangju Metropolitan City (its five gu) inside the merged
+    # Jeonnam-Gwangju province, so its outer boundary is drawn as one more province line.
+    # It lies wholly inland, so it adds an interior line only and never touches the coast.
+    former=json.loads((source.parent/"gwangju_former_boundary.geojson").read_text(encoding="utf-8"))
+    former=[shape(feature["geometry"]) for feature in former.get("features",[])]
+    if len(former)!=1 or former[0].is_empty:
+        raise ValueError("MAP former Gwangju boundary snapshot is incomplete")
+    south.extend(former)
     groups={"KOR":south,"PRK":[]}
     reader=shapereader.Reader(path)
     try:
@@ -215,6 +261,13 @@ STREAM_STEP_SCALE = .25
 # Thin pure-blue lines antialias to pale blue; a darker blue reads like KMA's at this width.
 STREAM_LINE_WIDTH = .35
 STREAM_COLOR = KMA_BLUE
+# From this cycle a streamline circling a low or a high ends where it comes this close (in density cells)
+# to another line or to its own earlier turns, so centres are no longer filled solid. Lines gathering
+# along convergence zones are untouched (user 12-22: some gathering, as on KMA's KIM charts, is wanted).
+STREAM_LOOP_CUTOVER = "2026122212"
+STREAM_LOOP_GAP = .04
+
+
 # Delaunay triangulations of the streamline source grids, one per domain and map extent, kept for
 # the life of the render process: the grid never changes between charts.
 _STREAM_TRIANGULATIONS = {}
@@ -332,15 +385,16 @@ def even_stream_arrows(ax,screens,*,lattice,color,bundle_radius=5,bundle_lines=3
     geometry,chosen=even_head_positions(screens,(box.x0,box.y0,box.x1,box.y1),lattice=lattice,half=half,
                                         bundle_radius=bundle_radius,bundle_lines=bundle_lines,step=step)
     arrows=[]
+    to_data=ax.transData.inverted()
     for owner,arc in chosen:
         screen,lengths=geometry[owner]
-        positions=np.array([[np.interp(s,lengths,screen[:,axis]) for axis in (0,1)]
-                            for s in (arc-half,arc+half)])
-        tail,head=ax.transData.inverted().transform(positions)
+        positions=np.array([np.interp((arc-half,arc+half),lengths,screen[:,axis]) for axis in (0,1)]).T
+        tail,head=to_data.transform(positions)
         arrow=FancyArrowPatch(tail,head,transform=ax.transData,arrowstyle="->",mutation_scale=STREAM_ARROW_SCALE,
                              color=color,linewidth=STREAM_LINE_WIDTH+.05,fill=False,shrinkA=0,shrinkB=0,zorder=6,
                              clip_on=True,gid="stream-direction-arrow")
-        ax.add_patch(arrow)
+        # Not add_patch: the map's limits are fixed, and measuring each head for autoscaling took ~1 s a lead.
+        ax.add_artist(arrow)
         arrows.append(arrow)
     return arrows
 
@@ -438,7 +492,15 @@ def relative_vorticity(arrays, level=500):
                            crs=CRS.from_epsg(4326)).to("1/s").m * 1e5
 
 
+def wind_speed(arrays, level):
+    """m/s; an ensemble mean brings its members' mean speed, which the mean wind vector understates."""
+    own = arrays.get(f"wind_speed_{level}")
+    return np.hypot(arrays[f"wind_u_{level}"], arrays[f"wind_v_{level}"]) if own is None else own
+
+
 def equivalent_potential_temperature(arrays, level):
+    if f"theta_e_{level}" in arrays:
+        return arrays[f"theta_e_{level}"]   # an ensemble mean of the members' own values
     q = np.maximum(arrays[f"specific_humidity_{level}"], 1e-9) * units("kg/kg")
     temp = arrays[f"temperature_{level}"] * units.kelvin
     dewpoint = mpcalc.dewpoint_from_specific_humidity(level * units.hPa, q)
@@ -469,11 +531,16 @@ def smooth_valid(value, sigma, valid_mask=None):
     return np.divide(values,weights,out=np.zeros_like(values),where=weights>1e-8)
 
 
-def extrema_candidates(value, latitude, longitude, radius_km, prominence, high, valid_mask=None, smooth_km=None):
+def extrema_candidates(value, latitude, longitude, radius_km, prominence, high, valid_mask=None, smooth_km=None,
+                       cache=None):
     """Find distinct closed extrema, rejecting flat and weak undulations.
 
     smooth_km sets the pre-smoothing in kilometres so every model is judged at the same
     effective resolution; without it the legacy 0.8-cell smoothing is used.
+
+    cache: a dict kept by the caller while ``value`` and ``valid_mask`` stay alive; the two
+    Gaussian smoothings and the neighbourhood extremes (none depends on prominence) are computed
+    once per value, mask, smoothing and radius (12-21: a chart asked for the same ones 4-8 times).
     """
     lat_step = float(np.median(np.abs(np.diff(latitude))))
     lon_step = float(np.median(np.abs(np.diff(longitude))))
@@ -484,15 +551,30 @@ def extrema_candidates(value, latitude, longitude, radius_km, prominence, high, 
     if valid_mask is not None and not np.any(valid_mask):
         return []
     sigma = .8 if smooth_km is None else (smooth_km / (111 * lat_step), smooth_km / (111 * .8 * lon_step))
-    smooth = smooth_valid(np.asarray(value, dtype=float),sigma,valid_mask)
+    key = None if cache is None else (id(value), id(valid_mask), sigma)
+    smooth = None if key is None else cache.get(key)
+    if smooth is None:
+        smooth = smooth_valid(np.asarray(value, dtype=float),sigma,valid_mask)
+        if key is not None:
+            cache[key] = smooth
     allowed = valid_mask
     search = smooth if allowed is None else np.where(allowed,smooth,-np.inf if high else np.inf)
-    background = smooth_valid(smooth,(max(2,ry/2),max(2,rx/2)),allowed)
+    background_key = None if key is None else (*key, ry, rx)
+    background = None if background_key is None else cache.get(background_key)
+    if background is None:
+        background = smooth_valid(smooth,(max(2,ry/2),max(2,rx/2)),allowed)
+        if background_key is not None:
+            cache[background_key] = background
     strength = (smooth - background) * (1 if high else -1)
     tolerance = 64*np.finfo(float).eps*max(1, float(np.nanmax(np.abs(value))))
     # Every circular extreme is also extreme in this inscribed, separable rectangle.
     size = (2 * int(ry / np.sqrt(2)) + 1, 2 * int(rx / np.sqrt(2)) + 1)
-    neighborhood = (maximum_filter if high else minimum_filter)(search, size=size, mode="nearest")
+    neighborhood_key = None if key is None else (*key, size, bool(high))
+    neighborhood = None if neighborhood_key is None else cache.get(neighborhood_key)
+    if neighborhood is None:
+        neighborhood = (maximum_filter if high else minimum_filter)(search, size=size, mode="nearest")
+        if neighborhood_key is not None:
+            cache[neighborhood_key] = neighborhood
     peaks = (smooth == neighborhood) & (strength > max(prominence, tolerance)) & np.isfinite(value)
     if valid_mask is not None:
         peaks &= binary_erosion(valid_mask,iterations=3)
@@ -599,6 +681,76 @@ def prune_closed_paths(paths,levels,predicate,inverse):
     return result
 
 
+# Map projections and projected model grids, kept for the life of the render process: a lead draws ~25
+# charts on two maps and one or two grids, and each chart projected the whole grid again.
+_PROJECTIONS={}
+_GRIDS=OrderedDict()
+_GRIDS_KEPT=4
+
+
+def map_projection(spec):
+    key=(tuple(spec["center"]),tuple(spec["parallels"]),spec.get("radius"))
+    projection=_PROJECTIONS.get(key)
+    if projection is None:
+        globe=ccrs.Globe(ellipse=None,semimajor_axis=spec["radius"],semiminor_axis=spec["radius"]) if "radius" in spec else None
+        projection=ccrs.LambertConformal(central_longitude=spec["center"][0],central_latitude=spec["center"][1],
+                                         standard_parallels=spec["parallels"],globe=globe)
+        projection.project_geometry=remembered_geometry(projection.project_geometry)
+        _PROJECTIONS[key]=projection
+    return projection
+
+
+def remembered_geometry(project):
+    """project_geometry that keeps the last few hundred results: every chart projects the same
+    gridlines and map outline again."""
+    results=OrderedDict()
+    def remembered(geometry,src_crs=None):
+        key=(geometry.geom_type,geometry.wkb,src_crs)
+        if key not in results:
+            results[key]=project(geometry,src_crs)
+            while len(results)>400:
+                results.popitem(last=False)
+        results.move_to_end(key)
+        return results[key]
+    return remembered
+
+
+def projected_grid(projection,spec,border,latitude,longitude):
+    """A model grid on the map: coordinates, projected coordinates, the points on or near the map and
+    the row and column window holding them. Callers never change the arrays, which are shared."""
+    latitude,longitude=np.asarray(latitude),np.asarray(longitude)
+    key=(projection.proj4_init,tuple(spec["xlim"]),tuple(spec["ylim"]),border,latitude.dtype.str,longitude.dtype.str,
+         latitude.tobytes(),longitude.tobytes())
+    grid=_GRIDS.get(key)
+    if grid is None:
+        gx,gy=np.meshgrid(longitude,latitude)
+        coordinates=projection.transform_points(ccrs.PlateCarree(),gx,gy)
+        inside=((coordinates[:,:,0]>=spec["xlim"][0]-border*np.ptp(spec["xlim"])) &
+                (coordinates[:,:,0]<=spec["xlim"][1]+border*np.ptp(spec["xlim"])) &
+                (coordinates[:,:,1]>=spec["ylim"][0]-border*np.ptp(spec["ylim"])) &
+                (coordinates[:,:,1]<=spec["ylim"][1]+border*np.ptp(spec["ylim"])))
+        window=[]
+        for axis in (1,0):
+            # Two more cells on each side, so the window's edge is never next to a drawn cell.
+            shown=np.flatnonzero(inside.any(axis=axis))
+            window.append(slice(max(shown[0]-2,0),shown[-1]+3) if len(shown) else slice(None))
+        grid={"latitude":latitude,"longitude":longitude,"xx":gx,"yy":gy,
+              "projected":coordinates,"visible":inside,"window":tuple(window)}
+        _GRIDS[key]=grid
+        while len(_GRIDS)>_GRIDS_KEPT:
+            _GRIDS.popitem(last=False)
+    _GRIDS.move_to_end(key)
+    return grid
+
+
+def on_map(grid,value):
+    """x, y and value of a field for contouring, cut to the window around the map: contouring walks
+    every cell of the grid for every level, and half of the Asia grid lies outside the map."""
+    window=grid["window"]
+    points=grid["projected"][window]
+    return points[:,:,0],points[:,:,1],value[window]
+
+
 def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
            model_name="Public model", precipitation_hours=3,
            precipitation_field="total_precipitation_3h", source_note=None,
@@ -636,9 +788,7 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
         else:
             figure = plt.figure(figsize=spec["figsize"], dpi=160)
             map_axes = LEGACY_MAP_AXES.get(domain, spec["axes"]) if public else spec["axes"]
-        globe = ccrs.Globe(ellipse=None, semimajor_axis=spec["radius"], semiminor_axis=spec["radius"]) if "radius" in spec else None
-        projection = ccrs.LambertConformal(central_longitude=spec["center"][0], central_latitude=spec["center"][1],
-                                         standard_parallels=spec["parallels"], globe=globe)
+        projection = map_projection(spec)
         ax = figure.add_axes(map_axes, projection=projection)
         ax.set_xlim(*spec["xlim"])
         ax.set_ylim(*spec["ylim"])
@@ -691,14 +841,7 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
             sigma = .7 if korea else 1.1
         border = .04 if public and korea else .006
         def map_grid(latitude,longitude):
-            gx,gy=np.meshgrid(longitude,latitude)
-            coordinates=projection.transform_points(plate,gx,gy)
-            inside=((coordinates[:,:,0]>=spec["xlim"][0]-border*np.ptp(spec["xlim"])) &
-                    (coordinates[:,:,0]<=spec["xlim"][1]+border*np.ptp(spec["xlim"])) &
-                    (coordinates[:,:,1]>=spec["ylim"][0]-border*np.ptp(spec["ylim"])) &
-                    (coordinates[:,:,1]<=spec["ylim"][1]+border*np.ptp(spec["ylim"])))
-            return {"latitude":latitude,"longitude":longitude,"xx":gx,"yy":gy,
-                    "projected":coordinates,"visible":inside}
+            return projected_grid(projection,spec,border,latitude,longitude)
         base_grid=map_grid(arrays["latitude"],arrays["longitude"])
         projected,visible=base_grid["projected"],base_grid["visible"]
         rain_grid=(map_grid(arrays["precipitation_latitude"],arrays["precipitation_longitude"])
@@ -720,9 +863,8 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
             allowed=grid["visible"] if valid is None else grid["visible"]&valid
             cutoff=precipitation_threshold(cycle)
             value=np.ma.masked_where(~allowed,strict_display_values(rain,cutoff))
-            points=grid["projected"]
-            rain_cut=(points,value,cutoff)
-            region=ax.contourf(points[:,:,0],points[:,:,1],value,
+            rain_cut=(*on_map(grid,value),cutoff)
+            region=ax.contourf(*rain_cut[:3],
                                levels=[cutoff,max(float(np.max(rain))+1,1)],colors="none",
                                transform=projection,corner_mask=True)
             rain_path=MplPath.make_compound_path(*region.get_paths())
@@ -741,8 +883,7 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
             if not len(shaded.vertices):
                 return
             precipitation_region()
-            points,value,cutoff=rain_cut
-            line=ax.contour(points[:,:,0],points[:,:,1],value,levels=[cutoff],colors="#282828",
+            line=ax.contour(*rain_cut[:3],levels=[rain_cut[3]],colors="#282828",
                             linewidths=.35,transform=projection,zorder=3,corner_mask=True)
             line.set_gid("precipitation-cut-edge")
             # 선 반 폭만큼 넓힌 영역으로 자른다. 눈과 비의 경계가 겹치는 곳도 강수 테두리와 같은 굵기가 된다.
@@ -758,7 +899,7 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
         def contour(value, levels, color="black", width=.55, text_size=7.7, smooth=True, label_levels=None, label_color=None,valid_mask=None,quality_kind=None,sparse_zero=False,zorder=5,label_spacing=None,dense_labels=False):
             values = smooth_valid(value,sigma,valid_mask) if smooth else value
             allowed = visible if valid_mask is None else visible & valid_mask
-            obj = ax.contour(projected[:, :, 0], projected[:, :, 1], np.ma.masked_where(~allowed, values),
+            obj = ax.contour(*on_map(base_grid, np.ma.masked_where(~allowed, values)),
                              levels=levels, colors=color, linewidths=width, linestyles="solid", transform=projection, zorder=zorder,corner_mask=True)
             if contour_filter is not None and quality_kind is not None:
                 inverse=lambda points:plate.transform_points(projection,points[:,0],points[:,1])[:,:2]
@@ -789,6 +930,9 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
                 if not manual:
                     labels=[]
             if len(labels):
+                if dense_labels:
+                    # thin_labels places these itself, so let clabel only set the labels' style.
+                    obj.labels = lambda inline, inline_spacing: None
                 ax.clabel(obj, levels=labels, fmt="%.0f", fontsize=fs(text_size), inline=False, inline_spacing=2,
                           colors=label_color,manual=False)
                 if sparse_zero:
@@ -815,8 +959,9 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
             box=ax.get_window_extent()
             margin=12*scale
             lines=[]
+            allsegs,levels=obj.allsegs,list(obj.levels)  # allsegs is rebuilt on every access
             for level in sorted(set(obj.labelLevelList)):
-                for segment in obj.allsegs[list(obj.levels).index(level)]:
+                for segment in allsegs[levels.index(level)]:
                     if len(segment)<2:
                         continue
                     screen=ax.transData.transform(segment)
@@ -845,7 +990,14 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
             """Keep labels on long enough lines and apart from each other, then cut the line only
             under the labels that stay: labels are first placed without cutting, chosen, and re-added.
             dense: labels at dense_label_points instead of matplotlib's one per line."""
-            if not obj.labelTexts:
+            if dense:
+                # clabel's own rule: no labels at all if no line is long enough to hold one.
+                to_screen=obj.get_transform()
+                if not any(obj.print_label(to_screen.transform(line.vertices),width)
+                           for index,width in ((index,obj._get_nth_label_width(nth)) for nth,index in enumerate(obj.labelIndiceList))
+                           for line in obj._paths[index]._iter_connected_components()):
+                    return
+            elif not obj.labelTexts:
                 return
             points=(dense_label_points(obj,min_length) if dense else
                     [np.asarray(text.get_position()) for text in obj.labelTexts])
@@ -857,6 +1009,7 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
             owner=np.concatenate([np.full(len(segment),number) for number,segment in enumerate(segments)])
             tree=cKDTree(np.concatenate(segments))
             kept=[]
+            nearest,label_widths=NearestContour(obj,obj.labelIndiceList),{}
             for point in points:
                 screen=ax.transData.transform(point)
                 if lengths[owner[tree.query(screen)[1]]]<min_length:
@@ -866,10 +1019,12 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
                 kept.append(screen)
                 # ContourSet.add_label_near (matplotlib 3.10) looks the level up by contour index
                 # instead of label index, so do its three steps here.
-                index,vertex,projected_point=obj._find_nearest_contour(screen,obj.labelIndiceList)
+                index,vertex,projected_point=nearest.find(screen)
                 nth=obj.labelIndiceList.index(index)
+                if nth not in label_widths:
+                    label_widths[nth]=obj._get_nth_label_width(nth)
                 rotation,path=obj._split_path_and_get_label_rotation(obj._paths[index],vertex,projected_point,
-                                                                     obj._get_nth_label_width(nth),2)
+                                                                     label_widths[nth],2)
                 obj.add_label(*projected_point,rotation,obj.labelLevelList[nth],obj.labelCValueList[nth])
                 obj._paths[index]=path
 
@@ -898,19 +1053,18 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
                           dense_labels=style3 and layout is not None)
             obj.set_gid("temperature-contours")
 
-        def filled(value, levels, colors, over,valid_mask=None,grid=None,colorbar_levels=None,colorbar_extendfrac=0):
+        def filled(value, levels, colors, over,valid_mask=None,grid=None,colorbar_levels=None,colorbar_extendfrac=0,tick_format="%g"):
             cmap = ListedColormap(colors)
             cmap.set_over(over)
             # Contour in projected coordinates so distant polygons cannot wrap across the map.
-            coordinates=projected if grid is None else grid["projected"]
             allowed=visible if grid is None else grid["visible"]
             values = value if valid_mask is None and grid is None and colorbar_levels is None else np.ma.masked_where(~(allowed if valid_mask is None else allowed&valid_mask),value)
-            fill = ax.contourf(coordinates[:, :, 0], coordinates[:, :, 1], values, levels=levels, cmap=cmap,
+            fill = ax.contourf(*on_map(base_grid if grid is None else grid, values), levels=levels, cmap=cmap,
                                norm=BoundaryNorm(levels, cmap.N), extend="max", transform=projection, zorder=1,corner_mask=True)
             fill.set_gid("shaded-field")
             legend=fill if colorbar_levels is None else ScalarMappable(norm=BoundaryNorm(colorbar_levels,cmap.N),cmap=cmap)
             bar = figure.colorbar(legend, cax=cax, ticks=levels if colorbar_levels is None else colorbar_levels,
-                                 format="%g", extend="max",extendrect=True, extendfrac=colorbar_extendfrac)
+                                 format=tick_format, extend="max",extendrect=True, extendfrac=colorbar_extendfrac)
             if layout:
                 # KMA: bold serif numbers 10 px tall, 3 px right of the bar; on the Korea canvas 1 px, so
                 # three-digit numbers end 1-2 px inside the image edge as on KMA's chart instead of being cut.
@@ -966,7 +1120,7 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
             allowed=visible if valid_mask is None else visible&valid_mask
             # KMA's hatching is a thin 1 px line; matplotlib's default 1 pt hatch drew it twice as dark.
             with matplotlib.rc_context({"hatch.linewidth":HATCH_WIDTH if layout else 1.}):
-                artist=ax.contourf(projected[:,:,0],projected[:,:,1],np.ma.masked_where(~allowed,value),
+                artist=ax.contourf(*on_map(base_grid,np.ma.masked_where(~allowed,value)),
                                    levels=[low,high],colors="none",hatches=[pattern],transform=projection,zorder=3,
                                    corner_mask=True)
             if layout and hasattr(artist,"set_hatch_linewidth"):
@@ -998,7 +1152,8 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
                 gx,gy,gu,gv=regrid_vectors(x,y,ru,rv,[int(30*density)*STREAM_REGRID_FACTOR]*2,ax.get_extent(projection))
                 paths=fast_streamlines(gx,gy,np.ma.filled(np.ma.masked_invalid(gu),np.nan),
                                        np.ma.filled(np.ma.masked_invalid(gv),np.nan),
-                                       density=density,minlength=.08,maxlength=8,step_scale=STREAM_STEP_SCALE)
+                                       density=density,minlength=.08,maxlength=8,step_scale=STREAM_STEP_SCALE,
+                                       loop_gap=STREAM_LOOP_GAP if cycle>=STREAM_LOOP_CUTOVER else None)
                 lines=LineCollection(paths,colors=STREAM_COLOR,linewidths=STREAM_LINE_WIDTH,zorder=6,transform=ax.transData,
                                     joinstyle="round",capstyle="round")
                 ax.add_collection(lines,autolim=False)
@@ -1018,7 +1173,7 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
         def annotation_point(row, col,grid=None,edge=False):
             selected=base_grid if grid is None else grid
             lon, lat = selected["xx"][row, col], selected["yy"][row, col]
-            px, py = projection.transform_point(lon, lat, plate)
+            px, py = selected["projected"][row, col, :2]
             nx = (px-spec["xlim"][0]) / np.ptp(spec["xlim"])
             ny = (py-spec["ylim"][0]) / np.ptp(spec["ylim"])
             # KMA keeps a centre at (or just past) the frame and lets the frame cut its mark or value.
@@ -1028,21 +1183,27 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
             return lon, lat, px, py, sx, sy
 
         def pin(lon, lat, color, zorder=9):
-            ax.plot(lon, lat, marker="o", markersize=CENTER_MARKER_SIZE, markerfacecolor="none", color=color,
-                    markeredgewidth=CENTER_MARKER_WIDTH, transform=plate, zorder=zorder)
-            ax.plot(lon, lat, marker="x", markersize=CENTER_MARKER_SIZE*.7, color=color,
-                    markeredgewidth=CENTER_MARKER_WIDTH, transform=plate, zorder=zorder)
+            # add_artist, not plot: the map's limits are fixed, so no mark needs measuring for autoscaling.
+            for style in ({"marker":"o","markersize":CENTER_MARKER_SIZE,"markerfacecolor":"none"},
+                          {"marker":"x","markersize":CENTER_MARKER_SIZE*.7}):
+                ax.add_artist(Line2D([lon], [lat], color=color, markeredgewidth=CENTER_MARKER_WIDTH,
+                                     transform=plate._as_mpl_transform(ax), zorder=zorder, **style))
 
         def kma_centers(value, modes, kind, valid_mask=None, *, strict=False, level=None):
             rule = kma_center_rule(domain, "temperature_strict" if strict and kind == "temperature" else kind)
             radii = (rule["radius"], rule["radius"]*2) if domain == "asia" and kind in ("pressure", "height") else (rule["radius"],)
             quality_kind = "pressure" if kind == "pressure" else (level or int(product[-3:])) if kind == "height" and not product.startswith("thk") else None
+            # The fields stay alive for this call, so their ids name them in the smoothing cache.
+            smoothed = {}
+            published_hpa = (arrays["pressure_msl_published"]/100 if kind == "pressure"
+                             and "pressure_msl_published" in arrays else None)
 
             def usable(high, prominence):
                 found = {}
                 for radius in radii:
                     for item in extrema_candidates(value, arrays["latitude"], arrays["longitude"], radius,
-                                                   prominence, high, valid_mask, smooth_km=rule["smooth_km"]):
+                                                   prominence, high, valid_mask, smooth_km=rule["smooth_km"],
+                                                   cache=smoothed):
                         if (item[1], item[2]) not in found or item[0] > found[(item[1], item[2])][0]:
                             found[(item[1], item[2])] = item
                 if kind == "pressure" and "pressure_msl_published" in arrays and "terrain_height" in arrays:
@@ -1050,10 +1211,11 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
                     # Caspian low beside the Caucasus). Below the smoothing threshold the published and
                     # drawn values are identical, so lowland centres found there are added too.
                     from .quality import TERRAIN_SMOOTH_LOW
-                    published = arrays["pressure_msl_published"]/100
+                    published = published_hpa
                     for radius in radii:
                         for item in extrema_candidates(published, arrays["latitude"], arrays["longitude"], radius,
-                                                       prominence, high, valid_mask, smooth_km=rule["smooth_km"]):
+                                                       prominence, high, valid_mask, smooth_km=rule["smooth_km"],
+                                                       cache=smoothed):
                             if arrays["terrain_height"][item[1], item[2]] < TERRAIN_SMOOTH_LOW and (
                                     (item[1], item[2]) not in found or item[0] > found[(item[1], item[2])][0]):
                                 found[(item[1], item[2])] = item
@@ -1159,7 +1321,7 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
             kma = public and kma_style(cycle)
             settings = kma_numeric_rule(domain, kind) if kma else numeric_extrema_parameters(domain, kind, model_id if public else None)
             selected=base_grid if grid is None else grid
-            modes = (True,) if kind == "precipitation" else (True, False)
+            modes = (True,) if kind in ("precipitation", "precipitable_water") else (True, False)
             candidates = [(*item, high) for high in modes for item in
                           extrema_candidates(value, selected["latitude"], selected["longitude"],
                                              settings["radius"], settings["prominence"], high,valid_mask,
@@ -1176,7 +1338,10 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
                     ry = max(1, int(settings["relative_radius_km"] / (111 * lat_step)))
                     rx = max(1, int(settings["relative_radius_km"] / (111 * .8 * lon_step)))
                     fy, fx = np.ogrid[-ry:ry+1, -rx:rx+1]
-                    nearby = maximum_filter(field, footprint=(fy/ry)**2 + (fx/rx)**2 <= 1, mode="nearest")
+                    disc_rows, disc_columns = np.nonzero((fy/ry)**2 + (fx/rx)**2 <= 1)
+                    def nearby(row, col):
+                        return field[np.clip(row+disc_rows-ry, 0, field.shape[0]-1),
+                                     np.clip(col+disc_columns-rx, 0, field.shape[1]-1)].max()
                 else:
                     nx = (selected["projected"][:,:,0]-spec["xlim"][0]) / np.ptp(spec["xlim"])
                     ny = (selected["projected"][:,:,1]-spec["ylim"][0]) / np.ptp(spec["ylim"])
@@ -1187,9 +1352,9 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
             for _, row, col, actual, high in sorted(candidates, reverse=True):
                 if kind == "precipitation" and actual < floor:
                     continue
-                if kind == "precipitation" and nearby is not None and actual < settings["relative_minimum"] * nearby[row, col]:
+                if kind == "precipitation" and nearby is not None and actual < settings["relative_minimum"] * nearby(row, col):
                     continue
-                if kind == "vorticity" and abs(actual) < settings["minimum"]:
+                if kind in ("vorticity", "precipitable_water") and abs(actual) < settings["minimum"]:
                     continue
                 # KMA-style maxima may sit on the frame, cut by it like KMA's own charts.
                 point = annotation_point(row, col,grid,edge=kma)
@@ -1256,9 +1421,8 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
                     rain_fill=filled(shade,rain_levels,palette,PUBLIC_SNOW_OVER if snow_panel else palette[-1],
                                      grid=rain_grid,valid_mask=precip_valid,colorbar_levels=legend_levels,colorbar_extendfrac=.045 if snow_panel else 0)
                     selected=base_grid if rain_grid is None else rain_grid
-                    coordinates=selected["projected"]
                     rain_values=np.ma.masked_where(~(selected["visible"] if precip_valid is None else selected["visible"]&precip_valid),precip)
-                    edge=ax.contour(coordinates[:,:,0],coordinates[:,:,1],rain_values,
+                    edge=ax.contour(*on_map(selected,rain_values),
                                     levels=precipitation_edge_levels(float(np.max(precip)),threshold),colors="#282828",
                                     linewidths=.35,transform=projection,zorder=3,corner_mask=True)
                     edge.set_gid("precipitation-edge")
@@ -1390,7 +1554,7 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
                 footer=f"Snow > {SNOW_THRESHOLD:g} {'cm' if product.endswith('snowdepth') else 'kg/m2'}"
         elif product.startswith("wnd"):
             level=int(product[-3:])
-            speed=np.hypot(arrays[f"wind_u_{level}"],arrays[f"wind_v_{level}"])*units("m/s").to("knots").m
+            speed=wind_speed(arrays, level)*units("m/s").to("knots").m
             levels,colors=stream_shading(level)
             filled(speed,levels,colors,colors[-1],visible)
             isotachs=stream_isotach_levels(domain,level)
@@ -1456,6 +1620,60 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
                     footer="Snow unavailable"
                 barbs(925,5)
                 title="925hPa Temp.(C), Wind(>5kt), 1000-850hPa Thick.(m) & 850hPa T-Td(C)"
+        elif product in {"anlsfc","anltpw"}:
+            # KMA's KIM surface moisture charts (measured on 2026121406 +48 h, both maps).
+            def isobars():
+                steps=MOISTURE_ISOBARS[domain]
+                levels=np.arange(880,1085,steps["minor"])
+                obj=contour(arrays["pressure_msl"]/100,levels,MOISTURE_ISOBAR_COLORS[product],
+                            width=np.where((levels-1000)%steps["major"]==0,LINE_THICK,line_thin),
+                            label_levels=levels[levels%steps["label"]==0],valid_mask=field_masks.get("pressure_msl"),
+                            quality_kind="pressure",dense_labels=style3 and layout is not None)
+                obj.set_gid("pressure-contours")
+                colors=MOISTURE_CENTER_COLORS[product]
+                centers(arrays["pressure_msl"]/100,(("H",True,colors["H"]),("L",False,colors["L"])),
+                        "pressure",field_masks.get("pressure_msl"))
+            if product=="anlsfc":
+                temperature=np.asarray(arrays["temperature_2m"],dtype=float)
+                dew=np.minimum(np.asarray(arrays["dewpoint_2m"],dtype=float),temperature)
+                depression=np.maximum(temperature-dew,0)
+                dew_lines=dew-273.15
+                smoothing=DEWPOINT_SMOOTH_KM[domain]
+                if smoothing:
+                    def smoothed(value,km):
+                        return smooth_valid(value,contour_sigma(arrays["latitude"],arrays["longitude"],km,spec["center"][1]))
+                    depression=smoothed(depression,smoothing["shading"])
+                    dew_lines=smoothed(dew_lines,smoothing["lines"])
+                levels=DEPRESSION_LEVELS[domain]
+                shade=filled(depression,levels,DEPRESSION_COLORS[domain],"white",
+                             colorbar_levels=levels,tick_format="%.1f" if korea else "%g")
+                shade.set_gid("dewpoint-depression-shading")
+                edge=ax.contour(*on_map(base_grid,np.ma.masked_where(~visible,depression)),levels=[levels[-1]],
+                                colors=DEPRESSION_EDGE["color"],linewidths=DEPRESSION_EDGE["width"],transform=projection,
+                                zorder=3,corner_mask=True)
+                edge.set_gid("dewpoint-depression-edge")
+                lines=DEWPOINT_LINES[domain]
+                levels=np.arange(-80,51,lines["minor"])
+                obj=contour(dew_lines,levels,KMA_RED,np.where(levels%lines["major"]==0,LINE_THICK,line_thin),
+                            smooth=not smoothing,label_levels=levels[levels%lines["label"]==0],label_color=KMA_RED)
+                obj.set_gid("dewpoint-contours")
+                isobars()
+                centers(dew-273.15,(("W",True,KMA_RED),("C",False,KMA_BLUE)),"temperature",strict=True)
+                barbs("10m",5 if korea else 15)
+                title=f"Surface T-Td(C), Td(C) and Wind(>{5 if korea else 15}kt)"
+            else:
+                water=np.asarray(arrays["precipitable_water"],dtype=float)
+                # Shading and the 10 mm lines come from one smoothed field, so every line runs exactly
+                # along a colour boundary (10, 30, 40 ... mm) as on KMA's charts.
+                drawn=smooth_valid(water,sigma)
+                shade=filled(drawn,PW_LEVELS_SHADED,PW_COLORS,PW_COLORS[-1],colorbar_levels=PW_LEVELS_SHADED)
+                shade.set_gid("precipitable-water-shading")
+                obj=contour(drawn,np.array(PW_LINE_LEVELS),KMA_RED,line_thin,smooth=False,label_color=KMA_RED)
+                obj.set_gid("precipitable-water-contours")
+                isobars()
+                numeric_extrema(water,"precipitable_water",color=PW_EXTREMA_COLOR)
+                barbs(500,5 if korea else 25)
+                title=f"Precipitation Water(mm), MSLP and 500hPa Wind(>{5 if korea else 25}kt)"
         elif product in {"ttd700","anl850","anl925","anlsfc"}:
             level={"ttd700":700,"anl850":850,"anl925":925,"anlsfc":"sfc"}[product]
             if level=="sfc":
@@ -1519,7 +1737,7 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
                 numeric_extrema(vort, "vorticity",valid_mask=vort_valid)
                 title = "500hPa GPH(m), Temp(C), Relative Vorticity(E-5/s)"
             else:
-                speed = np.hypot(arrays[f"wind_u_{level}"], arrays[f"wind_v_{level}"]) * units("m/s").to("knots").m
+                speed = wind_speed(arrays, level) * units("m/s").to("knots").m
                 colors = list(ISOTACH_COLORS)
                 if korea:
                     colors[0] = "#7ef3f3"

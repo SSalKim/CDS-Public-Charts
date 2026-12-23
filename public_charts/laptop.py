@@ -51,7 +51,7 @@ def load_profiles(path):
         if not isinstance(profiles,dict):
             return {}
         return {key:deque(values[-8:],maxlen=8) for key,values in profiles.items()
-                if re.fullmatch(r"(prepare|render):[a-z]+:[01]:(200|300):(zero|short|long)",key)
+                if re.fullmatch(r"(prepare|render):[a-z0-9]+:[01]:(200|300):(zero|short|long)",key)
                 and isinstance(values,list) and 0 < len(values) <= 8 and
                 all(type(value) is int and 0 < value <= 32*1024*MIB for value in values)}
     except (OSError,ValueError):

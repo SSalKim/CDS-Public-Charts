@@ -1,7 +1,7 @@
 """Regional ASDI input and incremental, mass-bounded UKMO winter diagnostics."""
 from datetime import datetime,timedelta,timezone
-import gc
 import hashlib
+import io
 import json
 from pathlib import Path
 import time
@@ -27,6 +27,8 @@ DIAGNOSTIC_VERSION="ukmo-winter-v3-native-swe"
 BELOW_GROUND_DIAGNOSTIC_VERSION="ukmo-winter-v4-below-ground"
 # From policy.UKMO_SNOW_RAIN_SPLIT_CUTOVER sub-freezing snowfall is precipitation minus rainfall.
 RAIN_SPLIT_DIAGNOSTIC_VERSION="ukmo-winter-v5-rain-split"
+# policy.kma_snow_window: SR depth settled at the ends of the display windows.
+KMA_WINDOW_DIAGNOSTIC_VERSION="ukmo-winter-v6-kma-window"
 FREEZING_K=273.15
 
 
@@ -79,8 +81,11 @@ def diagnostic_ends(start,end):
 
 
 class NativeReader:
-    def __init__(self,root,cycle,*,deadline=None,fallback=None,bounds=BOUNDS):
+    def __init__(self,root,cycle,*,deadline=None,fallback=None,bounds=BOUNDS,whole_file=False):
         self.root,self.cycle=Path(root),cycle
+        # whole_file: one GET of the ~7-8 MB file instead of h5py's ~16-30 ranged reads, which are
+        # round-trip bound and serialised by h5py's global lock (meteogram, 12-19: ~3 s vs ~1 s).
+        self.whole_file=whole_file
         self.deadline=deadline
         self.fallback=Path(fallback) if fallback is not None else None
         self.bounds=tuple(bounds)
@@ -139,7 +144,13 @@ class NativeReader:
         if result is None and self.fallback is not None:
             result=self.cached(self.fallback/path.relative_to(self.root),hour,token,levels)
         if result is None:
-            result=self.download(hour,token,levels)
+            from . import grib_stage
+            url=source_url(self.cycle,hour,token)
+            result=None if self.wrap_longitude else grib_stage.ukmo_lookup(url,self.cycle,hour,token,levels,self.bounds)
+            if result is None:
+                result=self.download(hour,token,levels)
+                if not self.wrap_longitude:
+                    grib_stage.ukmo_record(url,self.cycle,hour,*result)
             arrays,meta=result
             path.parent.mkdir(parents=True,exist_ok=True)
             temporary=path.with_name(path.name+f".{uuid.uuid4().hex}.tmp")
@@ -196,12 +207,15 @@ class NativeReader:
         with Session() as session:
             session.headers["User-Agent"]="CDS-UKMO-regional/1.0"
             block_size=262144 if self.bounds==BOUNDS else 1048576
-            fs=HTTPFileSystem(block_size=block_size)
-            fs.session,fs.js=session,False
-            try:
-                handle=fs.open(url,"rb",block_size=block_size)
-            except FileNotFoundError as error:
-                raise source_open_error(error) from None
+            if self.whole_file:
+                handle=io.BytesIO(session.get(url).content)
+            else:
+                fs=HTTPFileSystem(block_size=block_size)
+                fs.session,fs.js=session,False
+                try:
+                    handle=fs.open(url,"rb",block_size=block_size)
+                except FileNotFoundError as error:
+                    raise source_open_error(error) from None
             with handle as stream,h5py.File(stream,"r") as data:
                 if (int(data["forecast_period"][()])!=hour*3600 or int(data["forecast_reference_time"][()])!=int(run.timestamp())
                         or int(data["time"][()])!=int((run+timedelta(hours=hour)).timestamp())):
@@ -282,9 +296,15 @@ def estimate_surface_pressure(heights,terrain,levels=PROFILE_LEVELS):
     return pressure
 
 
-def collect_ukmo(cycle,hour,root,*,deadline=None,upper_level=None):
+def collect_ukmo(cycle,hour,root,*,deadline=None,upper_level=None,include_products=False):
+    """``include_products`` adds what anltpw/anlsfc need (full catalog only): 10 m wind and specific
+    humidity on sources.PW_LEVELS from the native RH and temperature; the 2 m dewpoint is later taken
+    from the screen RH already read here."""
+    from .sources import PW_LEVELS
     root=Path(root)
     full=policy.ukmo_full_catalog(cycle,hour)
+    include_products=include_products and full
+    product_keys={"wind_u_10m","wind_v_10m",*(f"specific_humidity_{level}" for level in PW_LEVELS)} if include_products else set()
     upper_level=upper_level or (300 if "gph300" in policy.products(cycle) else 200)
     version=(3 if policy.ukmo_dateline_enabled(cycle) else 2) if full else 1
     directory=root/"fields"/cycle/"ukmo"/f"{hour:03}"
@@ -295,7 +315,9 @@ def collect_ukmo(cycle,hour,root,*,deadline=None,upper_level=None):
                 and (not full or meta.get("upper_level")==upper_level)):
             if meta.get("sha256")==hashlib.sha256(path.read_bytes()).hexdigest():
                 with np.load(path,allow_pickle=False) as data:
-                    return {key:data[key] for key in data.files},meta,{"requests":0,"bytes":0}
+                    cached={key:data[key] for key in data.files}
+                if product_keys<=cached.keys():
+                    return cached,meta,{"requests":0,"bytes":0}
     except (OSError,ValueError,KeyError):
         pass
     from .sources import BOUNDS as ASIA_BOUNDS
@@ -328,6 +350,27 @@ def collect_ukmo(cycle,hour,root,*,deadline=None,upper_level=None):
             arrays[f"specific_humidity_{level}"]=mpcalc.specific_humidity_from_dewpoint(level*units.hPa,dew).to("kg/kg").m
         for level in temperature_levels:
             arrays[f"valid_{level}"]=(heights[f"flag_{level}"]==0)&(temperature[f"flag_{level}"]==0)&(speed[f"flag_{level}"]==0)
+    if include_products:
+        import metpy.calc as mpcalc
+        from metpy.units import units
+        extra_levels=tuple(level for level in PW_LEVELS if level not in temperature_levels)
+        column_temperature={level:arrays[f"temperature_{level}"] for level in PW_LEVELS if level in temperature_levels}
+        if extra_levels:
+            more,_=source.field(hour,"temperature_on_pressure_levels",extra_levels,unit="K")
+            column_temperature.update({level:more[f"value_{level}"] for level in extra_levels})
+        column,_=source.field(hour,"relative_humidity_on_pressure_levels",PW_LEVELS,unit="1")
+        for level in PW_LEVELS:
+            if f"specific_humidity_{level}" in arrays:
+                continue
+            dew=mpcalc.dewpoint_from_relative_humidity(column_temperature[level]*units.K,
+                    np.clip(column[f"value_{level}"],.0001,1)).to("K")
+            q=mpcalc.specific_humidity_from_dewpoint(level*units.hPa,dew).to("kg/kg").m
+            # A level under the terrain may carry no value; the column integral never reads it there.
+            arrays[f"specific_humidity_{level}"]=np.where(np.isfinite(q),q,0.)
+        speed10=source.value(hour,"wind_speed_at_10m","m s-1")
+        direction10=source.value(hour,"wind_direction_at_10m","degrees")
+        arrays["wind_u_10m"]=-speed10*np.sin(np.deg2rad(direction10))
+        arrays["wind_v_10m"]=-speed10*np.cos(np.deg2rad(direction10))
     if not all(np.isfinite(value).all() for value in arrays.values()):
         raise ValueError("Nonfinite UKMO base inputs")
     directory.mkdir(parents=True,exist_ok=True)
@@ -340,9 +383,22 @@ def collect_ukmo(cycle,hour,root,*,deadline=None,upper_level=None):
     return arrays,meta,{"requests":source.requests,"bytes":source.bytes}
 
 
+# The Met Office packs accumulations with a small quantum, so a dry cell can come back as
+# -2**-17 m (-0.0076 mm). One such cell in the 2026121712 h162 file failed the h168 lead in
+# every run for a day. Amounts down to this tolerance count as 0; anything lower is still bad.
+PACKING_NOISE_MM=.05
+
+
+def nonnegative_amount(values,name):
+    """Amount in mm with packing noise below 0 set to 0; NaN or a real negative raises."""
+    if not np.isfinite(values).all() or (values<-PACKING_NOISE_MM).any():
+        raise ValueError(f"Invalid UKMO {name}")
+    return np.maximum(values,0)
+
+
 def bounded_swe(snow,precipitation):
-    if not np.isfinite(snow).all() or not np.isfinite(precipitation).all() or (snow<0).any() or (precipitation<0).any():
-        raise ValueError("Invalid UKMO snow/precipitation amount")
+    snow=nonnegative_amount(snow,"snow/precipitation amount")
+    precipitation=nonnegative_amount(precipitation,"snow/precipitation amount")
     return np.minimum(snow,precipitation)
 
 
@@ -364,8 +420,8 @@ class RainDiagnostics(ExtraFields):
         rain=np.zeros(self.shape)
         for hour in (range(end-2,end+1) if end<=54 else (end,)):
             duration=native_interval(hour)
-            rain+=self.native.value(hour,f"precipitation_accumulation-PT{duration:02}H","m",duration=duration)*1000
-        if not np.isfinite(rain).all() or (rain<0).any(): raise ValueError("Invalid UKMO precipitation")
+            rain+=nonnegative_amount(self.native.value(hour,f"precipitation_accumulation-PT{duration:02}H","m",
+                                                       duration=duration)*1000,"precipitation")
         with self.checkpoint_lock(commit=True): self.save_checkpoint(name,{"rain":rain})
         return rain
 
@@ -397,7 +453,10 @@ class WinterDiagnostics(ExtraFields):
         # Above 100% is used as 100% (see policy.winter_rh_cap) instead of dropping the cell.
         self.rh_limit=np.inf if policy.winter_rh_cap(cycle) else 100.2
         self.rain_split=policy.ukmo_snow_rain_split(cycle)
-        self.version=(RAIN_SPLIT_DIAGNOSTIC_VERSION if self.rain_split else
+        from .sources import snow_window_ends
+        self.windows=set(snow_window_ends("ukmo",hour)) if policy.kma_snow_window(cycle) else None
+        self.version=(KMA_WINDOW_DIAGNOSTIC_VERSION if self.windows is not None else
+                      RAIN_SPLIT_DIAGNOSTIC_VERSION if self.rain_split else
                       BELOW_GROUND_DIAGNOSTIC_VERSION if self.below_ground else DIAGNOSTIC_VERSION)
 
     def step(self,end):
@@ -412,7 +471,8 @@ class WinterDiagnostics(ExtraFields):
             now=source.value(hour,"snowfall_rate","m s-1")
             before=source.value(hour-duration,"snowfall_rate","m s-1")
             conv=source.value(hour,f"snowfall_rate_from_convection_mean-PT{duration:02}H","m s-1",duration=duration)
-            q=source.value(hour,f"precipitation_accumulation-PT{duration:02}H","m",duration=duration)*1000
+            q=nonnegative_amount(source.value(hour,f"precipitation_accumulation-PT{duration:02}H","m",
+                                              duration=duration)*1000,"precipitation")
             s=((before+now)/2+conv)*duration*3600000
             rain+=q
             if self.rain_split:
@@ -431,14 +491,26 @@ class WinterDiagnostics(ExtraFields):
         # Below the terrain the UM's extrapolated 850 hPa temperature picks the SR coefficients, as
         # the other models' extrapolated values do; earlier cycles dropped those cells entirely.
         valid=humidity_valid if self.below_ground else humidity_valid&(t850["flag_850"]==0)
-        ratio,depth,_=snow_ratio(rain,t-273.15,np.clip(rh,0,100),t850["value_850"]-273.15,interval_hours=max(3,native_interval(end)))
+        surface={"temperature_c":t-273.15,"humidity":np.clip(rh,0,100),"temperature_850_c":t850["value_850"]-273.15}
         # Preserve model snowfall; surface occurrence conditions apply only to SR depth.
-        result={"rain":rain,"swe":snow,"raw_swe":raw,"depth":depth,"sr_valid":valid}
+        result={"rain":rain,"swe":snow,"raw_swe":raw,"sr_valid":valid}
+        if self.windows is None:
+            result["depth"]=snow_ratio(rain,surface["temperature_c"],surface["humidity"],surface["temperature_850_c"],
+                                       interval_hours=max(3,native_interval(end)))[1]
+        else:
+            result.update(surface)  # settle() gives the depth where a display window ends
         with self.checkpoint_lock(commit=True): self.save_checkpoint(name,result)
         if self.progress:
             self.progress("ukmo_snow_qc",{"hour":end,"limited_cells":int((raw>snow+1e-6).sum()),
                                          "limited_swe_sum":float((raw-snow).sum()),"sr_invalid_cells":int((~valid).sum())})
         return result
+
+    def settle(self,step,hour,carried):
+        """(depth, rain carried on) of one step: KMA's SR over the whole display window (extended_sources.window_snow_depth)."""
+        if self.windows is None: return step["depth"],None
+        rain=step["rain"] if carried is None else carried+step["rain"]
+        if hour not in self.windows: return np.zeros_like(rain),rain
+        return snow_ratio(rain,step["temperature_c"],step["humidity"],step["temperature_850_c"],interval_hours=None)[1],np.zeros_like(rain)
 
     def prefix(self,end):
         prefix=f"{self.version}/totals"
@@ -453,7 +525,9 @@ class WinterDiagnostics(ExtraFields):
         for hour in diagnostic_ends(start,end):
             self.check_budget()
             step=self.step(hour)
-            total={key:total[key]+step[key] for key in ("rain","swe","depth")}|{"sr_valid":total["sr_valid"]&step["sr_valid"]}
+            depth,carried=self.settle(step,hour,total.get("window_rain"))
+            total={"rain":total["rain"]+step["rain"],"swe":total["swe"]+step["swe"],"depth":total["depth"]+depth,
+                   "sr_valid":total["sr_valid"]&step["sr_valid"]}|({} if carried is None else {"window_rain":carried})
             with self.checkpoint_lock(commit=True): self.save_checkpoint(f"{prefix}/{hour:03}.npz",total)
         return total
 
@@ -463,9 +537,12 @@ class WinterDiagnostics(ExtraFields):
         zero=np.zeros_like(self.base["pressure_msl"],dtype=np.float64)
         window={key:zero.copy() for key in ("rain","swe","depth")}
         window["sr_valid"]=np.ones_like(zero,dtype=bool)
+        carried=None
         for hour in diagnostic_ends(self.hour-interval,self.hour):
             step=self.step(hour)
-            for key in ("rain","swe","depth"): window[key]+=step[key]
+            depth,carried=self.settle(step,hour,carried)
+            window["depth"]+=depth
+            for key in ("rain","swe"): window[key]+=step[key]
             window["sr_valid"]&=step["sr_valid"]
         total=self.prefix(self.hour) if cumulative else window
         rh=self.base["relative_humidity_2m"]
@@ -485,10 +562,10 @@ class WinterDiagnostics(ExtraFields):
 
 
 def produce_ukmo(cycle,hour,root,existing,publish,*,force=False,checkpoint_root=None,progress=None):
-    from .producer import compose,encode,crop
+    from .producer import collect_garbage,compose,encode,crop
     from .plotter import render
     from .chart_style import PUBLIC_PROFILE
-    from .sources import accumulation_hours
+    from .sources import MODELS,accumulation_hours
     started=time.monotonic()
     base,meta,_=collect_ukmo(cycle,hour,root,deadline=started+180)
     if progress: progress("base",{"observed_at":datetime.now(timezone.utc).isoformat(),"sources":meta["sources"],"seconds":time.monotonic()-started})
@@ -512,15 +589,27 @@ def produce_ukmo(cycle,hour,root,existing,publish,*,force=False,checkpoint_root=
         if progress: progress("product_started",{"product":product,"domain":domain})
         frame=render(arrays,cycle,hour,product,domain,None,accumulation=accumulation,
                      model_name=policy.TITLES["ukmo"],precipitation_hours=interval,precipitation_field="precipitation",
-                     source_note="Data sourced from UK Met Office",profile=PUBLIC_PROFILE,physical_barb_spacing=True,
+                     source_note=MODELS["ukmo"]["attribution"],profile=PUBLIC_PROFILE,physical_barb_spacing=True,
                      model_id="ukmo",field_masks=masks,contour_filter=closed_contour_predicate(arrays,cycle),
                      diagnostic_snowfall=True,diagnostic_label="Diagnostic",return_frame=True,panel=panel)
         # Figures hold reference cycles; without this the earlier Asia charts stay resident and
         # a full lead peaked near 1.6 GiB instead of 1.2 GiB. The other models already do this.
-        gc.collect()
+        collect_garbage()
         timings["plot_seconds"]+=time.monotonic()-began
         if progress: progress("product_finished",{"product":product,"domain":domain,"seconds":time.monotonic()-began})
         return frame
+    def surface_products():
+        # anltpw/anlsfc after every other chart of the lead (policy.surface_products).
+        names=policy.surface_products(cycle) if full else ()
+        missing=[(product,domain) for domain in ("asia","hkor") for product in names
+                 if force or policy.key("ukmo",cycle,hour,product,domain) not in completed]
+        if not missing: return
+        from .moisture import product_arrays
+        arrays,meta,_=collect_ukmo(cycle,hour,root,deadline=time.monotonic()+180,include_products=True)
+        if progress: progress("surface",{"observed_at":datetime.now(timezone.utc).isoformat(),"sources":meta["sources"]})
+        fields=product_arrays("ukmo",cycle,arrays)
+        for product,domain in missing:
+            emit(product,domain,draw(crop(fields,domain),product,domain))
     try:
         if full:
             for domain in ("asia","hkor"):
@@ -547,20 +636,22 @@ def produce_ukmo(cycle,hour,root,existing,publish,*,force=False,checkpoint_root=
                 total=rain.total(hour)
                 emit("acrain","hkor",draw(arrays,"acrain","hkor",accumulation=total))
             emit("acrain1","hkor",alias_of=("acrain","hkor"))
+            surface_products()
             return {"complete":policy.expected_keys("ukmo",cycle,hour)<=completed,**timings}
         diag=WinterDiagnostics(root,cycle,base,hour,checkpoint_root=checkpoint_root,deadline=time.monotonic()+300,progress=progress)
         for name in ("acptot","acrain"):
-            if not force and all(policy.key("ukmo",cycle,hour,name+s,"hkor") in completed for s in ("","1")): continue
+            if not force and all(policy.key("ukmo",cycle,hour,name+s,"hkor") in completed for s in policy.winter_suffixes(cycle)): continue
             arrays,total,masks=diag.fields(interval,cumulative=name=="acrain")
             if progress: progress("window" if name=="acptot" else "total",{"observed_at":datetime.now(timezone.utc).isoformat(),"sources":diag.native.records})
             frames=[]
             for product in (name,name+"_snow",name+"_snowdepth"):
                 frames.append(draw(arrays,product,"hkor",accumulation=total,masks=masks,panel=True))
-            for suffix,vertical in (("",False),("1",True)):
+            for suffix in policy.winter_suffixes(cycle):
                 product=name+suffix
                 if not force and policy.key("ukmo",cycle,hour,product,"hkor") in completed: continue
-                emit(product,"hkor",compose(frames,vertical,cycle))
+                emit(product,"hkor",compose(frames,suffix=="1",cycle))
         if full: emit("surfce","hkor",alias_of=("acptot","hkor"))
+        surface_products()
     except NotReady as error:
         return {"complete":False,"pending":str(error),"pending_reason":getattr(error,"reason",None),**timings}
     return {"complete":policy.expected_keys("ukmo",cycle,hour)<=completed,**timings}

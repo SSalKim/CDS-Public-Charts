@@ -144,12 +144,33 @@ class CanadaPathTests(unittest.TestCase):
         client.get.side_effect = get
         with patch("public_charts.sources.decode", return_value="decoded"):
             Provider("cmc", client).fetch("2026111512", 120, {"precipitation"})
-        first, mirror, second = [call.args[0] for call in client.get.call_args_list]
+        # The total comes from the same mirror: hpfx can hang for 33 s, and +171..240 h never have the 3h field.
+        first, second = [call.args[0] for call in client.get.call_args_list]
         self.assertIn("Precip-Accum3h_Sfc", first)
-        self.assertIn("Precip-Accum3h_Sfc", mirror)
-        self.assertIn("hpfx.collab.science.gc.ca", mirror)
         self.assertIn("Precip-Accum_Sfc", second)
-        self.assertTrue(all("/20261115/WXO-DD/model_gdps/15km/12/120/" in url for url in (first, second)))
+        self.assertTrue(all(url.startswith("https://dd.weather.gc.ca/20261115/WXO-DD/model_gdps/15km/12/120/")
+                            for url in (first, second)))
+
+    def test_rain_missing_on_the_first_mirror_is_read_from_the_second(self):
+        client, asked = Mock(), []
+        def get(url, *args, **kwargs):
+            asked.append(url)
+            if "dd.weather.gc.ca" in url or "Precip-Accum3h_Sfc" in url:
+                raise NotReady("HTTP 404")
+            return b"GRIB"
+        client.get.side_effect = get
+        with patch("public_charts.sources.decode", return_value="decoded"):
+            result = Provider("cmc", client).fetch("2026111512", 180, {"precipitation"})
+        self.assertEqual(result, {"precipitation": "decoded"})
+        self.assertEqual([("hpfx" in url, "Accum3h" in url) for url in asked],
+                         [(False, True), (False, False), (True, True), (True, False)])
+
+    def test_run_total_request_asks_each_mirror_once(self):
+        client = Mock()
+        client.get.side_effect = NotReady("HTTP 404")
+        with self.assertRaises(NotReady):
+            Provider("cmc", client).canada("2026111512", 177, {"precipitation"}, total_precipitation=True)
+        self.assertEqual(client.get.call_count, 2)
 
 
 class MirrorTests(unittest.TestCase):
@@ -241,16 +262,13 @@ class MirrorTests(unittest.TestCase):
             self.assertEqual(Provider("gfs",client).fetch("2026111600",0,{"pressure_msl"}),{"pressure_msl":"decoded"})
         self.assertIn("nomads.ncep.noaa.gov/pub/data/nccf/com/gfs/prod/gfs.20261116/00/",client.get.call_args.args[0])
 
-    def test_aigfs_prefers_nomads_then_uses_s3_when_missing(self):
+    def test_aigfs_waits_for_nomads_and_never_mixes_in_the_s3_run(self):
         client=Mock()
-        def get(url,*args,**kwargs):
-            if "nomads.ncep" in url:raise NotReady("Not published")
-            return b"1:0:d=2026111600:PRMSL:mean sea level:anl:\n2:100:d=2026111600:TMP:surface:anl:\n" if url.endswith(".idx") else b"GRIB"
-        client.get.side_effect=get
-        with patch("public_charts.sources.decode",return_value="decoded"):
+        client.get.side_effect=NotReady("Not published")
+        with self.assertRaises(NotReady):
             Provider("aigfs",client).fetch("2026111600",0,{"pressure_msl"})
-        self.assertIn("nomads.ncep",client.get.call_args_list[0].args[0])
-        self.assertIn("noaa-nws-graphcastgfs-pds.s3.amazonaws.com",client.get.call_args.args[0])
+        urls=[call.args[0] for call in client.get.call_args_list]
+        self.assertTrue(urls and all("nomads.ncep.noaa.gov" in url for url in urls))
 
     def test_sflux_falls_back_without_changing_model_grid_or_filename(self):
         client=Mock()

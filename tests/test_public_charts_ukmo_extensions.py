@@ -50,8 +50,10 @@ class UkmoExtensionPolicyTests(unittest.TestCase):
     def test_full_catalog_only_at_new_cycles_or_extended_leads(self):
         for cycle in ("2026111806","2026111818","2027051806"):
             self.assertEqual(policy.hours("ukmo",cycle),tuple(range(0,70,3)))
-            self.assertEqual(len(policy.expected_keys("ukmo",cycle,0)),20)
-            self.assertEqual(len(policy.expected_keys("ukmo",cycle,69)),20)
+            # 20 charts, plus anltpw/anlsfc on both maps from policy.SURFACE_PRODUCTS_CUTOVER.
+            full=20+2*len(policy.surface_products(cycle))
+            self.assertEqual(len(policy.expected_keys("ukmo",cycle,0)),full)
+            self.assertEqual(len(policy.expected_keys("ukmo",cycle,69)),full)
         for hour in (156,168):
             self.assertEqual(len(policy.expected_keys("ukmo","2026111800",hour)),20)
         self.assertEqual(len(policy.expected_keys("ukmo","2026111800",144)),4)
@@ -143,6 +145,30 @@ class UkmoExtensionInputTests(unittest.TestCase):
             np.testing.assert_allclose(step["rain"],6)
             np.testing.assert_allclose(step["swe"],6)
             self.assertNotIn(147,[call[0] for call in snow.native.calls])
+
+    def test_packing_noise_below_zero_counts_as_dry_but_real_negatives_fail(self):
+        # 2026121712 h162: one cell of -2**-17 m in the 6-hour precipitation file.
+        class Noisy(Native):
+            def __init__(self,cell):
+                super().__init__();self.cell=cell
+            def value(self,hour,token,unit,**kwargs):
+                if token.startswith("rainfall_accumulation"): return np.zeros((2,2))
+                value=super().value(hour,token,unit,**kwargs)
+                if token.startswith("precipitation_accumulation") and hour==162: value[0,0]=self.cell
+                return value
+        with tempfile.TemporaryDirectory() as root:
+            rain=RainDiagnostics(root,"2026121712",base());rain.native=Noisy(-2**-17)
+            total=rain.window(156,168)
+            self.assertEqual(total[0,0],6);np.testing.assert_allclose(total[1,1],12)
+            snow=WinterDiagnostics(root,"2026121712",base(),168);snow.native=Noisy(-2**-17)
+            with patch("public_charts.ukmo.snow_ratio",return_value=(np.ones((2,2)),np.ones((2,2)),{})):
+                step=snow.step(162)
+            self.assertEqual((step["rain"][0,0],step["swe"][0,0]),(0,0))
+        for cell in (-1e-4,np.nan):
+            with self.subTest(cell=cell),tempfile.TemporaryDirectory() as root:
+                rain=RainDiagnostics(root,"2026121712",base());rain.native=Noisy(cell)
+                with self.assertRaisesRegex(ValueError,"Invalid UKMO precipitation"):
+                    rain.window(156,168)
 
     def test_full_zero_lead_produces_every_key_with_winter_alias_and_correct_layouts(self):
         with tempfile.TemporaryDirectory() as root:
