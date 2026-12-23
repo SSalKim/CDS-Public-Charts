@@ -82,6 +82,8 @@ STATE_GUEST_UPPER = Kind("state/verify/upper/{model}/{cycle}.bin.gz", model=MODE
 STATE_GUEST_GRID = Kind("state/meteogram/{model}/{cycle}.bin", model=MODEL, cycle=CYCLE)
 # The ensemble-mean fields its charts are drawn from (weathernext_upper.py), private for the same reason.
 STATE_CHART_FIELDS = Kind("state/charts/{model}/{cycle}/f{lead}.npz", model=MODEL, cycle=CYCLE, lead=LEAD)
+# Why a task of the averages failed: its error type and message, read once by weathernext_cloud.py.
+STATE_CHART_ERROR = Kind("state/charts/{model}/{cycle}/error{task}.txt", model=MODEL, cycle=CYCLE, task=Field(r"\d{2}"))
 # The charts themselves, what is drawn, and what the month's averages have cost (weathernext_daily.py).
 # cloudflare/private.js serves the charts and their index to people who signed in.
 STATE_CHART_IMAGE = Kind("state/charts/{model}/{cycle}/{name}.webp", model=MODEL, cycle=CYCLE,
