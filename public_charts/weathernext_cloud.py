@@ -107,8 +107,9 @@ class CloudRun:
             raise SystemExit(f"Cloud Run is not ready: {status} {error}")
         return name
 
-    def start(self, name, cycle, commit, targets, tasks):
-        variables = {"BILLING_PROJECT": self.project, "CYCLE": cycle, "COMMIT": commit, "TARGETS": json.dumps(targets)}
+    def start(self, name, cycle, commit, targets, reports, tasks):
+        variables = {"BILLING_PROJECT": self.project, "CYCLE": cycle, "COMMIT": commit,
+                     "TARGETS": json.dumps(targets), "REPORTS": json.dumps(reports)}
         body = {"overrides": {"taskCount": tasks, "containerOverrides": [
             {"env": [{"name": key, "value": value} for key, value in variables.items()]}]}}
         return self.need("POST", f"{name}:run", json=body)["metadata"]["name"]
@@ -168,7 +169,10 @@ def run(cloud, storage, cycle, commit, leads, emit, *, minutes=30, tasks=TASKS):
     targets = [[lead, storage.signed_put(key, minutes * 60 + 600)] for lead, key in keys.items()]
     name = cloud.prepare()
     count = min(tasks, len(leads))
-    execution = cloud.start(name, cycle, commit, targets, count)
+    errors = [r2_keys.STATE_CHART_ERROR(MODEL, cycle, f"{task:02}") for task in range(count)]
+    for key in errors:
+        storage.delete(key)
+    execution = cloud.start(name, cycle, commit, targets, [storage.signed_put(key, minutes * 60 + 600) for key in errors], count)
     state = cloud.finish(execution, emit, minutes * 60)
     ran = cloud.tasks(execution)
     for task in ran:
@@ -180,6 +184,11 @@ def run(cloud, storage, cycle, commit, leads, emit, *, minutes=30, tasks=TASKS):
         for condition in state.get("conditions", []):
             if condition.get("message"):
                 emit({"event": "upper_condition", "type": condition.get("type"), "error": cloud.scrub(condition["message"])[:300]})
+        for task, key in enumerate(errors):
+            reason = storage.get(key)
+            if reason:
+                emit({"event": "upper_task_reason", "task": task, "error": cloud.scrub(reason.decode(errors="replace"))[:300]})
+                storage.delete(key)
         raise SystemExit("The averages are incomplete")
     infos, stored = [], 0
     for lead, key in keys.items():

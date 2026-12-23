@@ -288,6 +288,7 @@ class RegistryTests(unittest.TestCase):
         "state/charts/weathernext/2026122212/006_gph500_asia.webp": r2_keys.STATE_CHART_IMAGE("weathernext", "2026122212", "006_gph500_asia"),
         "state/charts/weathernext/index.json": r2_keys.STATE_CHART_INDEX("weathernext"),
         "state/charts/weathernext/usage.json": r2_keys.STATE_CHART_USAGE("weathernext"),
+        "state/charts/weathernext/2026122212/error07.txt": r2_keys.STATE_CHART_ERROR("weathernext", "2026122212", "07"),
         "state/charts/weathernext/2026122212/f360.npz": r2_keys.STATE_CHART_FIELDS("weathernext", "2026122212", 360),
         "status/releases.json": r2_keys.STATUS_RELEASES,
         "status/coordinator.json": r2_keys.STATUS_COORDINATOR,
