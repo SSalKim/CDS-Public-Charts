@@ -55,6 +55,7 @@ NETWORK_STUCK_MAX_SECONDS = 1440.0   # ... doubled after each run that left the 
 FIRST_FILE_HOURS = 5.75         # h0 is out by then (05:47 UTC for 00Z on 12-21 and 12-22)
 HOST = "apihub-pub.kma.go.kr"
 LEAD_ATTEMPTS = 3
+TRUNCATED_RETRY_SECONDS = 30.0
 KEEP_HOURS = 36            # staged cycles older than this are deleted
 LOOKBACK_HOURS = 20
 
@@ -102,6 +103,15 @@ def network_failure(reason):
     """True for a request that got no HTTP answer at all (``kma_ecmwf_<requests exception>``)."""
     reason = str(reason)
     return reason.startswith("kma_ecmwf_") and not reason.startswith(("kma_ecmwf_http_", "kma_ecmwf_quota"))
+
+
+def decode_errors():
+    """eccodes' error base class: a file cut short raises PrematureEndOfFileError from the decoder."""
+    try:
+        from gribapi.errors import GribInternalError
+    except (ImportError, RuntimeError):   # no eccodes library: nothing can raise it
+        return ()
+    return (GribInternalError,)
 
 
 def addresses(host=HOST):
@@ -298,7 +308,7 @@ class Ingest:
                     self.emit({"event": "ecmwf_ingest_gave_up", "cycle": cycle, "lead": lead})
                     continue
                 return False  # files are published in order: later leads are not out either
-            except (ecmwf_kma.KmaEcmwfError, ValueError, OSError, KeyError) as error:
+            except (ecmwf_kma.KmaEcmwfError, ValueError, OSError, KeyError, *decode_errors()) as error:
                 count = self.attempts[cycle, lead] = self.attempts.get((cycle, lead), 0) + 1
                 self.emit({"event": "ecmwf_ingest_error", "cycle": cycle, "lead": lead, "attempt": count,
                            "error": type(error).__name__, "detail": str(error)[:160]})
@@ -306,6 +316,10 @@ class Ingest:
                     record["failed"].add(lead)
                     self.summary["failed"] += 1
                     self.beat(cycle)
+                elif isinstance(error, decode_errors()):
+                    # A cut file is most likely still being written: ask for this lead again, later.
+                    self.delay = TRUNCATED_RETRY_SECONDS
+                    return False
                 continue
             record["leads"].add(lead)
             record["handovers"] = {}    # connected again: the next stuck run waits the shortest time

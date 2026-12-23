@@ -163,6 +163,27 @@ class IngestTest(unittest.TestCase):
             self.assertTrue(state["complete"])
             self.assertEqual(sorted(job.state[CYCLE]["failed"]), [3, 4])
 
+    def test_a_cut_file_is_asked_again_instead_of_ending_the_run(self):
+        from gribapi.errors import PrematureEndOfFileError
+        now = datetime(2026, 12, 13, 19, 0, tzinfo=timezone.utc)
+        with tempfile.TemporaryDirectory() as work, tempfile.TemporaryDirectory() as out:
+            storage = collector.LocalStorage(out)
+            job, files, events = self.run_ingest(work, storage, 4, now)
+            tick, cut = [0.0], {2: 1}
+            job.clock = lambda: tick[0]
+            job.sleep = lambda seconds: tick.__setitem__(0, tick[0] + seconds)
+            stage_lead = job.stage_lead
+
+            def flaky(cycle, lead):
+                if cut.get(lead):
+                    cut[lead] -= 1
+                    raise PrematureEndOfFileError("End of resource reached when reading message")
+                return stage_lead(cycle, lead)
+            job.stage_lead = flaky
+            job.run(deadline=60.0, order=[CYCLE])
+            self.assertEqual(sorted(job.state[CYCLE]["leads"]), [0, 1, 2, 3, 4])
+            self.assertEqual(job.state[CYCLE]["failed"], set())
+
     def test_quota_403_backs_off_and_never_marks_leads_failed(self):
         now = datetime(2026, 12, 13, 19, 0, tzinfo=timezone.utc)
 
