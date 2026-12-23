@@ -37,16 +37,34 @@ TRIES = 3                       # paid starts per run (user, 12-24; 2 before)
 TASKS = 14                      # two leads each: half the start-up time of one each, five minutes in all
 MONTH_LIMIT_USD = 5.             # user, 12-23
 LEAD_SECONDS, LEAD_BYTES = 170, 10_000_000      # planned per lead, on the high side (measured 137 s, 8 MB)
-LEAD_OBJECTS = weathernext_upper.MEMBERS * len(weathernext_upper.wanted("2026122300", 12))
 WORKERS = 4                     # drawing processes: the runner's CPUs
 INDEX_SECONDS = 60
-GUIDANCE_AREA = (32, 39.5, 123.5, 133)   # around meteogram.grid.BOX
 PRIVATE = "private, no-store"
 PRIVATE_IMAGE = "private, max-age=86400"
 
 
 def daily_leads():
+    """The leads with charts."""
     return [lead for lead in weathernext_cloud.chart_leads() if lead <= LAST_LEAD]
+
+
+def guidance_only_leads():
+    """The model's other 6-hourly leads: only the weekly guidance's fields are averaged there (12-24, user)."""
+    return [lead for lead in range(6, LAST_LEAD + 1, 6) if not weathernext_upper.charted(lead)]
+
+
+def averaged_leads():
+    """In the order of the tasks: the long chart leads are shared out first."""
+    return daily_leads() + guidance_only_leads()
+
+
+def planned(leads):
+    """The use to expect, on the high side. A guidance-only lead takes its share of the objects' time and sends out next to nothing."""
+    full, part = (len(weathernext_upper.wanted("2026122300", lead)) for lead in (12, 102))
+    charts = sum(map(weathernext_upper.charted, leads))
+    rest = len(leads) - charts
+    return {"task_seconds": round(LEAD_SECONDS * (charts + rest * part / full)),
+            "objects": weathernext_upper.MEMBERS * (charts * full + rest * part), "bytes": LEAD_BYTES * charts}
 
 
 def candidate_cycles(now):
@@ -92,7 +110,7 @@ def check_members(bucket, cycle):
             if not bucket.list(folder, delimiter=None)[1]:
                 raise weathernext.NotReady(f"{name} of member {member} is missing")
     needed = {}
-    for lead in daily_leads():
+    for lead in averaged_leads():
         for name, height in weathernext_upper.wanted(cycle, lead):
             needed.setdefault(name, set()).add(f"{lead // 6 - 1}/{weathernext_upper.LEVELS.index(height)}/0/0")
 
@@ -120,13 +138,12 @@ def check_surface(store):
 
 def average(cloud, storage, usage, cycle, commit, emit, now):
     """Pays for the averages that are not stored yet. False when the month's limit or the tries are used up."""
-    missing = [lead for lead in daily_leads() if storage.get(r2_keys.STATE_CHART_FIELDS(MODEL, cycle, lead), max_bytes=100_000_000) is None]
+    missing = [lead for lead in averaged_leads() if storage.get(r2_keys.STATE_CHART_FIELDS(MODEL, cycle, lead), max_bytes=100_000_000) is None]
     if not missing:
         return True
     month = usage.setdefault(now.strftime("%Y-%m"), {})
     before = month.get(cycle, {"tries": 0, "task_seconds": 0, "objects": 0, "bytes": 0})
-    plan = {"tries": before["tries"] + 1, "task_seconds": before["task_seconds"] + LEAD_SECONDS * len(missing),
-            "objects": before["objects"] + LEAD_OBJECTS * len(missing), "bytes": before["bytes"] + LEAD_BYTES * len(missing)}
+    plan = {"tries": before["tries"] + 1, **{name: before[name] + value for name, value in planned(missing).items()}}
     usd = weathernext_cloud.month_cost([*(run for name, run in month.items() if name != cycle), plan])
     if plan["tries"] > TRIES or usd > MONTH_LIMIT_USD:
         emit({"event": "charts_not_paid", "cycle": cycle, "tries": before["tries"], "month_usd": round(usd, 2)})
@@ -154,18 +171,20 @@ def store_upper(storage, cycle):
 
 
 def guidance_leads(storage, cycle):
-    """The pressure-level fields of the weekly guidance at every chart lead while the averages are kept; after that
+    """The pressure-level fields of the weekly guidance every 6 hours while the averages are kept; after that
     those of the verification's box, 12-hourly and without 925 hPa."""
-    south, north, west, east = GUIDANCE_AREA
-    averages = [r2_keys.STATE_CHART_FIELDS(MODEL, cycle, lead) for lead in daily_leads()]
-    if storage.get(averages[-1], max_bytes=100_000_000) is None:
+    south, north, west, east = weathernext_upper.GUIDANCE_AREA
+    if storage.get(r2_keys.STATE_CHART_FIELDS(MODEL, cycle, LAST_LEAD), max_bytes=100_000_000) is None:
         pack = verify_upper.UpperPack.decode(storage.get(r2_keys.STATE_GUEST_UPPER(MODEL, cycle)))
         names = [name for name in verify_upper.FIELD_NAMES if name in UPPER_NAMES]
         for k, lead in enumerate(pack.leads):
             yield lead, pack.latitude, pack.longitude, {name: pack.data[verify_upper.FIELD_NAMES.index(name), k] for name in names}
         return
-    for lead, key in zip(daily_leads(), averages):
-        fields, _ = weathernext_upper.unpack(storage.get(key, max_bytes=100_000_000))
+    for lead in sorted(averaged_leads()):
+        body = storage.get(r2_keys.STATE_CHART_FIELDS(MODEL, cycle, lead), max_bytes=100_000_000)
+        if body is None and not weathernext_upper.charted(lead):
+            continue            # averaged before 12-24, with the chart leads only
+        fields, _ = weathernext_upper.unpack(body)
         latitude, longitude = fields["latitude"], fields["longitude"]
         at = np.ix_((latitude >= south) & (latitude <= north), (longitude >= west) & (longitude <= east))
         yield (lead, latitude[at[0].ravel()], longitude[at[1].ravel()],
@@ -255,7 +274,7 @@ def publish(storage, frames, cycle, index, emit, *, pool, clock=time.monotonic, 
 
 
 def delete_fields(storage, cycle):
-    for lead in weathernext_cloud.chart_leads():
+    for lead in sorted({*weathernext_cloud.chart_leads(), *guidance_only_leads()}):
         storage.delete(r2_keys.STATE_CHART_FIELDS(MODEL, cycle, lead))
 
 
