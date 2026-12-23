@@ -2,6 +2,7 @@ import io
 import json
 import re
 import unittest
+from unittest import mock
 from datetime import datetime, timezone
 
 import numpy as np
@@ -127,14 +128,19 @@ class FakeCloud:
 
 class CloudRunTest(unittest.TestCase):
     def setUp(self):
-        self.stored = {}
+        self.stored, self.reasons = {}, {}
         client = R2Client("a" * 32, "key", "secret", "private")
         test = self
 
         class Storage:
             signed_put = client.signed_put
 
+            def delete(self, key):
+                test.reasons.pop(key, None)
+
             def get(self, key, **options):
+                if key.endswith(".txt"):
+                    return test.reasons.get(key)
                 lead = int(key[-7:-4])
                 test.stored[key] = True
                 return upper.pack({"wind_u_500": np.ones((2, 2))}, np.arange(2.), np.arange(2.),
@@ -155,6 +161,7 @@ class CloudRunTest(unittest.TestCase):
         body = next(options["json"] for method, path, options in http.calls if path.endswith(":run"))
         env = {item["name"]: item["value"] for item in body["overrides"]["containerOverrides"][0]["env"]}
         self.assertEqual([lead for lead, _ in json.loads(env["TARGETS"])], [240, 252])
+        self.assertEqual(len(json.loads(env["REPORTS"])), 2)
         self.assertNotIn("secret", json.dumps(body))
         self.assertNotIn("X-Amz", json.dumps(self.events))
 
@@ -163,9 +170,28 @@ class CloudRunTest(unittest.TestCase):
                    for lead in cloud.chart_leads()]
         self.assertLess(len(json.dumps(targets)), 32000)        # Cloud Run's limit for a variable
 
-    def test_failure_stops(self):
+    def test_failure_stops_and_tells_why(self):
+        http, test = FakeCloud(failed=1), self
+        start = http.request
+
+        def request(method, url, **options):
+            if url.endswith(":run"):
+                test.reasons["state/charts/weathernext/2026120712/error01.txt"] = b"BrokenProcessPool in my-project"
+            return start(method, url, **options)
+        http.request = request
         with self.assertRaises(SystemExit):
-            cloud.run(self.cloud(FakeCloud(failed=1)), self.storage, "2026120712", "abc", [240, 252], self.events.append)
+            cloud.run(self.cloud(http), self.storage, "2026120712", "abc", [240, 252], self.events.append)
+        reason = next(event for event in self.events if event["event"] == "upper_task_reason")
+        self.assertEqual((reason["task"], reason["error"]), (1, "BrokenProcessPool in ***"))
+        self.assertEqual(self.reasons, {})
+
+    def test_a_task_reports_its_error(self):
+        env = {"REPORTS": json.dumps(["https://a", "https://b"]), "CLOUD_RUN_TASK_INDEX": "1"}
+        with mock.patch("requests.put") as put:
+            upper.report(RuntimeError("reading failed: 503"), env)
+            upper.report(OSError("https://host/?token=1"), env)
+        self.assertEqual([call.args[0] for call in put.call_args_list], ["https://b"] * 2)
+        self.assertEqual([call.kwargs["data"] for call in put.call_args_list], [b"RuntimeError: reading failed: 503", b"OSError"])
 
     def test_project_number_is_hidden(self):
         _, _, error = self.cloud(FakeCloud()).ask("GET", "projects/my-project/locations/us-east1/jobs/weathernext-upper")

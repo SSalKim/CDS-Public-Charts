@@ -40,6 +40,9 @@ THETA_LEVELS = (925, 850, 700)
 SPEED_LEVELS = (925, 850)       # and the top chart's
 TRIES = 5
 THREADS = 24                    # downloads at once per process
+# Processes for one CPU: the second computes while the first waits for objects. os.cpu_count() is the host's there (5):
+# that many held 2.4 GiB, and 13 of the first daily run's 14 tasks died of the 2 GiB limit (12-23). Two hold 1.1.
+PROCESSES = 2
 LATENT_HEAT, VAPOUR_GAS, HEAT_CAPACITY_GAP = 2500840, 461.5231157, 2359.321988   # J/kg, J/kg/K, J/kg/K (MetPy's constants)
 
 
@@ -226,10 +229,9 @@ def main(env=os.environ):
     index, count = int(env.get("CLOUD_RUN_TASK_INDEX", 0)), int(env.get("CLOUD_RUN_TASK_COUNT", 1))
     root = f"{BASE}{cycle[:8]}_{cycle[8:]}hr_01_preds/predictions.zarr/"
     check_layout(json.loads(Source(project).read(root + "zarr.json"))["consolidated_metadata"]["metadata"])
-    processes = os.cpu_count() or 1
-    with ProcessPoolExecutor(processes) as pool:
+    with ProcessPoolExecutor(PROCESSES) as pool:
         for lead, address in targets[index::count]:
-            body, info = average(project, root, cycle, lead, pool, processes)
+            body, info = average(project, root, cycle, lead, pool, PROCESSES)
             for attempt in range(TRIES):
                 try:
                     status = requests.put(address, data=body, timeout=(10, 120)).status_code
@@ -244,5 +246,19 @@ def main(env=os.environ):
                               "task_seconds": round(time.monotonic() - started, 1)}), flush=True)
 
 
+def report(error, env):
+    """Leaves the reason of a failure where weathernext_cloud.py finds it: Google's answer says only that a task failed."""
+    import requests
+    text = type(error).__name__ + (f": {error}" if isinstance(error, (RuntimeError, ValueError)) else "")
+    try:
+        requests.put(json.loads(env["REPORTS"])[int(env.get("CLOUD_RUN_TASK_INDEX", 0))], data=text[:300].encode(), timeout=(10, 30))
+    except Exception:
+        pass                    # the failure itself is what counts
+
+
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception as failure:
+        report(failure, os.environ)
+        raise

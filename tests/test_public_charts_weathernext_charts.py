@@ -1,5 +1,8 @@
+import re
 import unittest
 from datetime import datetime, timezone
+from pathlib import Path
+from unittest import mock
 
 import numpy as np
 
@@ -13,6 +16,14 @@ class WeatherNextChartsTest(unittest.TestCase):
         self.assertFalse(charts.past("2026120718", 360, now))
         with self.assertRaises(SystemExit):
             charts.run(None, None, None, "2026120718", [6, 360], "unused", print, now=now)
+
+    def test_every_map_file_is_fetched_before_drawing(self):
+        source = Path(plotter.__file__).read_text(encoding="utf-8")
+        asked = set(re.findall(r'"(land|coastline|admin_[a-z0-9_]+)"', source))
+        self.assertEqual(asked, {name for _, _, name in charts.MAPS})
+        with mock.patch("cartopy.io.shapereader.natural_earth") as fetch:
+            charts.fetch_maps()
+        self.assertEqual(fetch.call_count, len(charts.MAPS))
 
     def test_windows_follow_the_chart_leads(self):
         self.assertEqual([charts.window(lead) for lead in (6, 84, 96, 108, 360)], [6, 6, 6, 12, 12])

@@ -155,6 +155,16 @@ class DailyTest(unittest.TestCase):
         self.assertEqual(self.paid.call_count, 1)
         self.assertEqual(self.storage.puts.count("state/charts/weathernext/2026122312/006_gph500_asia.webp"), 1)
 
+    def test_a_failure_in_a_drawing_process_says_where_but_not_what(self):
+        def broken(*arguments):
+            raise KeyError("value 271.3")
+        with mock.patch.object(weathernext_charts, "draw_lead", broken):
+            self.assertEqual(self.run_daily(cycles=["2026122312"]), 1)
+        failure = next(event for event in self.events if event["event"] == "charts_failed")
+        self.assertEqual((failure["error"], failure["detail"]), ("KeyError", ""))
+        self.assertTrue(any(place.endswith(" broken") for place in failure["at"]))
+        self.assertNotIn("271.3", json.dumps(self.events))
+
     def test_old_runs_go(self):
         self.run_daily(cycles=["2026122312"])
         self.run_daily(now=datetime(2026, 12, 31, 13, tzinfo=timezone.utc), cycles=["2026123100"])

@@ -34,7 +34,7 @@ import time
 import requests
 
 from . import r2_keys
-from .kma_gate import image_header_valid
+from .kma_gate import DATA_GATE, DataGate, image_header_valid
 
 STATUS_KEY = r2_keys.STATUS_RELEASES
 STATUS_CACHE = "public, max-age=30"
@@ -139,27 +139,6 @@ class Counter:
             return sum(self.counts.get(host, {}).values())
 
 
-class DataGate:
-    """data.kma.go.kr: one request at a time, and after N failures in a row none for 2**N minutes
-    (at most 30), so a slow or blocking server is not asked harder."""
-
-    def __init__(self, *, clock=time.monotonic):
-        self.lock = threading.Lock()
-        self.clock, self.failures, self.until = clock, 0, 0.
-
-    def __call__(self, request):
-        with self.lock:
-            if self.clock() < self.until:
-                return "failed", "backoff"
-            outcome, value = request()
-            if outcome == "failed":
-                self.failures += 1
-                self.until = self.clock() + min(30, 2 ** self.failures) * 60
-            else:
-                self.failures, self.until = 0, 0.
-            return outcome, value
-
-
 class Prober:
     """``exists(url)``: dmdw only. ``upload_time(url)``: data.kma.go.kr Last-Modified, gated."""
 
@@ -207,7 +186,7 @@ class ReleaseStatus:
                  interval=INTERVAL_SECONDS, refresh=REFRESH_SECONDS, history=None, prober=None):
         """``probe(url)``: time first seen or None (ProbeFailed when unknown); ``stamp(url)``: the
         upload time (Last-Modified) or None. Both default to a Prober (dmdw, then data.kma.go.kr)."""
-        self.prober = prober or (Prober() if probe is None or stamp is None else None)
+        self.prober = prober or (Prober(gate=DATA_GATE) if probe is None or stamp is None else None)
         self.probe = probe or self.prober.exists
         self.stamp = stamp or self.prober.upload_time
         self.client, self.wall, self.clock = client, wall, clock

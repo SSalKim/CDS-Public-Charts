@@ -32,6 +32,8 @@ SURFACE = {"mean_sea_level_pressure_mean": "pressure_msl", "temperature_2m_mean"
 RAIN = "total_precipitation_1hr_mean"
 GRAVITY, DRY_GAS, LAPSE = 9.80665, 287.05, 0.0065
 KOREA = (29, 45, 115, 138)      # producer.crop
+MAPS = (("50m", "physical", "land"), ("10m", "physical", "coastline"), ("50m", "cultural", "admin_0_boundary_lines_land"),
+        ("10m", "cultural", "admin_1_states_provinces"))        # what plotter.py draws
 
 
 def window(lead):
@@ -235,6 +237,15 @@ def terrain(work):
         except sources.NotReady:
             continue
     raise SystemExit("No ECMWF terrain")
+
+
+def fetch_maps():
+    """Downloads the coast and border files that ``draw_lead`` needs. Cartopy writes them in place, so drawing
+    processes that fetch the same file at once can read it half written (struct.error, 12-23)."""
+    from cartopy.io import shapereader
+    from . import plotter       # noqa: F401  sets the folder
+    for resolution, category, name in MAPS:
+        shapereader.natural_earth(resolution=resolution, category=category, name=name)
 
 
 def main(env, emit, *, cycle, leads, folder, work):
