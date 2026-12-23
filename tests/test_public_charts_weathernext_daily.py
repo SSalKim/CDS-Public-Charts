@@ -150,13 +150,13 @@ class DailyTest(unittest.TestCase):
         self.paid.assert_called_once()
         self.assertEqual(len(self.members.asked), listed)       # nothing of the paid bucket is asked again
 
-    def test_a_failed_run_counts_and_is_tried_twice(self):
+    def test_a_failed_run_counts_and_is_tried_three_times(self):
         self.paid.side_effect = SystemExit("The averages are incomplete")
         cycles = ["2026122312"]
-        self.assertEqual([self.run_daily(cycles=cycles) for _ in range(3)], [1, 1, 0])
-        self.assertEqual(self.paid.call_count, 2)
+        self.assertEqual([self.run_daily(cycles=cycles) for _ in range(4)], [1, 1, 1, 0])
+        self.assertEqual(self.paid.call_count, 3)
         used = self.storage.json(USAGE)["2026-12"]["2026122312"]
-        self.assertEqual((used["tries"], used["objects"]), (2, 2 * 28 * daily.LEAD_OBJECTS))
+        self.assertEqual((used["tries"], used["objects"]), (3, 3 * 28 * daily.LEAD_OBJECTS))
         self.assertEqual(self.names()[-1], "charts_not_paid")
 
     def test_pays_only_for_missing_leads(self):
