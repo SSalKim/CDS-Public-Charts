@@ -274,8 +274,9 @@ def add_upper(private, cycle, leads):
     if not blob:
         return False
     series = grid.GridSeries.decode(blob)
-    head = series.meta.get("station_head")      # files of 12-23 may lack it
-    heads = blob[-2 * len(head["fields"]) * len(series.leads) * len(head["lat"]) * len(head["lon"]):] if head else b""
+    head = series.meta["station_head"]
+    heads = blob[-2 * len(head["fields"]) * len(series.leads) * len(head["lat"]) * len(head["lon"]):] \
+        if isinstance(head, dict) else b""      # the first files (#180) name the two fields only and end with the grid
     for lead, latitude, longitude, fields in leads:
         series.set_upper(lead, {name: bilinear(base.Decoded(values, latitude, longitude, {}), series.latitude, series.longitude)
                                 for name, values in fields.items()})

@@ -159,6 +159,21 @@ class CollectTests(unittest.TestCase):
         self.assertEqual(self.private.get(key)[-size:], blob[-size:])
         self.assertEqual(self.private.get(key)[:8], blob[:8])
 
+    def test_a_file_from_before_the_station_head_values_gets_them_too(self):
+        self.run_job(FakeBucket())
+        key = r2_keys.STATE_GUEST_GRID("weathernext", CYCLE)
+        series = grid.GridSeries.decode(self.private.get(key))
+        series.meta["station_head"] = ["t2m", "td2m"]
+        old = series.encode()
+        self.private.put(key, old, cache_control="", content_type="")
+        lat, lon = np.arange(32., 39.6, .25), np.arange(123.5, 133.1, .25)
+        self.assertTrue(wn.add_upper(self.private, CYCLE, [(12, lat, lon, {"t850": np.full((len(lat), len(lon)), -9.)})]))
+        blob = self.private.get(key)
+        points = len(series.latitude) * len(series.longitude)
+        header = len(json.dumps(grid.GridSeries.decode(blob).header(), ensure_ascii=False, separators=(",", ":")).encode())
+        self.assertEqual(len(blob), (12 + header + 7) // 8 * 8 + points * 7 * 360 * 2)      # nothing behind the grid
+        self.assertEqual(self.pack()["stations"]["47108"]["t850"][11], -9.)
+
     def test_an_unfinished_run_is_left_for_later_without_a_download(self):
         bucket = FakeBucket(missing={("wind_speed_10m_mean", 360)})
         self.assertEqual(self.run_job(bucket), 0)
