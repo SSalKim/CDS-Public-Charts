@@ -14,6 +14,8 @@ pack says so with ``terrain_m`` None, as Open-Meteo's packs did.
 Everything goes to the *private* bucket (12-23, user: only people who sign in see these forecasts):
   state/verify/weathernext/{cycle}.json.gz    station pack, as the other models' (the verification's guest)
   state/meteogram/weathernext/{cycle}.bin     Korea-box grid, as meteogram/grid/ (kept KEEP_DAYS)
+The statistics have no pressure levels. ``add_upper`` adds them to both files of a 00/12 UTC run once its member
+averages exist (weathernext_daily.py, 12-24): the guidance's snow needs the 850 hPa temperature.
 Actions logs and artifacts are public, so events carry no forecast value and a dry run writes nothing.
 
 For the other fields the model publishes neither terrain nor land mask; its grid is that of the ECMWF 0.1 deg open data, whose
@@ -30,6 +32,7 @@ import numpy as np
 from .. import gcs, r2_keys, sources as base
 from ..gcs import GcsError
 from . import collector, grid
+from .sources import bilinear
 
 MODEL = "weathernext"
 SOURCE = "gcs"
@@ -254,6 +257,39 @@ def get_gz(storage, key):
     return json.loads(gzip.decompress(body)) if body else None
 
 
+def write(private, cycle, grid_blob, pack):
+    """The pack last: it is what marks the cycle as done."""
+    private.put(r2_keys.STATE_GUEST_GRID(MODEL, cycle), grid_blob, cache_control=PRIVATE,
+                content_type="application/octet-stream")
+    private.put(r2_keys.STATE_GUEST_FORECAST(MODEL, cycle),
+                gzip.compress(json.dumps(pack, ensure_ascii=False, separators=(",", ":")).encode(), mtime=0),
+                cache_control=PRIVATE, content_type="application/gzip")
+
+
+def add_upper(private, cycle, leads):
+    """Adds pressure-level fields to a stored run. ``leads``: (lead, latitude, longitude, {grid.UPPER_NAMES: values})
+    on any regular grid around the box, a subset of the names being enough. False while the run is not stored."""
+    pack = get_gz(private, r2_keys.STATE_GUEST_FORECAST(MODEL, cycle))
+    blob = private.get(r2_keys.STATE_GUEST_GRID(MODEL, cycle)) if pack and pack.get("source") == SOURCE else None
+    if not blob:
+        return False
+    series = grid.GridSeries.decode(blob)
+    head = series.meta.get("station_head")      # files of 12-23 may lack it
+    heads = blob[-2 * len(head["fields"]) * len(series.leads) * len(head["lat"]) * len(head["lon"]):] if head else b""
+    for lead, latitude, longitude, fields in leads:
+        series.set_upper(lead, {name: bilinear(base.Decoded(values, latitude, longitude, {}), series.latitude, series.longitude)
+                                for name, values in fields.items()})
+    stored = [grid.FIELDS[f] for f in series.stored()]
+    pack["fields"] = [{"name": field["name"], "unit": field["unit"]} for field in stored]
+    for own in pack["stations"].values():
+        at = own.get("grid_0p1") or own["grid"]
+        values = series.series(nearest(series.latitude, at["lat"])[0], nearest(series.longitude, at["lon"])[0])
+        own.update({field["name"]: collector.rounded(values[field["name"]], field["scale"])
+                    for field in stored if field["name"] in grid.UPPER_NAMES})
+    write(private, cycle, series.encode() + heads, pack)
+    return True
+
+
 def difference(ours, other):
     """Mean absolute difference of two station packs by field: a check of units and times without a value."""
     result = {}
@@ -300,11 +336,7 @@ def run(bucket, private, stations, static, *, now=None, deadline=None, dry_run=F
         if held:
             event["difference_to_" + (held.get("source") or "openmeteo")] = difference(pack, held)
         if not dry_run:
-            # The pack last: it is what marks the cycle as done.
-            private.put(r2_keys.STATE_GUEST_GRID(MODEL, cycle), grid_file(series, heads), cache_control=PRIVATE,
-                        content_type="application/octet-stream")
-            private.put(pack_key, gzip.compress(json.dumps(pack, ensure_ascii=False, separators=(",", ":")).encode(), mtime=0),
-                        cache_control=PRIVATE, content_type="application/gzip")
+            write(private, cycle, grid_file(series, heads), pack)
             stored += 1
         emit(event)
     if stored:

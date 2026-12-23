@@ -135,6 +135,30 @@ class CollectTests(unittest.TestCase):
         self.run_job(again)
         self.assertEqual(again.opened, [])
 
+    def test_pressure_levels_are_added_to_both_files_and_nothing_else_changes(self):
+        lat, lon = np.arange(32., 39.6, .25), np.arange(123.5, 133.1, .25)
+        leads = [(lead, lat, lon, {"t850": np.broadcast_to((-lat / 10 - lead / 100)[:, None], (len(lat), len(lon))),
+                                   "z500": np.full((len(lat), len(lon)), 5400.)}) for lead in (6, 12)]
+        self.assertFalse(wn.add_upper(self.private, CYCLE, leads))      # the run is not stored yet
+        self.run_job(FakeBucket())
+        key = r2_keys.STATE_GUEST_GRID("weathernext", CYCLE)
+        before, blob = self.pack(), self.private.get(key)
+        for _ in range(2):      # a second pass changes nothing
+            self.assertTrue(wn.add_upper(self.private, CYCLE, iter(leads)))
+        after, series = self.pack(), grid.GridSeries.decode(self.private.get(key))
+        own, old = after["stations"]["47108"], before["stations"]["47108"]
+        self.assertEqual({name: own[name] for name in old}, old)
+        self.assertEqual([field["name"] for field in after["fields"]], [*(field["name"] for field in before["fields"]), "t850", "z500"])
+        at = own["grid_0p1"]
+        self.assertEqual([k + 1 for k, value in enumerate(own["t850"]) if value is not None], [6, 12])
+        self.assertAlmostEqual(own["t850"][5], -at["lat"] / 10 - .06, delta=.006)
+        self.assertEqual((own["z500"][11], len(own["z500"])), (5400, 360))
+        self.assertEqual(series.filled(), grid.GridSeries.decode(blob).filled())
+        head = series.meta["station_head"]
+        size = len(head["lat"]) * len(head["lon"]) * 2 * 360 * 2
+        self.assertEqual(self.private.get(key)[-size:], blob[-size:])
+        self.assertEqual(self.private.get(key)[:8], blob[:8])
+
     def test_an_unfinished_run_is_left_for_later_without_a_download(self):
         bucket = FakeBucket(missing={("wind_speed_10m_mean", 360)})
         self.assertEqual(self.run_job(bucket), 0)

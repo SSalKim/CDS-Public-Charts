@@ -18,9 +18,13 @@ import tempfile
 import time
 import traceback
 
+import numpy as np
+
 from . import r2_keys, weathernext_charts, weathernext_cloud, weathernext_upper
 from .gcs import GcsError
-from .meteogram import weathernext
+from .meteogram import collector, weathernext
+from .meteogram.grid import UPPER_NAMES
+from .meteogram.sources import UPPER_KEYS, upper_physical
 from .verify import upper as verify_upper
 
 MODEL = weathernext_cloud.MODEL
@@ -35,6 +39,7 @@ LEAD_SECONDS, LEAD_BYTES = 170, 10_000_000      # planned per lead, on the high 
 LEAD_OBJECTS = weathernext_upper.MEMBERS * len(weathernext_upper.wanted("2026122300", 12))
 WORKERS = 4                     # drawing processes: the runner's CPUs
 INDEX_SECONDS = 60
+GUIDANCE_AREA = (32, 39.5, 123.5, 133)   # around meteogram.grid.BOX
 PRIVATE = "private, no-store"
 PRIVATE_IMAGE = "private, max-age=86400"
 
@@ -128,6 +133,47 @@ def store_upper(storage, cycle):
     storage.put(r2_keys.STATE_GUEST_UPPER(MODEL, cycle), pack.encode(), cache_control=PRIVATE, content_type="application/gzip")
 
 
+def guidance_leads(storage, cycle):
+    """The pressure-level fields of the weekly guidance at every chart lead while the averages are kept; after that
+    those of the verification's box, 12-hourly and without 925 hPa."""
+    south, north, west, east = GUIDANCE_AREA
+    averages = [r2_keys.STATE_CHART_FIELDS(MODEL, cycle, lead) for lead in daily_leads()]
+    if storage.get(averages[-1], max_bytes=100_000_000) is None:
+        pack = verify_upper.UpperPack.decode(storage.get(r2_keys.STATE_GUEST_UPPER(MODEL, cycle)))
+        names = [name for name in verify_upper.FIELD_NAMES if name in UPPER_NAMES]
+        for k, lead in enumerate(pack.leads):
+            yield lead, pack.latitude, pack.longitude, {name: pack.data[verify_upper.FIELD_NAMES.index(name), k] for name in names}
+        return
+    for lead, key in zip(daily_leads(), averages):
+        fields, _ = weathernext_upper.unpack(storage.get(key, max_bytes=100_000_000))
+        latitude, longitude = fields["latitude"], fields["longitude"]
+        at = np.ix_((latitude >= south) & (latitude <= north), (longitude >= west) & (longitude <= east))
+        yield (lead, latitude[at[0].ravel()], longitude[at[1].ravel()],
+               upper_physical({name: fields[name][at] for name in UPPER_KEYS}))
+
+
+def fill_guidance(storage, index, emit):
+    """Gives the guidance's files of every drawn run its pressure levels, once (12-24, user: snow needs 850 hPa). The
+    surface values come from a job of their own: while they are missing, the averages wait for the next pass."""
+    failed = False
+    for cycle, entry in index["cycles"].items():
+        if entry.get("guidance") or not (entry.get("complete") and entry.get("upper")):
+            continue
+        try:
+            if not weathernext.add_upper(collector.R2Storage(storage), cycle, guidance_leads(storage, cycle)):
+                emit({"event": "guidance_upper_waiting", "cycle": cycle})
+                continue
+        except Exception as error:
+            failed = True
+            emit({"event": "guidance_upper_failed", "cycle": cycle, "error": type(error).__name__, "at": places(error)})
+            continue
+        entry["guidance"] = True
+        put_private_json(storage, r2_keys.STATE_CHART_INDEX(MODEL), index)
+        delete_fields(storage, cycle)
+        emit({"event": "guidance_upper", "cycle": cycle})
+    return failed
+
+
 def draw(cycle, lead, asia, korea, totals, folder):
     """In a drawing process: [(chart name without model and run, file)]."""
     names = weathernext_charts.draw_lead(cycle, lead, asia, korea, totals, folder, weathernext_charts.REAL_TIME)
@@ -184,7 +230,7 @@ def expire(storage, index, now):
         for lead, charts in entry["charts"].items():
             for chart in charts:
                 storage.delete(r2_keys.STATE_CHART_IMAGE(MODEL, cycle, f"{int(lead):03}_{chart}"))
-        if not entry.get("complete"):
+        if not entry.get("guidance"):
             delete_fields(storage, cycle)
 
 
@@ -225,7 +271,6 @@ def run(cloud, storage, members, statistics, terrain, commit, emit, *, now=None,
                 publish(storage, frames, cycle, index, emit, pool=pool, wall=wall)
             entry["complete"] = True
             put_index(storage, index, cycle, wall=wall)
-            delete_fields(storage, cycle)
             emit({"event": "charts_cycle", "cycle": cycle, "leads": len(entry["charts"]), "seconds": round(time.monotonic() - started)})
         except weathernext.NotReady as missing:
             emit({"event": "charts_waiting", "cycle": cycle, "detail": str(missing)})
@@ -236,6 +281,7 @@ def run(cloud, storage, members, statistics, terrain, commit, emit, *, now=None,
                   "detail": str(error)[:300] if known else "", "at": places(error)})
             if cycle in index["cycles"]:
                 put_index(storage, index, cycle, wall=wall)     # the leads drawn so far
+    failed = fill_guidance(storage, index, emit) or failed
     expire(storage, index, now)
     return 1 if failed else 0
 
