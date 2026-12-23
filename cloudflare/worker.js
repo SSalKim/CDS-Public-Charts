@@ -2,7 +2,7 @@ const GITHUB_API = "https://api.github.com";
 const OWNER = "SSalKim";
 const REF = "main";
 const USER_AGENT = "cds-cloudflare-scheduler";
-const SCHEDULER_VERSION = "20261219-ecmwf-ingest-v8";
+const SCHEDULER_VERSION = "20261224-weathernext-v9";
 const ACTIVE_STATUSES = ["in_progress", "queued", "waiting", "pending", "requested"];
 // Once the production run has been going this long, one more run is dispatched to wait behind
 // it in the workflow's concurrency group, so GitHub starts it as soon as the slot frees instead
@@ -62,6 +62,19 @@ const TARGETS = {
     repo: "CDS-Public-Charts",
     workflow: "ecmwf_ingest.yml",
     inputs: { dry_run: false, minutes: "55" }
+  },
+  // WeatherNext 3 (12-24): only this Worker starts them; GitHub's own cron ran one to two hours late or
+  // not at all. Both commands skip what is stored already, and weathernext-daily pays for a run's averages once,
+  // so a start too many ends after a minute and costs nothing.
+  weathernext: {
+    repo: "CDS-Public-Charts",
+    workflow: "meteogram.yml",
+    inputs: { command: "weathernext", dry_run: false, minutes: "50" }
+  },
+  "weathernext-daily": {
+    repo: "CDS-Public-Charts",
+    workflow: "meteogram.yml",
+    inputs: { command: "weathernext-daily", dry_run: false, minutes: "50" }
   }
 };
 const VERIFY_OBS_MINUTE = 14;
@@ -76,6 +89,27 @@ export function inIngestWindow(scheduledTime) {
   const minute = at.getUTCHours() * 60 + at.getUTCMinutes();
   return INGEST_WINDOWS_MIN.some(([from, to]) => minute >= from && minute < to);
 }
+// Google completes a run 6.7 to 9 hours after its start time. Both commands ride the meteogram trigger: every
+// tick from 6 h 30 to 10 h after a run (the charts exist for 00/12 UTC only), and once an hour otherwise, for
+// data that come later still.
+const WEATHERNEXT_WINDOW_MIN = [6 * 60 + 30, 10 * 60];
+const WEATHERNEXT_HOURLY_MINUTE = 34;
+export function weathernextTargets(scheduledTime) {
+  if (!Number.isFinite(scheduledTime)) return [];
+  const at = new Date(scheduledTime);
+  const minute = at.getUTCHours() * 60 + at.getUTCMinutes();
+  const due = hours => {
+    // The run starts are `hours` apart; the window can reach past the next one.
+    for (let age = minute % (hours * 60); age < WEATHERNEXT_WINDOW_MIN[1]; age += hours * 60) {
+      if (age >= WEATHERNEXT_WINDOW_MIN[0]) return true;
+    }
+    return at.getUTCMinutes() === WEATHERNEXT_HOURLY_MINUTE;
+  };
+  return [...(due(6) ? ["weathernext"] : []), ...(due(12) ? ["weathernext-daily"] : [])];
+}
+// meteogram.yml's run-name is "Meteogram <command>". The WeatherNext commands have concurrency groups of their
+// own there, so they neither hold up the collector nor wait for it.
+const runTitle = run => String(run.display_title ?? run.name ?? "").replace(" (dry run)", "");
 const CRONS = {
   charts: "*/1 * * * *",
   vtg: "9,19,29,39,49,59 * * * *",
@@ -190,19 +224,21 @@ export function createDispatcher(fetcher = fetch, now = () => Date.now()) {
         }
       }
     }
-    if (target === "meteogram" || target === "verify-obs" || target === "ecmwf-ingest") {
+    const weathernext = target.startsWith("weathernext");
+    if (target === "meteogram" || target === "verify-obs" || target === "ecmwf-ingest" || weathernext) {
       const recent = await githubRequest(`${base}/runs?per_page=10`, env.GITHUB_TOKEN);
       if (!recent.ok || !Array.isArray(recent.data?.workflow_runs)) {
         return { ok: false, target, skipped: true, status: recent.status,
           reason: "Workflow status unavailable; dispatch skipped" };
       }
-      const runs = recent.data.workflow_runs.filter(run => run.status !== "completed");
-      if (target === "verify-obs") {
+      const runs = recent.data.workflow_runs.filter(run => run.status !== "completed" &&
+        (weathernext ? runTitle(run) === `Meteogram ${target}` : !runTitle(run).startsWith("Meteogram weathernext")));
+      if (target === "verify-obs" || weathernext) {
         const active = runs.find(run =>
           run.status === "in_progress" || !(now() - Date.parse(run.created_at ?? "") >= STALE_UNSTARTED_MS));
         if (active) {
           return { ok: true, target, skipped: true, run_id: active.id, run_status: active.status,
-            reason: "A verify run is already active or waiting" };
+            reason: `A ${weathernext ? target : "verify"} run is already active or waiting` };
         }
       } else {
         const waiting = runs.find(run => run.status !== "in_progress" &&
@@ -243,12 +279,14 @@ export function createDispatcher(fetcher = fetch, now = () => Date.now()) {
     }
     if (!target && request.method === "GET") {
       return Response.json({ ok: true, service: USER_AGENT, version: SCHEDULER_VERSION, crons: CRONS,
-        allowedTargets: ["vtg", "cds", "charts", "meteogram", "verify-obs", "ecmwf-ingest", "both", "all"] });
+        allowedTargets: ["vtg", "cds", "charts", "meteogram", "verify-obs", "ecmwf-ingest",
+          "weathernext", "weathernext-daily", "both", "all"] });
     }
     const targets = target === "all" || target === "both" ? ["vtg", "charts"]
       : target === "cds" || target === "vtg" ? ["vtg"] : target === "charts" ? ["charts"]
       : target === "meteogram" ? ["meteogram"] : target === "verify-obs" ? ["verify-obs"]
-      : target === "ecmwf-ingest" ? ["ecmwf-ingest"] : [];
+      : target === "ecmwf-ingest" ? ["ecmwf-ingest"]
+      : target === "weathernext" || target === "weathernext-daily" ? [target] : [];
     if (!targets.length) return Response.json({ ok: false, reason: "Unknown target" }, { status: 400 });
     if (request.method !== "POST") {
       return Response.json({ ok: false, reason: "Manual dispatch requires authenticated POST" },
@@ -282,6 +320,7 @@ export function createDispatcher(fetcher = fetch, now = () => Date.now()) {
     const minute = Number.isFinite(event.scheduledTime) ? new Date(event.scheduledTime).getUTCMinutes() : null;
     if (target === "meteogram" && minute === VERIFY_OBS_MINUTE) items.push("verify-obs");
     if (target === "meteogram" && inIngestWindow(event.scheduledTime)) items.push("ecmwf-ingest");
+    if (target === "meteogram") items.push(...weathernextTargets(event.scheduledTime));
     for (const item of items) {
       ctx.waitUntil(runTarget(item, env).then(result => {
         console.log(JSON.stringify({ event: "scheduler_result", version: SCHEDULER_VERSION, cron: event.cron, ...result }));

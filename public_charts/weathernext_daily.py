@@ -80,7 +80,9 @@ def put_index(storage, index, cycle, *, wall=utcnow):
 
 
 def check_members(bucket, cycle):
-    """The last objects of a few members exist: a gap would only show in a task that is already paid for."""
+    """Every object the averages read exists: a gap would only show in a task that is already paid for. The members do
+    not arrive in order (2026122312: the last lead of members 0 and 63 was there, 14 paid tasks met a 404), so
+    after a look at those two each member's folder is listed, one request per field and member."""
     root = f"{weathernext_upper.BASE}{cycle[:8]}_{cycle[8:]}hr_01_preds/predictions.zarr/"
     level = len(weathernext_upper.LEVELS) - 1
     for name in weathernext_upper.FIELDS:
@@ -88,6 +90,23 @@ def check_members(bucket, cycle):
             folder = f"{root}{name}/c/{member}/{LAST_LEAD // 6 - 1}/{level}/"
             if not bucket.list(folder, delimiter=None)[1]:
                 raise weathernext.NotReady(f"{name} of member {member} is missing")
+    needed = {}
+    for lead in daily_leads():
+        for name, height in weathernext_upper.wanted(cycle, lead):
+            needed.setdefault(name, set()).add(f"{lead // 6 - 1}/{weathernext_upper.LEVELS.index(height)}/0/0")
+
+    def missing(item):
+        name, member = item
+        folder = f"{root}{name}/c/{member}/"
+        return name, member, len(needed[name] - {key.removeprefix(folder) for key, *_ in bucket.list(folder, delimiter=None)[1]})
+
+    pool = ThreadPoolExecutor(weathernext.WORKERS)
+    try:
+        for name, member, count in pool.map(missing, [(name, member) for member in range(weathernext_upper.MEMBERS) for name in needed]):
+            if count:
+                raise weathernext.NotReady(f"{name} of member {member} is missing {count} objects")
+    finally:
+        pool.shutdown(cancel_futures=True)
 
 
 def check_surface(store):

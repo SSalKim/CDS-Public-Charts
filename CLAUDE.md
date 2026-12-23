@@ -14,6 +14,8 @@
   - 매시 관측은 GitHub cron `10 * * * *`만으로는 자주 빠져서(12-19 밤 8번 중 2번만 실행, OBS가 10KST에 멈춤) Worker가 meteogram 트리거의 14분 틱에 `verify.yml`을 `command: obs`로 dispatch한다(대상 `verify-obs`, 미완료 verify 런이 있으면 건너뜀, Cron Trigger 추가 없음). GitHub cron은 예비로 남긴다.
   - 전체 검증(12-22, 사용자): GitHub가 하루 4번 예약을 몇 시간씩 늦추거나 빼먹어서, 예약 시각(02:35·08:35·14:35·20:35 UTC)이 지난 뒤 처음 도는 자동 실행(Worker의 매시 `obs` 포함)이 전체 검증을 하고, 나머지는 관측만 받는다. 마지막 전체 실행은 공개 `verify/summary.json`의 `updated_at`으로 안다(`public_charts/verify/due.py`). Worker 재배포는 필요 없다.
   - 관측 다시 받기(12-23, 사용자): API허브 연결이 모두 시간 초과되면(25번 중 6번) 2분, 5분, 10분 뒤 새 러너에서 최대 3번 다시 받는다(`verify.yml` 마지막 단계가 `retry` 입력을 붙여 자신을 dispatch). HTTP 응답이 하나라도 있으면(한도 403, 5xx) 다시 받지 않고 다음 매시 실행에 맡긴다. 저장된 관측은 덮어쓰지 않는다(#176).
+- **예약 실행은 Cloudflare Worker만(12-24, 사용자)**: GitHub cron은 몇 시간씩 늦거나 빠지므로 새 예약에 쓰지 않는다. 예약이 필요하면 `cloudflare/worker.js`에 넣는다(기존 트리거에 얹을 수 있다).
+- **WeatherNext 3 시작(12-24)**: Worker `20261224-weathernext-v9`가 meteogram 트리거에 얹어 `weathernext`·`weathernext-daily`를 시작한다(`weathernext.yml`은 삭제). 사이클 후 6시간 30분~10시간은 10분마다(일기도는 00/12Z만), 그 밖에는 매시 34분에 한 번. 같은 명령이 돌고 있으면 건너뛰고, 자료가 없거나 이미 끝난 사이클이면 약 1분 만에 끝난다. 평균 계산은 결과를 저장해 두므로 자주 시작해도 요금이 더 들지 않는다. 멤버 자료는 순서대로 올라오지 않아(2026122312에서 유료 작업 14개가 404로 실패) 읽을 객체가 모두 있는지 목록으로 확인한 뒤에만 계산을 시작한다(`check_members`).
 - **ECMWF 수신기**: `ecmwf_ingest.yml`(GitHub 호스팅, 수동 dispatch, `dry_run` 기본 true, 55분 상주)이 기상청 APIHUB 00/12Z asia gb1과 일기도용 nhem gb1(240~360h 12시간 간격)을 **한 번에 하나씩** 올라오는 즉시 받아 R2 `stage/ecmwf/`에 올린다. Meteogram collect와 일기도(asia 한반도 진단, nhem 기본장)가 이를 먼저 읽고, 없으면 직접 받는다. 결정 사항은 8장.
 - **API허브 보조 계정(12-19, 사용자)**: 주 키 `KMA_APIHUB_AUTH_KEY`(apihub-pub, 일 50 GB)는 ECMWF gb1 전용으로 두고, 일반 계정 키 `KMA_APIHUB_AUTH_KEY_2`(apihub.kma.go.kr, 일 5 GB)가 있으면 작은 호출(KIM 영역 API, ASOS·존데 관측)에 쓴다(`public_charts/apihub_aux.py`, 호스트는 `KMA_APIHUB_HOST_2`로 바꿀 수 있음). 시크릿이 없으면 주 키로 예전처럼 동작한다. ECMWF에서 403(한도)이 나면 자정 KST까지 요청을 보내지 않는다.
 - **현재 운영 변수**: R2_IMAGES/STATE=only, R2_PACKS 없음(off), R2_MODE=required, WORKERS=4, HOSTED_HELPER=true, 보조 모델 `aifs,ukmo,gfs,cmc,aigfs`, 노트북 헬퍼(DUAL_COMPUTE)=false.
@@ -113,6 +115,7 @@
 기준: 실제 런, 비밀값, 브라우저 확인이 필요하면 **로컬**, 코드와 테스트로 끝나면 **클라우드**. 항목이 끝나면 그 PR에서 이 목록을 고친다.
 
 ### 로컬 Code 세션
+0. **Worker `20261224-weathernext-v9` 배포**(사용자, WN3 시작): Cron Trigger는 그대로 둔다. 배포 뒤 Actions에 `Meteogram weathernext` 실행이 6:30~10:00 UTC, 18:30~22:00 UTC에 10분 간격으로 생기는지 본다.
 0. **멈춤 알림 설치**: PR 머지 뒤 `cloudflare/README.md`의 Stall alert 순서대로 Worker `watch.js`, KV `WATCH_KV`, 시크릿 `DISCORD_WEBHOOK_URL`, Cron `*/10 * * * *`를 넣는다(사용자). 첫 틱에 "연결됐어요"가 오는지 본다.
 1. **Worker `20261219-obs-queue-v7` 배포**(verify obs + Meteogram 큐 대기 합본): verify.yml에 `obs` 명령이 있는 main이 머지된 **뒤에** 붙여 넣는다(그 전에는 dispatch가 422로 실패). 배포 후 `GET /` 버전과 매시 14분대 `Verify obs` 런이 생기는지 본다.
 1. **Worker 배포 확인 (#74)**: Worker 주소의 `GET /` 응답에 `20261208-stale-queued-v3`가 나오는지 확인한다.
@@ -189,14 +192,14 @@
   - 통계 `weathernext3_statistics_spatial`(읽기 무료): 지상만, 평균·p10~p90, 1~360h 1시간 간격, 0.1°(지점용 기온·이슬점은 0.05°). 조각이 전 지구 1리드(요소당 약 18~24 MB)라 한반도만 받을 수 없다: 가이던스 6요소 360h면 사이클당 약 43 GB.
   - 멤버 `weathernext3_spatial`(요청자 부담, us-east1): 64멤버. 등압면은 0.25°·6시간·13층(기온·고도·바람·비습·연직속도), 조각은 멤버·리드·층마다 약 3 MB. 한 요소·층·리드의 평균에 약 200 MB가 들어 버킷 밖으로 내려받지 말고 us-east1 안에서 평균을 낸 뒤 아시아만 내보낸다.
   - **약관(2026-09-03판)과 허가**: 대상 시각이 1시간 지나지 않은 값은 한국 거주자·한국 내 사용을 구글의 서면(이메일) 동의 없이는 금하고, 색칠·자르기만 한 그림도 원자료로 보아 공개를 금한다. 1시간 지난 값은 CC BY 4.0이다. 사용자가 WeatherNext 팀에서 메일로 조건부 허가를 받았다(12-23: 공식 예보를 생산하지 않는 개인·연구팀의 연구 목적). 그래서 예보는 **비공개 버킷에만** 두고 **허락한 사람만 로그인해서** 본다(사용자). 공개 R2·로그·아티팩트에는 예보 값을 남기지 않고, 공개하는 것은 지난 예보의 점수뿐이다.
-  - **수집기(`meteogram/weathernext.py`, 명령 `weathernext`)**: `weathernext.yml`이 하루 8번 `meteogram.yml`을 실행하고, 아직 없는 사이클만 받는다(최근 30시간은 네 사이클 모두, 그 전 12일은 00/12Z). `state/verify/weathernext/{cycle}.json.gz`(지점 묶음, `source: gcs`)와 `state/meteogram/weathernext/{cycle}.bin`(0.1° 격자, 14일)을 쓴다. 검증의 `guests` 단계가 이 묶음을 먼저 쓰고, 없으면 예전처럼 Open-Meteo에서 받는다. 파일이 남→북 순서라 한반도 줄까지만 받고 끊어 71%만 받는다.
+  - **수집기(`meteogram/weathernext.py`, 명령 `weathernext`)**: Worker가 `meteogram.yml`을 실행하고(1장), 아직 없는 사이클만 받는다(최근 30시간은 네 사이클 모두, 그 전 12일은 00/12Z). `state/verify/weathernext/{cycle}.json.gz`(지점 묶음, `source: gcs`)와 `state/meteogram/weathernext/{cycle}.bin`(0.1° 격자, 14일)을 쓴다. 검증의 `guests` 단계가 이 묶음을 먼저 쓰고, 없으면 예전처럼 Open-Meteo에서 받는다. 파일이 남→북 순서라 한반도 줄까지만 받고 끊어 71%만 받는다.
   - **2 m 기온·이슬점은 0.05° 지상 관측소용(station head)** 값을 쓴다(12-23, 사용자 제안). ASOS 97곳, 12-18~22, 96h까지 8,910사례에서 기온 MAE는 0.1° 1.42, 0.1° 고도 보정 1.20, 관측소용 최근접 1.02 ℃였고 이슬점은 1.32 대 1.08이었다. 이중선형 내삽은 더 낫지 않았다. 관측소 값으로 학습해서 고도 보정은 하지 않으므로 지점 묶음의 `terrain_m`은 비워 둔다. 위경도 직접 입력도 0.05°를 쓴다: `.bin` 뒤에 0.05° 기온·이슬점 구역을 붙이고(헤더 `station_head`, 파일 약 2배) 뷰어가 가장 가까운 점을 읽는다(12-23 사용자). 바람·기압·강수는 0.1°뿐이고 지점 격자는 ECMWF 0.1° 지형·육지로 고른다(`grid_0p1`).
 - **WeatherNext 3 일기도 시험(12-23, 사용자 승인: 시험 1회)**: 등압면 멤버는 구글 us-east1 버킷 안에서 평균 낸다. `weathernext-upper`(수동 dispatch, 돈이 듦)가 Cloud Run 작업 `weathernext-upper`를 만들고 실행하며(`weathernext_cloud.py`), 작업은 공개 python 이미지에서 이 저장소의 해당 커밋을 받아 `weathernext_upper.py`를 돌린다. 결과는 서명 주소로 비공개 버킷 `state/charts/weathernext/{cycle}/f{lead}.npz`에만 올라가고, R2 키는 구글에 주지 않는다. 서비스 계정에는 `roles/run.developer`와 자기 자신에 대한 `roles/iam.serviceAccountUser`가 있다.
   - 멤버별로 먼저 계산해 평균 내는 것: 상당온위(925·850·700), 풍속(925·850·300). 나머지는 그대로 평균(29개 요소·층, 리드당 6.6 GB). 그리기(`plotter.py`)는 `theta_e_*`·`wind_speed_*`가 있으면 그 값을 쓴다.
   - 지상 요소는 무료 통계 버킷 0.1° 평균(강수는 1시간 값의 합). 지상기압은 없어서 해면기압·지상기온·ECMWF 지형으로 되돌려 계산하고, 적설은 평균장에 SR 식을 쓴 근사다.
   - 측정(2026120712, 일기도 리드 38개): 251 GB를 7분 30초에 읽고 정가 0.22달러(계산 0.11, 요청 0.03, 전송 0.08), 240시간까지면 0.16달러. 동시에 20개 작업까지만 돌았고, CPU 4개도 리드당 시간이 같아(113초) 1개로 줄였다. 결과는 리드당 약 18 MB.
   - 샘플은 `weathernext-charts`가 그리며, 아티팩트가 공개이므로 모든 대상 시각이 1시간 넘게 지난 사이클만 그린다(CC BY 4.0).
-- **WeatherNext 3 매일 일기도(12-23, 사용자)**: 00/12Z, +6~240 h. `weathernext.yml`이 가이던스 수집과 함께 `weathernext-daily`(`weathernext_daily.py`)를 부르고, 자료가 다 올라온 사이클만 한 번 평균 내서(Cloud Run) 러너가 21장씩 그린다. 다시 불려도 끝낸 리드는 건너뛰고 요금도 다시 들지 않는다.
+- **WeatherNext 3 매일 일기도(12-23, 사용자)**: 00/12Z, +6~240 h. Worker가 가이던스 수집과 함께 `weathernext-daily`(`weathernext_daily.py`)를 부르고, 자료가 다 올라온 사이클만 한 번 평균 내서(Cloud Run) 러너가 21장씩 그린다. 다시 불려도 끝낸 리드는 건너뛰고 요금도 다시 들지 않는다.
   - **월 5달러가 상한**이다(사용자). `state/charts/weathernext/usage.json`에 사이클마다 쓴 양을 적고, 넘길 수 있는 사이클은 시작하지 않는다(`charts_month` 이벤트). 예상은 월 약 3달러(무료 계산량을 거의 다 쓴다). 값은 정가로 계산한 것이라 실제 기준은 구글 청구서다.
   - **지난 상층 자료는 받지 않는다**(사용자, 요금): 초기시각 뒤 20시간이 지난 사이클은 시작하지 않고, 사이클당 유료 시작은 2번까지다.
   - 최상층 일기도는 다른 모델처럼 11~4월 300, 5~10월 200 hPa이고, 그달에 그리는 층만 받는다(`top_level`). 검증용 250 hPa 바람은 존데 시각 리드에서만 따로 받는다: 월 약 0.2달러이고, 다른 모델과 같은 고도(WMO 표준)로 1년 내내 비교하려고 그대로 둔다(12-23).

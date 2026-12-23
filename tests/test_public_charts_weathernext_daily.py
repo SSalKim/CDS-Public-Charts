@@ -58,7 +58,13 @@ class Bucket:
 
     def list(self, prefix, delimiter="/", limit=20000):
         self.asked.append(prefix)
-        return [], [] if any(part in prefix for part in self.missing) else [(prefix + "0", 1, "")]
+        depth = prefix.partition("/c/")[2].count("/")
+        names = [prefix + "0"]
+        if depth == 1:       # a member's folder: lead/level/latitude/longitude
+            names = [f"{prefix}{lead}/{level}/0/0" for lead in range(40) for level in range(13)]
+        elif depth == 3:
+            names = [prefix + "0/0"]
+        return [], [(name, 1, "") for name in names if not any(part in name for part in self.missing)]
 
 
 def paid(cloud, storage, cycle, commit, leads, emit, *, tasks):
@@ -127,7 +133,10 @@ class DailyTest(unittest.TestCase):
         self.assertEqual(self.run_daily(), 0)
         self.members.missing = ()
         self.assertEqual(self.run_daily(statistics=Bucket(["total_precipitation_1hr_mean/c/239/"])), 0)
-        self.assertEqual(self.names(), ["charts_waiting"] * 4)
+        self.members.missing = ("temperature/c/31/2/9/",)       # one object of a member in the middle: 700 hPa, +18 h
+        self.assertEqual(self.run_daily(), 0)
+        self.assertEqual(self.names(), ["charts_waiting"] * 6)
+        self.assertEqual(self.events[-1]["detail"], "temperature of member 31 is missing 1 objects")
         self.paid.assert_not_called()
         self.assertEqual(self.storage.objects, {})
 
