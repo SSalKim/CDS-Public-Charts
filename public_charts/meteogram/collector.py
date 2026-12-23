@@ -181,6 +181,7 @@ class Collector:
 
     def run(self, models):
         index = load_json(self.storage, INDEX_KEY) or {"format": 1, "models": {}}
+        self.saved = self.content(index)
         stations = load_json(self.storage, STATIONS_KEY)
         self.stations = [station for station in (stations or {}).get("stations", []) if inside(station, BOX)]
         if stations is None:
@@ -203,8 +204,9 @@ class Collector:
             self.clean_stage(index)
         finally:
             # Saved even when a pass raised, so the leads already uploaded are not lost (12-18: six
-            # runs crashed after collecting and published nothing).
-            self.save(index)
+            # runs crashed after collecting and published nothing). Not when only its time would change.
+            if self.dirty or self.garbage or self.content(r2_refusals.mark(index)) != self.saved:
+                self.save(index)
         self.summary["writes"] = self.storage.writes
         self.summary["passes"] = passes
         self.emit({"event": "meteogram_summary", **self.summary})
@@ -241,12 +243,17 @@ class Collector:
         return (self.poll_seconds is not None and last is not None and (model, cycle) not in self.backlog
                 and self.clock() - last < PUBLISH_GAP_SECONDS)
 
+    @staticmethod
+    def content(index):
+        return json.dumps({key: value for key, value in index.items() if key != "updated_at"}, sort_keys=True)
+
     def save(self, index):
         """Write the index, then delete the objects it no longer names (never the other way round,
         so a reader never follows the index to a deleted grid)."""
         index.update(format=1, updated_at=self.now.isoformat(timespec="seconds"), box=BOX, stations=STATIONS_KEY)
-        put_json(self.storage, INDEX_KEY, r2_refusals.mark(index), FRESH)
-        self.dirty = False
+        body = r2_refusals.mark(index)
+        put_json(self.storage, INDEX_KEY, body, FRESH)
+        self.saved, self.dirty = self.content(body), False
         garbage, self.garbage = self.garbage, []
         for key in garbage:
             self.delete(key)

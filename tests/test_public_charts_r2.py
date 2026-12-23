@@ -265,6 +265,22 @@ class PublisherTests(unittest.TestCase):
                          {"2026-11-19T06:00:00+00:00"}, "the original upload time is kept")
         self.assertEqual(self.events[-1]["fragments_uploaded"], 0)
 
+    def test_a_new_process_leaves_an_unchanged_index_until_its_refresh_is_due(self):
+        self.publisher.publish(manifest(*self.base))
+        self.client.puts.clear()
+        fresh = self.fresh_publisher(0.05)     # 3 minutes later; the refresh is due after 5
+        self.assertEqual(fresh.publish(manifest(*self.base)), "unchanged")
+        self.assertEqual(self.client.puts, [])
+        self.assertFalse(fresh.due())
+        self.clock.now += r2.INDEX_REFRESH_SECONDS - 180
+        self.assertTrue(fresh.due())
+        self.assertEqual(fresh.publish(fresh.latest), "published")
+
+    def test_a_new_process_publishes_a_change_at_once(self):
+        self.publisher.publish(manifest(*self.base))
+        changed = self.base + [row("gfs", "2026111906", 3, "gph500", "asia", "C")]
+        self.assertEqual(self.fresh_publisher(0.001).publish(manifest(*changed)), "published")
+
     def test_fragments_a_day_old_are_uploaded_again_before_the_lifecycle_rule_removes_them(self):
         self.publisher.publish(manifest(*self.base))
         runs = len(self.index()["runs"])

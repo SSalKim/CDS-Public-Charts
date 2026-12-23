@@ -19,6 +19,10 @@ staged field and a downloaded one always share their axes.
 Uploads merge with what is already staged (another chart process may have staged other messages of
 the same hour) and never raise: staging is best effort and the meteogram falls back to downloading.
 Switched off with ``GRIB_STAGE=off`` (both sides).
+
+A lead also reads one or two fields of earlier hours (the rain at the start of its window). Each such
+scrap used to be an upload of its own, and the lead of that hour then uploaded the same field again
+(161 of 1,619 uploads in the night of 12-22). A scrap now waits ``SCRAP_HOLD_SECONDS`` for that lead.
 """
 import io
 import json
@@ -35,6 +39,8 @@ from . import r2_keys
 BOX = (31.0, 41.0, 122.0, 134.5)
 FRESH = "no-cache"
 MAX_BYTES = 16 * 1024 * 1024
+SCRAP_FIELDS = 2             # the meteogram cannot use so few fields without downloading the rest
+SCRAP_HOLD_SECONDS = 60.0
 # Keys the meteogram or the verification reads; the charts' other fields (200/300 hPa, ptype ...) are
 # not staged. Pressure levels: 1000/925/850 (AIGFS humidity estimate), 925/850/700/500 (meteogram),
 # 850/700/500/250 (verification).
@@ -155,8 +161,9 @@ def _plain(value):
 class Recorder:
     """Chart side: keep the staged part of each decoded message; ``flush`` uploads in the background."""
 
-    def __init__(self, storage, *, emit=None):
-        self.storage = storage
+    def __init__(self, storage, *, emit=None, hold_seconds=SCRAP_HOLD_SECONDS):
+        self.storage, self.hold_seconds = storage, hold_seconds
+        self.held = {}  # upload thread only: (model, cycle, hour) -> (due, fields)
         self.emit = emit or (lambda event: print(json.dumps(event), flush=True))
         self.pending, self.lock = {}, threading.Lock()
         self.queue = queue.Queue()
@@ -185,28 +192,55 @@ class Recorder:
         for item in batches.items():
             self.queue.put(item)
         if self.thread is None or not self.thread.is_alive():
-            self.thread = threading.Thread(target=self._run, name="grib-stage", daemon=True)
-            self.thread.start()
+            self._start()
+
+    def _start(self):
+        self.thread = threading.Thread(target=self._run, name="grib-stage", daemon=True)
+        self.thread.start()
 
     def wait(self, timeout=30.0):
-        """Tests and process ends: wait until the queue is uploaded."""
+        """Tests and process ends: wait until the queue is uploaded, held scraps included."""
+        self.hold_seconds = 0
+        self.queue.put((None, None))
+        if self.thread is None or not self.thread.is_alive():
+            self._start()
         deadline = time.monotonic() + timeout
         while self.queue.unfinished_tasks and time.monotonic() < deadline:
             time.sleep(0.05)
 
     def _run(self):
         while True:
+            due = min((at for at, _ in self.held.values()), default=None)
             try:
-                (model, cycle, hour), fields = self.queue.get(timeout=30)
+                key, fields = self.queue.get(timeout=30 if due is None else max(0, due - time.monotonic()))
             except queue.Empty:
-                return
+                if due is None:
+                    return
+                self._release()
+                continue
             try:
-                self.upload(model, cycle, hour, fields)
-            except Exception as error:  # best effort: the meteogram downloads what is missing
-                self.emit({"event": "grib_stage_failed", "model": model, "cycle": cycle, "hour": hour,
-                           "error": type(error).__name__})
+                if key is None:  # wait()
+                    self._release(everything=True)
+                elif len(fields) <= SCRAP_FIELDS and self.hold_seconds and key not in self.held:
+                    self.held[key] = (time.monotonic() + self.hold_seconds, fields)
+                else:
+                    self._upload(key, {**self.held.pop(key, (None, {}))[1], **fields})
             finally:
                 self.queue.task_done()
+
+    def _release(self, everything=False):
+        """Upload the scraps whose lead did not come in time; one that did leaves nothing to add."""
+        now = time.monotonic()
+        for key in [key for key, (due, _) in self.held.items() if everything or due <= now]:
+            self._upload(key, self.held.pop(key)[1])
+
+    def _upload(self, key, fields):
+        model, cycle, hour = key
+        try:
+            self.upload(model, cycle, hour, fields)
+        except Exception as error:  # best effort: the meteogram downloads what is missing
+            self.emit({"event": "grib_stage_failed", "model": model, "cycle": cycle, "hour": hour,
+                       "error": type(error).__name__})
 
     def upload(self, model, cycle, hour, fields):
         key = object_key(model, cycle, hour)

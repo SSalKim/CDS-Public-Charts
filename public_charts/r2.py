@@ -551,6 +551,12 @@ class R2Publisher:
         if index.get("schema") != SCHEMA or not isinstance(index.get("runs"), dict):
             return
         self.published = _index_content(index)
+        # A new process goes on with the index's own clock: an unchanged index written minutes ago is not
+        # written again until its refresh is due.
+        written = _parse_time(index.get("generated_at"))
+        age = (self.wall() - written).total_seconds() if written is not None else -1
+        if 0 <= age < self.refresh_seconds:
+            self.last_write = self.clock() - age
         for run, item in index["runs"].items():
             if not isinstance(item, dict) or not RUN_PATTERN.fullmatch(run):
                 continue
@@ -576,7 +582,7 @@ class R2Publisher:
         revisions = {run: revision(fragment) for run, fragment in fragments.items()}
         counts = {run: len(fragment["charts"]) for run, fragment in fragments.items()}
         content = _index_content(build_index(models, revisions, counts, None))
-        # A fresh process always writes once, then only on change or the periodic clock refresh.
+        # Only on change or the periodic clock refresh (load() starts that clock at the index's own time).
         if (content == self.published and self.last_write is not None
                 and now - self.last_write < self.refresh_seconds):
             self.dirty = False
