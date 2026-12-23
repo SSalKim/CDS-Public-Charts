@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime,timezone
 import json
 import struct
+import threading
 import time
 
 import requests
@@ -48,30 +49,75 @@ def image_header_valid(header):
 # dmdw first (12-23): it answers in about 0.15 s and says 404 at once for a missing chart, while
 # data.kma.go.kr is slow on charts nobody has fetched and blocks clients that ask too much. The gate
 # asked data.kma.go.kr first for every waiting chart once a minute; now data.kma.go.kr is asked only
-# when dmdw gives no answer either way (a 404 from dmdw means "not out yet").
+# when dmdw gives no answer either way (a 404 from dmdw means "not out yet"). On 12-23 00Z every dmdw
+# question of one run timed out for 28 minutes, and data.kma.go.kr had only 3 s to answer: UKMO charts
+# KMA had out at 06:02 UTC were shown at 06:26. data.kma.go.kr now gets 10 s, one request at a time.
 GATE_BASES=("https://dmdw.kma.go.kr/map/data/CHT","https://data.kma.go.kr/CHT")
+MIRROR_TIMEOUT=(2,3)
+DATA_TIMEOUT=(3,10)
 
 
-def probe_kma(key,*,session=requests):
+class DataGate:
+    """data.kma.go.kr: one request at a time, and after N failures in a row none for 2**N minutes
+    (at most 30), so a slow or blocking server is not asked harder."""
+
+    def __init__(self, *, clock=time.monotonic):
+        self.lock = threading.Lock()
+        self.clock, self.failures, self.until = clock, 0, 0.
+
+    def __call__(self, request):
+        with self.lock:
+            if self.clock() < self.until:
+                return "failed", "backoff"
+            outcome, value = request()
+            if outcome == "failed":
+                self.failures += 1
+                self.until = self.clock() + min(30, 2 ** self.failures) * 60
+            else:
+                self.failures, self.until = 0, 0.
+            return outcome, value
+
+
+# Shared by the chart gate and the timetable (release_status), so data.kma.go.kr sees one request at a time.
+DATA_GATE=DataGate()
+
+
+def _ask(url,session,timeout):
+    """("ok", time seen) | ("missing", None) | ("failed", reason)."""
+    try:
+        with session.get(url,headers={"Range":"bytes=0-63","User-Agent":"CDS-KMA-release-gate/1.0"},
+                         stream=True,timeout=timeout,allow_redirects=False) as response:
+            if response.status_code in (200,206):
+                if image_header_valid(response.raw.read(64)):
+                    return "ok",datetime.now(timezone.utc).isoformat()
+                return "missing",None
+            if response.status_code in (404,410):
+                return "missing",None
+            return "failed",f"http{response.status_code}"
+    except Exception as error:   # a read timeout inside raw.read is a urllib3 error, not a requests one
+        return "failed",type(error).__name__
+
+
+def probe_kma(key,*,session=requests,data_gate=None,cancelled=lambda:False):
     cycle=key[1]
     folder,filename=kma_image(key)
-    for base in GATE_BASES:
-        url=f"{base}/{folder}/{cycle[:6]}/{cycle[6:8]}/{filename}"
-        try:
-            with session.get(url,headers={"Range":"bytes=0-63","User-Agent":"CDS-KMA-release-gate/1.0"},
-                             stream=True,timeout=(2,3),allow_redirects=False) as response:
-                if response.status_code in (200,206) and image_header_valid(response.raw.read(64)):
-                    return datetime.now(timezone.utc).isoformat()
-                if response.status_code in (404,410) or response.status_code in (200,206):
-                    return None
-        except requests.RequestException:
-            continue
-    return None
+    mirror,data=(f"{base}/{folder}/{cycle[:6]}/{cycle[6:8]}/{filename}" for base in GATE_BASES)
+    outcome,value=_ask(mirror,session,MIRROR_TIMEOUT)
+    if outcome=="failed":
+        failure=value
+        # A closing run skips the question ("missing": no answer is recorded against the server).
+        outcome,value=(data_gate or DATA_GATE)(
+            lambda:("missing",None) if cancelled() else _ask(data,session,DATA_TIMEOUT))
+        if outcome!="missing" and value!="backoff":
+            print(json.dumps({"event":"kma_gate_fallback","model":key[0],"cycle":cycle,"hour":key[2],
+                              "dmdw":failure,"data":"ok" if outcome=="ok" else value}),flush=True)
+    return value if outcome=="ok" else None
 
 
 class KmaReleaseGate:
-    def __init__(self,*,probe=probe_kma,clock=time.monotonic):
-        self.probe,self.clock=probe,clock
+    def __init__(self,*,probe=None,clock=time.monotonic):
+        self.probe=probe or (lambda key:probe_kma(key,cancelled=lambda:self.closed))
+        self.clock=clock
         self.pool=ThreadPoolExecutor(max_workers=2,thread_name_prefix="kma-release-gate")
         self.pending={};self.due={};self.confirmed={}
         self.closed=False

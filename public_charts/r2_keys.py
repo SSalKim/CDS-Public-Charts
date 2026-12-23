@@ -75,8 +75,21 @@ MANIFEST_INDEX = "manifest/index.json"
 MANIFEST_RUN = Kind("manifest/runs/{model}/{cycle}.{rev}.json", model=MODEL, cycle=CYCLE, rev=Field(r"[a-f0-9]{16}"))
 CHART_IMAGE = Kind("charts/{model}/{cycle}/{name}", model=MODEL, cycle=CYCLE, name=Field(r"[a-z0-9_]+\.webp"))
 STATE = Kind("state/{name}.gz", name=Field(r"state\.json|manifest\.json"))
-# Forecasts that may not be public before their time (verify/openmeteo.py). Private bucket only.
+# Forecasts that may not be public before their time (verify/openmeteo.py, meteogram/weathernext.py).
+# Private bucket only: the station pack, the upper-air box, and the Korea-box grid in the format of METEOGRAM_GRID.
 STATE_GUEST_FORECAST = Kind("state/verify/{model}/{cycle}.json.gz", model=MODEL, cycle=CYCLE)
+STATE_GUEST_UPPER = Kind("state/verify/upper/{model}/{cycle}.bin.gz", model=MODEL, cycle=CYCLE)    # as VERIFY_UPPER
+STATE_GUEST_GRID = Kind("state/meteogram/{model}/{cycle}.bin", model=MODEL, cycle=CYCLE)
+# The ensemble-mean fields its charts are drawn from (weathernext_upper.py), private for the same reason.
+STATE_CHART_FIELDS = Kind("state/charts/{model}/{cycle}/f{lead}.npz", model=MODEL, cycle=CYCLE, lead=LEAD)
+# Why a task of the averages failed: its error type and message, read once by weathernext_cloud.py.
+STATE_CHART_ERROR = Kind("state/charts/{model}/{cycle}/error{task}.txt", model=MODEL, cycle=CYCLE, task=Field(r"\d{2}"))
+# The charts themselves, what is drawn, and what the month's averages have cost (weathernext_daily.py).
+# cloudflare/private.js serves the charts and their index to people who signed in.
+STATE_CHART_IMAGE = Kind("state/charts/{model}/{cycle}/{name}.webp", model=MODEL, cycle=CYCLE,
+                         name=Field(r"\d{3}_[a-z0-9]+_(?:asia|hkor)"))
+STATE_CHART_INDEX = Kind("state/charts/{model}/index.json", model=MODEL)
+STATE_CHART_USAGE = Kind("state/charts/{model}/usage.json", model=MODEL)
 
 # Small status files the viewer and the Worker poll.
 STATUS_RELEASES = "status/releases.json"

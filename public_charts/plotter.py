@@ -492,7 +492,15 @@ def relative_vorticity(arrays, level=500):
                            crs=CRS.from_epsg(4326)).to("1/s").m * 1e5
 
 
+def wind_speed(arrays, level):
+    """m/s; an ensemble mean brings its members' mean speed, which the mean wind vector understates."""
+    own = arrays.get(f"wind_speed_{level}")
+    return np.hypot(arrays[f"wind_u_{level}"], arrays[f"wind_v_{level}"]) if own is None else own
+
+
 def equivalent_potential_temperature(arrays, level):
+    if f"theta_e_{level}" in arrays:
+        return arrays[f"theta_e_{level}"]   # an ensemble mean of the members' own values
     q = np.maximum(arrays[f"specific_humidity_{level}"], 1e-9) * units("kg/kg")
     temp = arrays[f"temperature_{level}"] * units.kelvin
     dewpoint = mpcalc.dewpoint_from_specific_humidity(level * units.hPa, q)
@@ -1546,7 +1554,7 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
                 footer=f"Snow > {SNOW_THRESHOLD:g} {'cm' if product.endswith('snowdepth') else 'kg/m2'}"
         elif product.startswith("wnd"):
             level=int(product[-3:])
-            speed=np.hypot(arrays[f"wind_u_{level}"],arrays[f"wind_v_{level}"])*units("m/s").to("knots").m
+            speed=wind_speed(arrays, level)*units("m/s").to("knots").m
             levels,colors=stream_shading(level)
             filled(speed,levels,colors,colors[-1],visible)
             isotachs=stream_isotach_levels(domain,level)
@@ -1729,7 +1737,7 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
                 numeric_extrema(vort, "vorticity",valid_mask=vort_valid)
                 title = "500hPa GPH(m), Temp(C), Relative Vorticity(E-5/s)"
             else:
-                speed = np.hypot(arrays[f"wind_u_{level}"], arrays[f"wind_v_{level}"]) * units("m/s").to("knots").m
+                speed = wind_speed(arrays, level) * units("m/s").to("knots").m
                 colors = list(ISOTACH_COLORS)
                 if korea:
                     colors[0] = "#7ef3f3"

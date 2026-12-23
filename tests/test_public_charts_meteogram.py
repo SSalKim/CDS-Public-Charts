@@ -426,7 +426,7 @@ class CollectorTest(unittest.TestCase):
         writes = self.storage.writes
         self.run_once(360)
         # Complete cycles are skipped; only the index (and the still-open older cycle, none here) is written.
-        self.assertEqual(self.storage.writes - writes, 1)
+        self.assertEqual(self.storage.writes, writes)  # nothing new: not even the index
 
     def test_leads_filled_before_their_upper_file_are_completed_later(self):
         # 12-21: GFS sflux came before pgrb2, so some leads kept no upper-air values for good.
@@ -534,7 +534,7 @@ class CollectorTest(unittest.TestCase):
 
         writes = self.storage.writes
         self.run_once(360)
-        self.assertEqual(self.storage.writes - writes, 1)
+        self.assertEqual(self.storage.writes, writes)  # nothing new: not even the index
 
     def test_a_slow_model_gets_time_slices_so_the_others_still_run(self):
         ticks = [0.0]
@@ -633,7 +633,7 @@ class CollectorTest(unittest.TestCase):
         # Once swapped, nothing more is fetched for the cycle.
         writes = self.storage.writes
         _, sources = self.run_ecmwf(360, fine_until=360)
-        self.assertEqual(self.storage.writes - writes, 1)
+        self.assertEqual(self.storage.writes, writes)  # nothing new: not even the index
 
     def test_retention_also_drops_a_pending_upgrade(self):
         self.run_ecmwf(360)
@@ -725,6 +725,15 @@ class CollectorTest(unittest.TestCase):
         self.assertEqual(index["models"]["gfs"]["cycles"]["2026121300"]["last_lead"], 30)
         self.assertIn("2026121300", index["models"]["aifs"]["cycles"])
         self.assertLess(order.index(("put", collector.INDEX_KEY)), order.index(("delete", old)))
+
+    def test_a_run_that_adds_nothing_leaves_the_index_alone(self):
+        self.run_once(9)
+        put, keys = self.storage.put, []
+        self.storage.put = lambda key, *a, **k: (keys.append(key), put(key, *a, **k))[1]
+        self.run_once(9)
+        self.assertEqual(keys, [])
+        self.run_once(12)
+        self.assertIn(collector.INDEX_KEY, keys)
 
     def test_deadline_stops_before_fetching(self):
         index, job, _ = self.run_once(360, deadline=0, clock=lambda: 1)

@@ -330,8 +330,9 @@ def run(args, store=None):
         use_r2_account()
     minutes = getattr(args, "time_budget_minutes", 0)
     cap = max(len(policy.hours(model))*policy.RETENTION[model] for model in args.models) if minutes else args.max_leads
-    public_before = (state if local else store.read_json("manifest.json", {}))
-    published = {policy.row_key(row) for row in public_before.get("charts", [])}
+    # What the page already shows: every stored row (state.json). An image a dead run had stored but still held
+    # back is released by this run's first snapshot, so it counts too.
+    published = set(rows) if not local else {policy.row_key(row) for row in state.get("charts", [])}
     queue = LeadQueue(plan, fresh, cap, args.force, published=published)
     counts = queue.counts
     for model in args.models:
@@ -363,10 +364,10 @@ def run(args, store=None):
     gate_waiting = ScheduleHistory.gate_waiting(rows.values()) if not local else set()
     last_publication = 0.
     publication_interval = getattr(args, "publish_interval_seconds", 20)
-    # Private Drive state and the Drive manifest copy are rewritten at most this often during a
-    # run; the final snapshot always writes both before cleanup can run.
+    # Private state is rewritten at most this often during a run. The final snapshot writes it and the private
+    # manifest copy, which only the cleanup after it reads.
     state_interval = getattr(args, "state_interval_seconds", 180)
-    last_drive_write, state_dirty, drive_manifest, written_manifest = None, False, None, None
+    last_drive_write, state_dirty, written_manifest = None, False, None
     remote = None
     source_monitor = None
     from public_charts.kma_gate import KmaReleaseGate
@@ -428,7 +429,7 @@ def run(args, store=None):
                              "pending_delete_after": state.get("pending_delete_after", {})})
 
     def snapshot(final=False):
-        nonlocal last_publication, publication_dirty, last_drive_write, state_dirty, drive_manifest, order_recheck, written_manifest
+        nonlocal last_publication, publication_dirty, last_drive_write, state_dirty, order_recheck, written_manifest
         state_dirty = state_dirty or publication_dirty
         drive_due = final or last_drive_write is None or time.monotonic() - last_drive_write >= state_interval
         drive_failed = False
@@ -456,16 +457,8 @@ def run(args, store=None):
         previous = written_manifest if written_manifest is not None else read_json(args.manifest, {})
         if previous.get("charts") == manifest["charts"] and previous.get("models") == manifest["models"]:
             manifest = previous
-        if drive_due and not drive_failed and (final or manifest != drive_manifest):
-            try:
-                store.write_json("manifest.json", manifest)
-                drive_manifest = manifest
-            except ChartDriveError as error:
-                if final or not error.transient:
-                    raise
-                drive_failed = True
-                print(json.dumps({"event": "drive_manifest_deferred", "reason": error.reason,
-                                  "http_status": error.http_status}), flush=True)
+        if final:
+            store.write_json("manifest.json", manifest)
         if drive_due and not drive_failed:
             last_drive_write = time.monotonic()
         payload = manifest_bytes(manifest)

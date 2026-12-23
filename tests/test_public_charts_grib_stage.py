@@ -1,4 +1,5 @@
 import tempfile
+import time
 import unittest
 from datetime import datetime, timezone
 from unittest import mock
@@ -64,6 +65,38 @@ class StageTest(unittest.TestCase):
             self.assertIsNone(reader.lookup(GFS, (10, 99), "2026122100", 9, "temperature_850"))
             self.assertEqual((reader.hits, reader.misses), (1, 2))
             self.assertEqual([event["event"] for event in events], ["grib_stage_put", "grib_stage_put"])
+
+    def test_a_scrap_waits_for_the_lead_of_its_hour(self):
+        class Counting(collector.LocalStorage):
+            puts = 0
+
+            def put(self, *args, **kwargs):
+                Counting.puts += 1
+                return super().put(*args, **kwargs)
+
+        with tempfile.TemporaryDirectory() as root:
+            storage = Counting(root)
+            key = grib_stage.object_key("gfs", "2026122100", 6)
+            other = grib_stage.Recorder(storage, emit=lambda event: None, hold_seconds=0.4)
+            own = grib_stage.Recorder(storage, emit=lambda event: None)
+            other.add(GFS, (1, 9), "2026122100", 6, "precipitation", field())
+            other.flush()
+            time.sleep(0.1)
+            self.assertIsNone(storage.get(key), "a scrap is not uploaded at once")
+            for n, name in enumerate(("precipitation", "temperature_2m", "pressure_msl")):
+                own.add(GFS, (10 * n + 1, 10 * n + 9), "2026122100", 6, name, field())
+            own.flush()
+            deadline = time.monotonic() + 5
+            while other.queue.unfinished_tasks or own.queue.unfinished_tasks or other.held:
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.02)
+            self.assertEqual((Counting.puts, len(grib_stage.decode(storage.get(key)))), (1, 3))
+            # Nobody draws +12 h here: its scrap goes up on its own once the wait is over.
+            other.add(GFS, (1, 9), "2026122100", 12, "precipitation", field())
+            other.flush()
+            while storage.get(grib_stage.object_key("gfs", "2026122100", 12)) is None:
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.02)
 
     def test_icon_and_ukmo_regions_round_trip(self):
         from public_charts import icon, ukmo

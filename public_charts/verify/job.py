@@ -26,6 +26,7 @@ daily_key = r2_keys.VERIFY_DAILY   # (day)
 forecast_key = r2_keys.VERIFY_FORECAST   # (day)
 upper_key = r2_keys.VERIFY_UPPER   # (model, cycle, rev)
 guest_key = r2_keys.STATE_GUEST_FORECAST   # (model, cycle); private bucket
+guest_upper_key = r2_keys.STATE_GUEST_UPPER   # the same, written by weathernext_daily.py
 KEEP_UPPER_DAYS = 14
 UPPER_LOOKBACK_HOURS = 36
 OBS_RECENT_DAYS = 2
@@ -39,6 +40,8 @@ METEOGRAM_UPPER = ("ecmwf", "gfs", "aifs", "aigfs", "cmc", "icon", "ukmo", "kim"
 FALLBACK_HOURS = 24
 FALLBACK_HOURS_BY_MODEL = {"icon": 14, "cmc": 18}
 UPPER_RESERVE_S = 360
+GUEST_SOURCE = "gcs"                 # meteogram/weathernext.py
+GUEST_FIRST = timedelta(hours=6)     # no run is there earlier
 FRESH = "no-cache"
 IMMUTABLE = mg.IMMUTABLE
 
@@ -107,7 +110,8 @@ class Verifier:
         self.upper_factory = upper_factory or self.http_upper
         self.max_dz = max_dz
         self.summary = {"upper_leads": 0, "obs_days": [], "scored": [], "errors": []}
-        self.unreachable = False  # KMA APIHUB does not answer this runner (fetch_obs)
+        self.unreachable = False  # no hour of a day came back, so the other KMA calls are skipped (fetch_obs)
+        self.no_answer = False    # ... because no request got an HTTP answer; another runner may get through
         self._json_cache = {}
 
     def expired(self):
@@ -170,9 +174,29 @@ class Verifier:
         self.emit({"event": "verify_failed", **record})
 
     # --- guests ------------------------------------------------------------------------------
+    def adopt_guests(self, index):
+        """Note the runs meteogram/weathernext.py stored from Google's own bucket since (12-23, user). They replace
+        an Open-Meteo pack of the same run; the days they belong to are scored again anyway."""
+        if self.private is None:
+            return
+        known = index.setdefault("guests", {}).setdefault(openmeteo.MODEL, {})
+        today = self.now.replace(hour=0, minute=0, second=0, microsecond=0)
+        for back in range(SCORE_DAYS + 1):
+            for hour in openmeteo.CYCLES:
+                cycle = (today - timedelta(days=back)).strftime("%Y%m%d") + hour
+                if (known.get(cycle) or {}).get("source") == GUEST_SOURCE or self.now < datetime.strptime(
+                        cycle, "%Y%m%d%H").replace(tzinfo=timezone.utc) + GUEST_FIRST:
+                    continue
+                pack = get_gz(self.private, guest_key(openmeteo.MODEL, cycle))
+                if pack and pack.get("source") == GUEST_SOURCE:
+                    known[cycle] = {"stations": len(pack["stations"]), "source": GUEST_SOURCE,
+                                    "fetched_at": self.now.isoformat(timespec="seconds")}
+
     def fetch_guests(self, index):
-        """WeatherNext 3's newest 00/12 UTC run, once. ``index["guests"]`` lists the stored cycles, no values.
+        """WeatherNext 3's newest 00/12 UTC run from Open-Meteo, once, unless Google's own bucket gave it earlier
+        (``adopt_guests``). ``index["guests"]`` lists the stored cycles, no values.
         A dry run reads whichever run is the newest, to check the API and the private bucket."""
+        self.adopt_guests(index)
         if self.session is None:
             return
         start, available = openmeteo.latest_run(self.session)
@@ -207,6 +231,18 @@ class Verifier:
                         continue
                     if pack:
                         packs[model, day + hour] = pack
+        return packs
+
+    def guest_uppers(self, day):
+        """{(guest, cycle): UpperPack} of the runs whose charts were drawn (00/12 UTC since 12-23)."""
+        packs = {}
+        for model in scores.GUESTS if self.private is not None else ():
+            for hour in scores.CYCLES:
+                try:
+                    if blob := self.private.get(guest_upper_key(model, day + hour)):
+                        packs[model, day + hour] = upper.UpperPack.decode(blob)
+                except Exception as error:
+                    self.failed("guests", error, day=day)
         return packs
 
     # --- upper-air packs ---------------------------------------------------------------------
@@ -336,6 +372,7 @@ class Verifier:
                         # Nothing came back at all: the host is unreachable from here, so the sonde and daily
                         # statistics calls and older days would only repeat the timeouts. The next run tries again.
                         self.unreachable = True
+                        self.no_answer = bool(value.get("no_answer"))
                         self.emit({"event": "verify_obs_unreachable", "day": day})
                         return
                 if kind == "asos" and not count:
@@ -463,7 +500,8 @@ class Verifier:
                 guests = self.guest_packs(index, day) if packs else {}
                 scores.surface_scores(sums, {**packs, **guests}, stations,
                                       obs.asos_lookup(self.obs_files(index, "asos", obs_days)), max_dz=self.max_dz, now=self.now)
-                scores.upper_scores(sums, uppers, obs.sonde_lookup(self.obs_files(index, "sonde", obs_days)), positions)
+                scores.upper_scores(sums, {**uppers, **(self.guest_uppers(day) if uppers else {})},
+                                    obs.sonde_lookup(self.obs_files(index, "sonde", obs_days)), positions, now=self.now)
             except Exception as error:
                 self.failed("score", error, day=day)
                 continue
@@ -502,7 +540,7 @@ class Verifier:
             days.append({**scores.summarize_day(record, groups), "models": record.get("models", []),
                          "final": index["daily"][day].get("final", False),
                          "missing": sorted(set(groups["surface"]) - set(present["surface"]))})
-            with_guests = {guest: scores.summarize_day(sums, {"surface": [*groups["surface"], guest], "upper": []})
+            with_guests = {guest: scores.summarize_day(sums, {group: [*models, guest] for group, models in groups.items()})
                            for guest, sums in record.get("guests", {}).items()}
             if with_guests:
                 days[-1]["guests"] = {guest: {name: found[name] for name in ("sums", "contingency", "ranked")}

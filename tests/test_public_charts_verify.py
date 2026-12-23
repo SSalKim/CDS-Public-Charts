@@ -107,6 +107,7 @@ class AsosTest(unittest.TestCase):
         self.assertEqual(Session.calls, obs.ATTEMPTS + obs.ASOS_GIVE_UP_AFTER * obs.ATTEMPTS)
         self.assertEqual(record["failed_hours"], list(range(24)))
         self.assertEqual(record["hours"], {})
+        self.assertTrue(record["no_answer"])
         self.assertIn("verify_obs_gave_up", [event["event"] for event in events])
         self.assertNotIn("SECRET", json.dumps(events))
 
@@ -577,8 +578,46 @@ class ObsOutageTest(unittest.TestCase):
             _, before, _ = self.run_obs(storage, {0: 1.0}, [])
             verifier, after, stats = self.run_obs(storage, {}, range(24))
             self.assertTrue(verifier.unreachable)
+            self.assertFalse(verifier.no_answer)
             self.assertEqual((after, verifier.summary["errors"]), (before, []))
             stats.assert_not_called()
+
+
+class RetryTest(unittest.TestCase):
+    """12-23, user: a run that KMA did not answer is followed by a new runner within minutes."""
+
+    def answers(self, *statuses):
+        """An APIHUB that gives these answers in turn, the last one for ever (None: a connect timeout)."""
+        import requests
+        queue = list(statuses)
+
+        def get(url, params, timeout):
+            status = queue.pop(0) if len(queue) > 1 else queue[0]
+            if status is None:
+                raise requests.ConnectTimeout("no route")
+            return mock.Mock(status_code=status, content=b"")
+        return mock.Mock(get=get)
+
+    def test_only_a_host_that_never_answers_asks_for_a_new_runner(self):
+        for statuses, no_answer in (((None,), True), ((403,), False), ((503,), False),
+                                    ((None,) * 6 + (403,), False)):
+            with self.subTest(statuses), tempfile.TemporaryDirectory() as root, mock.patch.object(obs.time, "sleep"):
+                record = obs.asos_day(self.answers(*statuses), "k", "20261222", sleep=lambda _: None)
+                self.assertEqual((record["hours"], record.get("no_answer", False)), ({}, no_answer))
+
+    def test_the_command_tells_the_workflow(self):
+        import public_charts_verify as command
+        for no_answer, arguments, expected in ((True, [], "no_answer=true\n"), (False, [], ""), (True, ["--dry-run"], "")):
+            with self.subTest(no_answer=no_answer, arguments=arguments), tempfile.TemporaryDirectory() as root:
+                output = Path(root) / "output"
+                output.touch()
+                verifier = mock.Mock(unreachable=True, no_answer=no_answer,
+                                     summary={"errors": [], "upper_leads": 0, "obs_days": [], "scored": []})
+                with mock.patch.dict("os.environ", {"GITHUB_OUTPUT": str(output), "PUBLIC_CHARTS_R2_ACCESS_KEY_ID": ""}), \
+                        mock.patch.object(command.job, "Verifier", return_value=verifier), \
+                        mock.patch.object(command.r2, "client_from_env", return_value=None), mock.patch("builtins.print"):
+                    self.assertEqual(command.main(["run", "--steps", "obs", "--out", root, *arguments]), 0)
+                self.assertEqual(output.read_text(encoding="utf-8"), expected)
 
 
 class JobTest(unittest.TestCase):
@@ -863,6 +902,19 @@ class GuestTest(unittest.TestCase):
         self.assertEqual(set(index["guests"]["weathernext"]["2026122200"]), {"stations", "fetched_at"})
         self.assertEqual({key for event in self.events for key in event}, {"event", "model", "cycle", "stations", "leads", "stored"})
 
+    def test_a_run_from_googles_bucket_replaces_open_meteo(self):
+        now = self.START + timedelta(hours=10)
+        index = {}
+        self.verifier(FakeOpenMeteo(self.START), now).fetch_guests(index)
+        self.assertNotIn("source", index["guests"]["weathernext"]["2026122200"])
+        for cycle in ("2026122200", "2026121912"):  # the second one Open-Meteo no longer has
+            job.put_gz(self.private, job.guest_key("weathernext", cycle), {"source": "gcs", "stations": {"47108": {}}, "leads": [6]})
+        session = FakeOpenMeteo(self.START)
+        self.verifier(session, now + timedelta(hours=1)).fetch_guests(index)
+        self.assertEqual({cycle: entry["source"] for cycle, entry in index["guests"]["weathernext"].items()},
+                         {"2026122200": "gcs", "2026121912": "gcs"})
+        self.assertEqual(len(session.calls), 1)  # the run is known, so Open-Meteo is not asked for it
+
     def test_06_and_18_utc_runs_are_left_alone(self):
         index = {}
         start = self.START + timedelta(hours=6)
@@ -932,6 +984,30 @@ class GuestTest(unittest.TestCase):
             return max(map(int, record["guests"]["weathernext"]["paired_sums"]["00"]["weathernext"]["mslp"]))
         self.assertEqual(last(self.START + timedelta(hours=24, minutes=59)), 18)
         self.assertEqual(last(self.START + timedelta(hours=25)), 24)
+
+    def test_a_guests_upper_air_is_compared_where_it_exists(self):
+        lat, lon = [35.0, 38.0], [125.0, 130.0]
+        def upper_pack(model, t850):
+            made = upper.UpperPack(model, "2026122200", lat, lon, [12, 24])
+            for lead in made.leads:
+                made.set_lead(lead, {name: np.full((2, 2), t850 if name == "t850" else 5.0) for name in upper.FIELD_NAMES})
+            return made
+        packs = {(model, "2026122200"): upper_pack(model, 1.0) for model in scores.MODEL_MAX_LEAD}
+        sondes = {(self.START + timedelta(hours=lead), 138): {"850": {"t": 0.0, "lat": 36.0, "lon": 127.0}} for lead in (12, 24)}
+        def scored(extra, now):
+            sums = scores.Sums()
+            scores.upper_scores(sums, {**packs, **extra}, sondes, {}, now=now)
+            return scores.daily_record("20261222", sums, sorted(scores.MODEL_MAX_LEAD), generated_at="x")
+        self.verifier(None, self.START)
+        self.private.put(job.guest_upper_key("weathernext", "2026122200"), upper_pack("weathernext", 0.5).encode(),
+                         cache_control="private, no-store", content_type="application/gzip")
+        guests = self.verifier(None, self.START).guest_uppers("20261222")
+        self.assertEqual(list(guests), [("weathernext", "2026122200")])
+        alone, together = scored({}, self.START), scored(guests, self.START + timedelta(hours=24, minutes=30))
+        self.assertEqual(alone["paired_sums"], together["paired_sums"])
+        cells = together["guests"]["weathernext"]["paired_sums"]["00"]
+        self.assertEqual({lead: cell[:2] for lead, cell in cells["weathernext"]["t850"].items()}, {"12": [1, 0.5]})    # +24 h is too fresh
+        self.assertEqual(cells["gfs"]["t850"]["12"][:2], [1, 1.0])
 
     def test_the_summary_keeps_the_guest_apart(self):
         day, now = "20261222", self.START + timedelta(days=12)

@@ -45,7 +45,9 @@ class CatalogTests(unittest.TestCase):
 
 class SourceTests(unittest.TestCase):
     def test_a_lead_follows_the_ingest_list_and_never_asks_apihub(self):
-        with mock.patch.object(monitor, "probe_sources", side_effect=AssertionError("No direct probe")):
+        # Before the open data's 0.1 deg files are out, whatever the date on which the test runs.
+        with mock.patch.object(monitor, "probe_sources", side_effect=AssertionError("No direct probe")), \
+                mock.patch.object(apihub_ecmwf, "age", return_value=apihub_ecmwf.FINE_AFTER / 2):
             for announced, available in ((True, True), (False, False), (None, False)):
                 with mock.patch.object(monitor, "_announced", return_value=announced):
                     self.assertEqual(monitor.probe_source(target(48))["available"], available)

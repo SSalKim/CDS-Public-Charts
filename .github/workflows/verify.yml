@@ -1,5 +1,5 @@
 name: Model verification
-run-name: Verify ${{ inputs.command || 'run (scheduled)' }}${{ inputs.dry_run && ' (dry run)' || '' }}
+run-name: Verify ${{ inputs.command || 'run (scheduled)' }}${{ inputs.dry_run && ' (dry run)' || '' }}${{ inputs.retry > 0 && format(' (retry {0})', inputs.retry) || '' }}
 # Four runs a day (user 12-18: start collecting after the first dry run). Upper-air sources (ICON,
 # CMC) are deleted within about a day, so every 00/12 UTC cycle gets at least two runs in 36 h.
 # A scheduled run is a real run (dry_run false) with the default steps and models.
@@ -38,8 +38,15 @@ on:
         description: Time budget (minutes)
         type: string
         default: '25'
+      retry:
+        description: Set by the workflow itself when it asks KMA again from a new runner (which retry this is)
+        type: choice
+        options: ['0', '1', '2', '3']
+        default: '0'
 permissions:
   contents: read
+  # The last step starts the next try on a new runner.
+  actions: write
 concurrency:
   # One writer of verify/index.json at a time.
   group: cds-verify
@@ -102,6 +109,7 @@ jobs:
             python -m pip install -r requirements-public-charts.txt
           fi
       - name: Run
+        id: run
         shell: bash
         env:
           PUBLIC_CHARTS_R2_ACCOUNT_ID: ${{ secrets.PUBLIC_CHARTS_R2_ACCOUNT_ID }}
@@ -137,3 +145,24 @@ jobs:
           path: ${{ runner.temp }}/verify-out
           if-no-files-found: ignore
           retention-days: 3
+      # 12-22/23: in 6 of 25 runs every APIHUB connection timed out while runs before and after got
+      # through (user 12-23: do not wait an hour). A new runner has another address. At most three
+      # retries, 2, 5 and 10 min apart, so they end before the next hourly run; no HTTP answer at all is
+      # the only reason (a spent quota or a server error waits for the next hourly run).
+      - name: Ask KMA again from a new runner
+        if: ${{ !cancelled() && steps.run.outputs.no_answer == 'true' }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RETRY: ${{ inputs.retry || '0' }}
+        run: |
+          set -euo pipefail
+          waits=(120 300 600)
+          if (( RETRY >= ${#waits[@]} )); then
+            echo "::warning::KMA APIHUB still does not answer after $RETRY retries; the next hourly run asks again"
+            exit 0
+          fi
+          sleep "${waits[RETRY]}"
+          gh workflow run verify.yml --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME" \
+            -f command=obs -f dry_run=false -f retry="$(( RETRY + 1 ))" ||
+            echo "::warning::Could not start the retry; the next hourly run asks again"

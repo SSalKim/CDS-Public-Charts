@@ -1,0 +1,179 @@
+import json
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+import numpy as np
+
+from public_charts import r2_keys, weathernext_charts, weathernext_cloud, weathernext_daily as daily, weathernext_upper
+from public_charts.meteogram import weathernext
+from public_charts.verify import upper
+
+NOW = datetime(2026, 12, 23, 20, tzinfo=timezone.utc)
+NAMES = ("temperature_850", "temperature_700", "specific_humidity_700", "geopotential_500", "wind_u_850", "wind_v_850",
+         "wind_u_250", "wind_v_250")
+FIELDS = weathernext_upper.pack({name: np.full((21, 29), {"t": 260., "s": .001, "g": 54000., "w": 10.}[name[0]]) for name in NAMES},
+                                np.arange(31, 41.1, .5), np.arange(121, 135.1, .5), {"lead": 6})
+INDEX, USAGE = r2_keys.STATE_CHART_INDEX("weathernext"), r2_keys.STATE_CHART_USAGE("weathernext")
+
+
+class Storage:
+    def __init__(self):
+        self.objects, self.puts = {}, []
+
+    def get(self, key, **options):
+        return self.objects.get(r2_keys.check(key))
+
+    def put(self, key, body, *, cache_control, **options):
+        assert cache_control.startswith("private")
+        self.objects[r2_keys.check(key)] = body
+        self.puts.append(key)
+
+    def delete(self, key):
+        self.objects.pop(r2_keys.check(key), None)
+
+    def json(self, key):
+        return json.loads(self.objects[key])
+
+
+class Bucket:
+    def __init__(self, missing=()):
+        self.missing, self.asked = missing, []
+
+    def list(self, prefix, delimiter="/", limit=20000):
+        self.asked.append(prefix)
+        return [], [] if any(part in prefix for part in self.missing) else [(prefix + "0", 1, "")]
+
+
+def paid(cloud, storage, cycle, commit, leads, emit, *, tasks):
+    for lead in leads:
+        storage.objects[r2_keys.STATE_CHART_FIELDS("weathernext", cycle, lead)] = FIELDS
+    return {"task_seconds": 3800, "objects": len(leads) * daily.LEAD_OBJECTS, "bytes": len(leads) * 8_000_000}
+
+
+def frames(storage, store, ground, cycle, leads, emit):
+    yield from ((lead, None, None, None) for lead in leads)
+
+
+def draw_lead(cycle, lead, asia, korea, totals, folder, note):
+    assert note == "Data sourced from Google DeepMind"
+    names = [f"weathernext_{cycle}_{lead:03}_{chart}.webp" for chart in ("gph500_asia", "acptot_hkor")]
+    for name in names:
+        (Path(folder) / name).write_bytes(name.encode())
+    return names
+
+
+class DailyTest(unittest.TestCase):
+    def setUp(self):
+        self.storage, self.events, self.members = Storage(), [], Bucket()
+        self.paid = mock.Mock(side_effect=paid)
+        for target, name, value in ((weathernext_cloud, "run", self.paid), (weathernext_charts, "lead_fields", frames),
+                                    (weathernext_charts, "draw_lead", draw_lead),
+                                    (weathernext, "Store", lambda bucket, cycle: SimpleNamespace(bucket=bucket, root=f"{cycle}/"))):
+            patch = mock.patch.object(target, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def run_daily(self, now=NOW, statistics=None, **options):
+        with ThreadPoolExecutor(2) as pool:
+            return daily.run(None, self.storage, self.members, statistics or Bucket(), lambda: "terrain", "abc",
+                             self.events.append, now=now, pool=pool, **options)
+
+    def names(self):
+        return [event["event"] for event in self.events]
+
+    def test_leads_end_at_240(self):
+        self.assertEqual((daily.daily_leads()[0], daily.daily_leads()[-1], len(daily.daily_leads())), (6, 240, 28))
+
+    def test_only_recent_00_and_12(self):
+        self.assertEqual(daily.candidate_cycles(NOW), ["2026122312", "2026122300"])
+        self.assertEqual(daily.candidate_cycles(NOW.replace(hour=21)), ["2026122312"])
+
+    def test_each_run_is_paid_and_drawn_once(self):
+        self.assertEqual(self.run_daily(), 0)
+        self.assertEqual([call.args[2] for call in self.paid.call_args_list], ["2026122312", "2026122300"])
+        entry = self.storage.json(INDEX)["cycles"]["2026122312"]
+        self.assertTrue(entry["complete"])
+        self.assertEqual(len(entry["charts"]), 28)
+        self.assertEqual(entry["charts"]["6"], ["gph500_asia", "acptot_hkor"])
+        self.assertIn("state/charts/weathernext/2026122312/240_acptot_hkor.webp", self.storage.objects)
+        self.assertFalse([key for key in self.storage.objects if key.endswith(".npz")])
+        pack = upper.UpperPack.decode(self.storage.objects["state/verify/upper/weathernext/2026122312.bin.gz"])
+        self.assertEqual((pack.filled()[0], pack.filled()[-1], len(pack.filled())), (12, 240, 20))
+        self.assertAlmostEqual(pack.at("z500", 24, 37.1, 127.), 54000 / 9.80665, delta=1)
+        self.assertEqual(self.storage.json(USAGE)["2026-12"]["2026122312"]["task_seconds"], 3800)
+        self.run_daily()
+        self.assertEqual(self.paid.call_count, 2)
+
+    def test_waits_for_missing_data_without_paying(self):
+        self.members.missing = ("specific_humidity/c/63/39/",)
+        self.assertEqual(self.run_daily(), 0)
+        self.members.missing = ()
+        self.assertEqual(self.run_daily(statistics=Bucket(["total_precipitation_1hr_mean/c/239/"])), 0)
+        self.assertEqual(self.names(), ["charts_waiting"] * 4)
+        self.paid.assert_not_called()
+        self.assertEqual(self.storage.objects, {})
+
+    def test_a_failed_run_counts_and_is_tried_twice(self):
+        self.paid.side_effect = SystemExit("The averages are incomplete")
+        cycles = ["2026122312"]
+        self.assertEqual([self.run_daily(cycles=cycles) for _ in range(3)], [1, 1, 0])
+        self.assertEqual(self.paid.call_count, 2)
+        used = self.storage.json(USAGE)["2026-12"]["2026122312"]
+        self.assertEqual((used["tries"], used["objects"]), (2, 2 * 28 * daily.LEAD_OBJECTS))
+        self.assertEqual(self.names()[-1], "charts_not_paid")
+
+    def test_pays_only_for_missing_leads(self):
+        for lead in daily.daily_leads()[:20]:
+            self.storage.objects[r2_keys.STATE_CHART_FIELDS("weathernext", "2026122312", lead)] = FIELDS
+        self.run_daily(cycles=["2026122312"])
+        self.assertEqual(self.paid.call_args.args[4], daily.daily_leads()[20:])
+
+    def test_the_month_has_a_limit(self):
+        run = {"tries": 1, "task_seconds": 3800, "objects": 28 * daily.LEAD_OBJECTS, "bytes": 28 * 8_000_000}
+        month = {f"202612{day:02}{hour}": run for day in range(1, 32) for hour in ("00", "12")}
+        self.assertLess(weathernext_cloud.month_cost(list(month.values())), 3.2)        # a whole month fits
+        run["objects"] *= 3
+        self.storage.objects[USAGE] = json.dumps({"2026-12": month}).encode()
+        self.assertEqual(self.run_daily(cycles=["2026122312"]), 0)
+        self.paid.assert_not_called()
+        self.assertEqual(self.names(), ["charts_not_paid"])
+
+    def test_drawing_continues_where_it_stopped(self):
+        def broken(cycle, lead, *rest):
+            if lead == 36:
+                raise RuntimeError("detail that may not be printed")
+            return draw_lead(cycle, lead, *rest)
+        with mock.patch.object(weathernext_charts, "draw_lead", broken):
+            self.assertEqual(self.run_daily(cycles=["2026122312"]), 1)
+        self.assertEqual(list(self.storage.json(INDEX)["cycles"]["2026122312"]["charts"]), ["6", "12", "18", "24", "30"])
+        self.assertNotIn("printed", json.dumps(self.events))
+        self.assertEqual(self.run_daily(cycles=["2026122312"]), 0)
+        self.assertEqual(self.paid.call_count, 1)
+        self.assertEqual(self.storage.puts.count("state/charts/weathernext/2026122312/006_gph500_asia.webp"), 1)
+
+    def test_a_failure_in_a_drawing_process_says_where_but_not_what(self):
+        def broken(*arguments):
+            raise KeyError("value 271.3")
+        with mock.patch.object(weathernext_charts, "draw_lead", broken):
+            self.assertEqual(self.run_daily(cycles=["2026122312"]), 1)
+        failure = next(event for event in self.events if event["event"] == "charts_failed")
+        self.assertEqual((failure["error"], failure["detail"]), ("KeyError", ""))
+        self.assertTrue(any(place.endswith(" broken") for place in failure["at"]))
+        self.assertNotIn("271.3", json.dumps(self.events))
+
+    def test_old_runs_go(self):
+        self.run_daily(cycles=["2026122312"])
+        self.run_daily(now=datetime(2026, 12, 31, 13, tzinfo=timezone.utc), cycles=["2026123100"])
+        self.assertEqual(list(self.storage.json(INDEX)["cycles"]), ["2026123100"])
+        self.assertFalse([key for key in self.storage.objects if "2026122312/" in key])
+        self.assertIn("state/verify/upper/weathernext/2026122312.bin.gz", self.storage.objects)     # still being scored
+        self.run_daily(now=datetime(2027, 1, 7, 8, tzinfo=timezone.utc), cycles=["2027010700"])
+        self.assertNotIn("state/verify/upper/weathernext/2026122312.bin.gz", self.storage.objects)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -2,7 +2,7 @@ import json
 import requests
 import struct
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from public_charts import r2
 from public_charts import release_status as rs
@@ -159,6 +159,17 @@ class ReleaseStatusTest(unittest.TestCase):
         tracker.load()
         self.assertEqual(set(tracker.runs), {"ukmo/2026112300"})
 
+    def test_a_new_process_does_not_rewrite_a_file_written_minutes_ago(self):
+        for minutes, writes in ((4, 0), (11, 1)):
+            client, clock = FakeClient(), Clock()
+            tracker = status(FakeProbe({}), client=client, clock=clock)
+            stamp = (tracker.wall() - timedelta(minutes=minutes)).isoformat()
+            client.payload = json.dumps({"schema": 1, "generated_at": stamp, "runs": {}}).encode()
+            tracker.load()
+            tracker.check = lambda: False
+            tracker.tick()
+            self.assertEqual(len(client.writes), writes)
+
     def test_tick_writes_on_change_and_on_refresh_only(self):
         client, clock = FakeClient(), Clock()
         probe = FakeProbe({rs.image_url("kim_ldps", "2026112300", 48): "2026-11-23T04:47:18+00:00",
@@ -300,6 +311,22 @@ class ReleaseStatusTest(unittest.TestCase):
         down = Hosts({"dmdw.kma.go.kr": requests.ConnectionError("x"), "data.kma.go.kr": image})
         self.assertTrue(kma_gate.probe_kma(key, session=down))
         self.assertEqual(down.calls, ["dmdw.kma.go.kr", "data.kma.go.kr"])
+
+    def test_the_chart_gate_backs_off_data_kma_and_shares_its_limit_with_the_timetable(self):
+        from public_charts import kma_gate
+        key = ("ukmo", "2026122300", 0, "acptot", "hkor")
+        gate = kma_gate.DataGate(clock=Clock())
+        dead = Hosts({"dmdw.kma.go.kr": requests.ReadTimeout("x"), "data.kma.go.kr": requests.ReadTimeout("x")})
+        for _ in range(3):
+            self.assertIsNone(kma_gate.probe_kma(key, session=dead, data_gate=gate))
+        # One failed answer, then data.kma.go.kr rests; dmdw is still asked every time.
+        self.assertEqual(dead.calls.count("data.kma.go.kr"), 1)
+        self.assertEqual(dead.calls.count("dmdw.kma.go.kr"), 3)
+        closing = Hosts({"dmdw.kma.go.kr": requests.ReadTimeout("x")})
+        self.assertIsNone(kma_gate.probe_kma(key, session=closing, data_gate=kma_gate.DataGate(),
+                                             cancelled=lambda: True))
+        self.assertEqual(closing.calls, ["dmdw.kma.go.kr"])
+        self.assertIs(rs.ReleaseStatus(FakeClient()).prober.gate, kma_gate.DATA_GATE)
 
     def test_status_key_is_an_allowed_r2_object(self):
         self.assertTrue(r2.KEY_PATTERN.fullmatch(rs.STATUS_KEY))

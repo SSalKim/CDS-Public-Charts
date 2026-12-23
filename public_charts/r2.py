@@ -192,6 +192,22 @@ class R2Client:
                 pass
             raise
 
+    def signed_put(self, key, seconds, *, now=None):
+        """An address that stores exactly this object for ``seconds``, for a worker that holds no R2 key."""
+        r2_keys.check(key, "put")
+        now = now or datetime.now(timezone.utc)
+        path = "/" + quote(self.bucket) + "/" + quote(key, safe="/-_.~")
+        amz_date, day = now.strftime("%Y%m%dT%H%M%SZ"), now.strftime("%Y%m%d")
+        scope = f"{day}/auto/s3/aws4_request"
+        query = "&".join(f"{name}={quote(value, safe='-_.~')}" for name, value in (
+            ("X-Amz-Algorithm", "AWS4-HMAC-SHA256"), ("X-Amz-Credential", f"{self.access_key}/{scope}"),
+            ("X-Amz-Date", amz_date), ("X-Amz-Expires", str(int(seconds))), ("X-Amz-SignedHeaders", "host")))
+        canonical = "\n".join(["PUT", path, query, f"host:{self.host}", "", "host", "UNSIGNED-PAYLOAD"])
+        text = "\n".join(["AWS4-HMAC-SHA256", amz_date, scope, hashlib.sha256(canonical.encode()).hexdigest()])
+        secret = _hmac(_hmac(_hmac(_hmac(("AWS4" + self.secret_key).encode(), day), "auto"), "s3"), "aws4_request")
+        signature = hmac.new(secret, text.encode(), hashlib.sha256).hexdigest()
+        return f"https://{self.host}{path}?{query}&X-Amz-Signature={signature}"
+
     def delete(self, key):
         self._request("DELETE", key)
 
@@ -535,6 +551,12 @@ class R2Publisher:
         if index.get("schema") != SCHEMA or not isinstance(index.get("runs"), dict):
             return
         self.published = _index_content(index)
+        # A new process goes on with the index's own clock: an unchanged index written minutes ago is not
+        # written again until its refresh is due.
+        written = _parse_time(index.get("generated_at"))
+        age = (self.wall() - written).total_seconds() if written is not None else -1
+        if 0 <= age < self.refresh_seconds:
+            self.last_write = self.clock() - age
         for run, item in index["runs"].items():
             if not isinstance(item, dict) or not RUN_PATTERN.fullmatch(run):
                 continue
@@ -560,7 +582,7 @@ class R2Publisher:
         revisions = {run: revision(fragment) for run, fragment in fragments.items()}
         counts = {run: len(fragment["charts"]) for run, fragment in fragments.items()}
         content = _index_content(build_index(models, revisions, counts, None))
-        # A fresh process always writes once, then only on change or the periodic clock refresh.
+        # Only on change or the periodic clock refresh (load() starts that clock at the index's own time).
         if (content == self.published and self.last_write is not None
                 and now - self.last_write < self.refresh_seconds):
             self.dirty = False
