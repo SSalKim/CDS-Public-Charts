@@ -83,6 +83,22 @@ test("a signed-in viewer reads the charts and which there are", async () => {
   assert.deepEqual((await none.json()).cycles, {});
 });
 
+test("the chart list says when each run's charts came out, beside the unchanged cycles", async () => {
+  const index = { cycles: {
+    2026122300: { charts: { 6: ["gph500_asia"] }, complete: true },     // drawn before the times were kept
+    2026122312: { charts: { 6: ["gph500_asia"] }, complete: true, first_at: "2026-12-23T20:05:10+00:00", last_at: "2026-12-23T20:11:40+00:00" },
+    2026122400: { charts: { 6: ["gph500_asia"] }, first_at: "2026-12-24T08:04:30+00:00" },
+    2026122412: { charts: {} } } };
+  const settings = { ...env, PRIVATE: { get: async () => ({ json: async () => index }) } };
+  const answer = await (await ask("/weathernext/charts/index.json", { settings })).json();
+  const charts = { 6: ["gph500_asia"] };
+  assert.deepEqual(answer.cycles, { 2026122300: charts, 2026122312: charts, 2026122400: charts });
+  assert.deepEqual(answer.times, {
+    2026122312: { first: "2026-12-23T20:05:10+00:00", last: "2026-12-23T20:11:40+00:00" },
+    2026122400: { first: "2026-12-24T08:04:30+00:00" } });
+  assert.equal((await ask("/weathernext/charts/index.json", { settings, jwt: "" })).status, 403);
+});
+
 test("nothing else in the bucket can be read, and other sites get no CORS header", async () => {
   for (const path of ["/state/state.json.gz", "/weathernext/../state.json", "/weathernext/2026122300.json.gz", "/weathernext/2020010100.json",
     "/weathernext/charts/usage.json", "/weathernext/charts/2026122300/f006.npz", "/weathernext/charts/2026122300/012_gph500_asia.webp"]) {

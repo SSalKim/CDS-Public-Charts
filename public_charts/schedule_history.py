@@ -10,7 +10,9 @@ the median start and the median end over those runs, as UTC minutes of the day r
 ``STEP_MINUTES``. Streams are the viewer's rows:
 
 * ``self``: our own charts. The first and last lead of a model cycle's ``gph500`` / ``asia`` chart
-  (the product the viewer checks), recorded when the coordinator publishes them.
+  (the product the viewer checks), recorded when the coordinator publishes them. The viewer's row for the
+  ECMWF 0.1 deg Korea charts has a stream of its own, named ``ecmwf01`` in every cycle (12-24) and
+  taken from ``gph500`` / ``hkor``: 06/18Z are that model's charts, 00/12Z are ``ecmwf``'s (000-360 h).
 * ``kma``: the charts the viewer shows straight from KMA, from ``release_status`` (their
   Last-Modified times).
 
@@ -112,22 +114,31 @@ class ScheduleHistory:
             entry[kind] = _earliest(entry.get(kind), value)
 
     def note_published(self, model, cycle, hour, product, domain, moment):
-        """A chart of ours was published: keep it when it is the first or last gph500/asia lead."""
-        if (product, domain) != ("gph500", "asia"):
-            return
-        hours = self._stream_hours(model, cycle)
-        if not hours or hour not in (hours[0], hours[-1]):
+        """A chart of ours was published: keep it when it is the first or last gph500 lead of its stream."""
+        name = self.stream_name(model, cycle, domain) if product == "gph500" else None
+        hours = self._stream_hours(model, cycle, domain) if name else None
+        if not hours:
             return
         for kind, lead in (("first", hours[0]), ("last", hours[-1])):
             if hour == lead:
-                self.note(model, cycle, hours[0], hours[-1], "self", kind, moment)
+                self.note(name, cycle, hours[0], hours[-1], "self", kind, moment)
 
     @staticmethod
-    def gate_waiting(rows):
-        """Keys of gph500/asia charts the KMA gate still hides (``rows``: chart rows)."""
+    def stream_name(model, cycle, domain):
+        """Name of the stream a gph500 chart belongs to, or None. ECMWF's 06/18Z Korea charts are 0.25 deg
+        and come with the Asia ones; only the 0.1 deg ones have a stream."""
+        from . import policy
+        if domain == "asia":
+            return model
+        fine = model == policy.ECMWF_FINE or model == "ecmwf" and cycle[8:] in ("00", "12")
+        return policy.ECMWF_FINE if domain == "hkor" and fine else None
+
+    @classmethod
+    def gate_waiting(cls, rows):
+        """Keys of the streams' gph500 charts the KMA gate still hides (``rows``: chart rows)."""
         from . import policy
         return {policy.row_key(row) for row in rows if row.get("product") == "gph500"
-                and row.get("domain") == "asia" and not policy.kma_public(row)}
+                and cls.stream_name(row["model"], row["cycle"], row.get("domain")) and not policy.kma_public(row)}
 
     def note_released(self, rows, waiting, public, moment):
         """Note the charts of ``waiting`` (keys) that are now ``public``: they left the KMA gate."""
@@ -136,14 +147,14 @@ class ScheduleHistory:
             if row:
                 self.note_published(row["model"], row["cycle"], row["hour"], row["product"], row["domain"], moment)
 
-    def _stream_hours(self, model, cycle):
-        """Leads of a model cycle that carry the gph500/asia chart (UKMO 00/12Z: 156 and 168 h)."""
+    def _stream_hours(self, model, cycle, domain):
+        """Leads of a model cycle that carry the domain's gph500 chart (UKMO 00/12Z asia: 156 and 168 h)."""
         from . import policy
-        cached = self._hours.get((model, cycle))
+        cached = self._hours.get((model, cycle, domain))
         if cached is None:
-            cached = self._hours[model, cycle] = [
+            cached = self._hours[model, cycle, domain] = [
                 hour for hour in policy.hours(model, cycle)
-                if any(key.split("/")[3:5] == ["gph500", "asia"] for key in policy.expected_keys(model, cycle, hour))]
+                if any(key.split("/")[3:5] == ["gph500", domain] for key in policy.expected_keys(model, cycle, hour))]
         return cached
 
     def _prune(self, runs, now):

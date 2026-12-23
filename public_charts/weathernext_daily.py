@@ -58,6 +58,22 @@ def put_private_json(storage, key, value):
     storage.put(key, json.dumps(value, separators=(",", ":")).encode(), cache_control=PRIVATE)
 
 
+def utcnow():
+    return datetime.now(timezone.utc)
+
+
+def put_index(storage, index, cycle, *, wall=utcnow):
+    """Stores the index with the times at which it first listed charts of ``cycle`` and first listed them all:
+    from then on people see them. The viewer's timetable reads the times through private.js (12-24).
+    They stay in the private bucket: a public status file would tell everyone that the model exists."""
+    entry, moment = index["cycles"][cycle], wall().isoformat(timespec="seconds")
+    if entry["charts"]:
+        entry.setdefault("first_at", moment)
+        if entry.get("complete"):
+            entry.setdefault("last_at", moment)
+    put_private_json(storage, r2_keys.STATE_CHART_INDEX(MODEL), index)
+
+
 def check_members(bucket, cycle):
     """The last objects of a few members exist: a gap would only show in a task that is already paid for."""
     root = f"{weathernext_upper.BASE}{cycle[:8]}_{cycle[8:]}hr_01_preds/predictions.zarr/"
@@ -118,7 +134,7 @@ def draw(cycle, lead, asia, korea, totals, folder):
     return [(name.removeprefix(f"{MODEL}_{cycle}_").removesuffix(".webp"), str(Path(folder) / name)) for name in names]
 
 
-def publish(storage, frames, cycle, index, emit, *, pool, clock=time.monotonic):
+def publish(storage, frames, cycle, index, emit, *, pool, clock=time.monotonic, wall=utcnow):
     """Draws and stores the leads of ``frames``; the index follows about once a minute."""
     entry = index["cycles"][cycle]
     written, waiting = clock(), []
@@ -137,7 +153,7 @@ def publish(storage, frames, cycle, index, emit, *, pool, clock=time.monotonic):
         entry["charts"][str(lead)] = [name.split("_", 1)[1] for name, _ in charts]
         emit({"event": "charts_lead", "cycle": cycle, "lead": lead, "charts": len(charts)})
         if clock() - written >= INDEX_SECONDS:
-            put_private_json(storage, r2_keys.STATE_CHART_INDEX(MODEL), index)
+            put_index(storage, index, cycle, wall=wall)
             written = clock()
 
     with tempfile.TemporaryDirectory() as folder, ThreadPoolExecutor(8) as uploads:
@@ -182,9 +198,9 @@ def places(error):
                     re.findall(r'File "([^"]+)", line (\d+), in (\S+)', remote)[-4:]]
 
 
-def run(cloud, storage, members, statistics, terrain, commit, emit, *, now=None, pool=None, cycles=None):
+def run(cloud, storage, members, statistics, terrain, commit, emit, *, now=None, pool=None, cycles=None, wall=utcnow):
     """``members``, ``statistics``: the two Google buckets; ``terrain``: a function. Returns the exit status."""
-    now = now or datetime.now(timezone.utc)
+    now = now or wall()
     index = {"cycles": {}, **load(storage, r2_keys.STATE_CHART_INDEX(MODEL))}
     usage, failed, ground = load(storage, r2_keys.STATE_CHART_USAGE(MODEL)), False, None
     for cycle in cycles or candidate_cycles(now):
@@ -206,9 +222,9 @@ def run(cloud, storage, members, statistics, terrain, commit, emit, *, now=None,
             if leads:
                 ground = ground or terrain()
                 frames = weathernext_charts.lead_fields(storage, store, ground, cycle, leads, emit)
-                publish(storage, frames, cycle, index, emit, pool=pool)
+                publish(storage, frames, cycle, index, emit, pool=pool, wall=wall)
             entry["complete"] = True
-            put_private_json(storage, r2_keys.STATE_CHART_INDEX(MODEL), index)
+            put_index(storage, index, cycle, wall=wall)
             delete_fields(storage, cycle)
             emit({"event": "charts_cycle", "cycle": cycle, "leads": len(entry["charts"]), "seconds": round(time.monotonic() - started)})
         except weathernext.NotReady as missing:
@@ -219,7 +235,7 @@ def run(cloud, storage, members, statistics, terrain, commit, emit, *, now=None,
             emit({"event": "charts_failed", "cycle": cycle, "error": type(error).__name__,
                   "detail": str(error)[:300] if known else "", "at": places(error)})
             if cycle in index["cycles"]:
-                put_private_json(storage, r2_keys.STATE_CHART_INDEX(MODEL), index)     # the leads drawn so far
+                put_index(storage, index, cycle, wall=wall)     # the leads drawn so far
     expire(storage, index, now)
     return 1 if failed else 0
 

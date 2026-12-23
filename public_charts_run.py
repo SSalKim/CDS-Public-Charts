@@ -363,7 +363,7 @@ def run(args, store=None):
     pending_bytes = 0
     publication_dirty = order_recheck = False
     publication_metrics, pending_aliases, uploading_keys = {}, [], set()
-    # gph500/asia charts hidden by the KMA gate at the last publication (the timetable history notes
+    # gph500 charts hidden by the KMA gate at the last publication (the timetable history notes
     # when they leave it); from the stored state at the start, as an earlier run may have uploaded them.
     gate_waiting = ScheduleHistory.gate_waiting(rows.values()) if not local else set()
     last_publication = 0.
