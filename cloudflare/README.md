@@ -16,7 +16,7 @@ does not deploy the Worker or change its Cron Triggers.
 | --- | --- | --- |
 | Public charts | `*/1 * * * *` | `SSalKim/CDS-Public-Charts`, `public_charts.yml` |
 | Existing VTG | `9,19,29,39,49,59 * * * *` | `SSalKim/CDS`, `vtg.yml` |
-| Meteogram collect | `4,14,24,34,44,54 * * * *` | `SSalKim/CDS-Public-Charts`, `meteogram.yml` (`command=collect`, `dry_run=false`; skipped while any meteogram run is unfinished) |
+| Meteogram collect | `4,14,24,34,44,54 * * * *` | `SSalKim/CDS-Public-Charts`, `meteogram.yml` (`command=collect`, `dry_run=false`; one run may wait behind a running one) |
 
 Replace the previous chart trigger `3,13,23,33,43,53 * * * *` with the every-minute
 trigger; do not leave both installed. Deploy the new code before changing the
@@ -65,6 +65,13 @@ See [Cloudflare Cron Triggers](https://developers.cloudflare.com/workers/configu
   already waiting behind it, or the next tick's dispatch, takes over. A missing,
   unreadable or other-run heartbeat never cancels. Run 2156 (2026-12-15) lost its
   runner at about 22:35Z, and GitHub failed it only at 23:21Z.
+- The meteogram trigger also starts `verify.yml` (`command=obs`, minute 14), `ecmwf_ingest.yml`
+  (05:30-08:30 and 17:30-20:30 UTC) and, since `20261224-weathernext-v9`, the WeatherNext 3 commands
+  `weathernext` and `weathernext-daily` of `meteogram.yml`: every tick from 6 h 30 to 10 h after a run
+  (`weathernext-daily` after 00/12 UTC only) and at minute 34 of the other hours. A command whose own
+  run is unfinished is skipped. A start without new data ends in about a minute and costs nothing: the
+  averages of a run are paid for once, whoever starts the job. No Cron Trigger has to be added.
+  Nothing else starts them: GitHub's own schedule ran hours late or not at all.
 - A queued, waiting, pending or requested run created two or more hours ago is
   treated as a stuck GitHub record and does not block dispatch.
 - One verified empty benchmark record, run `43883299059` (#87), is ignored only

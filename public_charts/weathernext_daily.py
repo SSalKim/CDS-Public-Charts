@@ -32,7 +32,7 @@ LAST_LEAD = 240
 RECENT_HOURS = 20               # the newest run, or the one before it until its data are there; never older ones (user)
 KEEP_DAYS = 7
 KEEP_UPPER_DAYS = 14            # verification scores a run for 12 days
-TRIES = 2                       # paid starts per run
+TRIES = 3                       # paid starts per run (user, 12-24; 2 before)
 TASKS = 14                      # two leads each: half the start-up time of one each, five minutes in all
 MONTH_LIMIT_USD = 5.             # user, 12-23
 LEAD_SECONDS, LEAD_BYTES = 170, 10_000_000      # planned per lead, on the high side (measured 137 s, 8 MB)
@@ -80,7 +80,9 @@ def put_index(storage, index, cycle, *, wall=utcnow):
 
 
 def check_members(bucket, cycle):
-    """The last objects of a few members exist: a gap would only show in a task that is already paid for."""
+    """Every object the averages read exists: a gap would only show in a task that is already paid for. The members do
+    not arrive in order (2026122312: the last lead of members 0 and 63 was there, 14 paid tasks met a 404), so
+    after a look at those two each member's folder is listed, one request per field and member."""
     root = f"{weathernext_upper.BASE}{cycle[:8]}_{cycle[8:]}hr_01_preds/predictions.zarr/"
     level = len(weathernext_upper.LEVELS) - 1
     for name in weathernext_upper.FIELDS:
@@ -88,6 +90,23 @@ def check_members(bucket, cycle):
             folder = f"{root}{name}/c/{member}/{LAST_LEAD // 6 - 1}/{level}/"
             if not bucket.list(folder, delimiter=None)[1]:
                 raise weathernext.NotReady(f"{name} of member {member} is missing")
+    needed = {}
+    for lead in daily_leads():
+        for name, height in weathernext_upper.wanted(cycle, lead):
+            needed.setdefault(name, set()).add(f"{lead // 6 - 1}/{weathernext_upper.LEVELS.index(height)}/0/0")
+
+    def missing(item):
+        name, member = item
+        folder = f"{root}{name}/c/{member}/"
+        return name, member, len(needed[name] - {key.removeprefix(folder) for key, *_ in bucket.list(folder, delimiter=None)[1]})
+
+    pool = ThreadPoolExecutor(weathernext.WORKERS)
+    try:
+        for name, member, count in pool.map(missing, [(name, member) for member in range(weathernext_upper.MEMBERS) for name in needed]):
+            if count:
+                raise weathernext.NotReady(f"{name} of member {member} is missing {count} objects")
+    finally:
+        pool.shutdown(cancel_futures=True)
 
 
 def check_surface(store):
@@ -255,15 +274,16 @@ def run(cloud, storage, members, statistics, terrain, commit, emit, *, now=None,
             continue
         started = time.monotonic()
         try:
-            store = weathernext.Store(statistics, cycle)
-            check_surface(store)
-            check_members(members, cycle)
-            entry = index["cycles"].setdefault(cycle, {"charts": {}})      # before anything is stored, for expire()
-            if not average(cloud, storage, usage, cycle, commit, emit, now):
-                continue
-            if not entry.get("upper"):
+            # The members are complete about 40 minutes before the statistics: their averages do not wait (12-24, user).
+            if not (entry and entry.get("upper")):
+                check_members(members, cycle)
+                entry = index["cycles"].setdefault(cycle, {"charts": {}})      # before anything is stored, for expire()
+                if not average(cloud, storage, usage, cycle, commit, emit, now):
+                    continue
                 store_upper(storage, cycle)
                 entry["upper"] = True
+            store = weathernext.Store(statistics, cycle)
+            check_surface(store)
             leads = [lead for lead in daily_leads() if str(lead) not in entry["charts"]]
             if leads:
                 ground = ground or terrain()
@@ -274,6 +294,8 @@ def run(cloud, storage, members, statistics, terrain, commit, emit, *, now=None,
             emit({"event": "charts_cycle", "cycle": cycle, "leads": len(entry["charts"]), "seconds": round(time.monotonic() - started)})
         except weathernext.NotReady as missing:
             emit({"event": "charts_waiting", "cycle": cycle, "detail": str(missing)})
+            if cycle in index["cycles"]:
+                put_index(storage, index, cycle, wall=wall)     # averaged already; private.js lists no run without charts
         except (Exception, SystemExit) as error:
             failed = True
             known = isinstance(error, (GcsError, ValueError, SystemExit))

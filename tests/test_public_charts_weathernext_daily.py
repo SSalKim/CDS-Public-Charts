@@ -58,7 +58,13 @@ class Bucket:
 
     def list(self, prefix, delimiter="/", limit=20000):
         self.asked.append(prefix)
-        return [], [] if any(part in prefix for part in self.missing) else [(prefix + "0", 1, "")]
+        depth = prefix.partition("/c/")[2].count("/")
+        names = [prefix + "0"]
+        if depth == 1:       # a member's folder: lead/level/latitude/longitude
+            names = [f"{prefix}{lead}/{level}/0/0" for lead in range(40) for level in range(13)]
+        elif depth == 3:
+            names = [prefix + "0/0"]
+        return [], [(name, 1, "") for name in names if not any(part in name for part in self.missing)]
 
 
 def paid(cloud, storage, cycle, commit, leads, emit, *, tasks):
@@ -125,19 +131,32 @@ class DailyTest(unittest.TestCase):
     def test_waits_for_missing_data_without_paying(self):
         self.members.missing = ("specific_humidity/c/63/39/",)
         self.assertEqual(self.run_daily(), 0)
-        self.members.missing = ()
-        self.assertEqual(self.run_daily(statistics=Bucket(["total_precipitation_1hr_mean/c/239/"])), 0)
+        self.members.missing = ("temperature/c/31/2/9/",)       # one object of a member in the middle: 700 hPa, +18 h
+        self.assertEqual(self.run_daily(), 0)
         self.assertEqual(self.names(), ["charts_waiting"] * 4)
+        self.assertEqual(self.events[-1]["detail"], "temperature of member 31 is missing 1 objects")
         self.paid.assert_not_called()
         self.assertEqual(self.storage.objects, {})
 
-    def test_a_failed_run_counts_and_is_tried_twice(self):
+    def test_averages_do_not_wait_for_the_statistics(self):
+        late = Bucket(["total_precipitation_1hr_mean/c/239/"])
+        options = {"cycles": ["2026122312"]}
+        self.assertEqual([self.run_daily(statistics=late, **options) for _ in range(2)], [0, 0])
+        self.paid.assert_called_once()
+        self.assertEqual(self.storage.json(INDEX)["cycles"]["2026122312"], {"charts": {}, "upper": True})
+        listed = len(self.members.asked)
+        self.assertEqual(self.run_daily(**options), 0)
+        self.assertTrue(self.storage.json(INDEX)["cycles"]["2026122312"]["complete"])
+        self.paid.assert_called_once()
+        self.assertEqual(len(self.members.asked), listed)       # nothing of the paid bucket is asked again
+
+    def test_a_failed_run_counts_and_is_tried_three_times(self):
         self.paid.side_effect = SystemExit("The averages are incomplete")
         cycles = ["2026122312"]
-        self.assertEqual([self.run_daily(cycles=cycles) for _ in range(3)], [1, 1, 0])
-        self.assertEqual(self.paid.call_count, 2)
+        self.assertEqual([self.run_daily(cycles=cycles) for _ in range(4)], [1, 1, 1, 0])
+        self.assertEqual(self.paid.call_count, 3)
         used = self.storage.json(USAGE)["2026-12"]["2026122312"]
-        self.assertEqual((used["tries"], used["objects"]), (2, 2 * 28 * daily.LEAD_OBJECTS))
+        self.assertEqual((used["tries"], used["objects"]), (3, 3 * 28 * daily.LEAD_OBJECTS))
         self.assertEqual(self.names()[-1], "charts_not_paid")
 
     def test_pays_only_for_missing_leads(self):

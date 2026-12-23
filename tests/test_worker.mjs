@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 import test from "node:test";
 
 const source = await readFile(new URL("../cloudflare/worker.js", import.meta.url), "utf8");
-const { createDispatcher } = await import(`data:text/javascript;base64,${Buffer.from(source).toString("base64")}`);
+const { createDispatcher, weathernextTargets } = await import(`data:text/javascript;base64,${Buffer.from(source).toString("base64")}`);
 const env = { GITHUB_TOKEN: "private-github-token", MANUAL_TRIGGER_TOKEN: "private-trigger-token" };
 
 function fixture(handler = () => null) {
@@ -327,7 +327,7 @@ test("health endpoint and retired manual URLs never call GitHub", async () => {
   const health = await dispatcher.fetch(new Request("https://worker.example/"), env);
   assert.equal(health.status, 200);
   const status=await health.json();
-  assert.equal(status.version, "20261219-ecmwf-ingest-v8");
+  assert.equal(status.version, "20261224-weathernext-v9");
   assert.deepEqual(status.crons,{charts:"*/1 * * * *",vtg:"9,19,29,39,49,59 * * * *",meteogram:"4,14,24,34,44,54 * * * *"});
   for (const target of ["gdm", "gdm-check", "dmdw"]) {
     assert.equal((await dispatcher.fetch(new Request(`https://worker.example/?target=${target}`), env)).status, 410);
@@ -503,7 +503,7 @@ test("verify obs rides the meteogram trigger once an hour, at minute 14", async 
     dispatcher.scheduled({ cron: "4,14,24,34,44,54 * * * *", scheduledTime: Date.UTC(2026, 11, 19, 5, minute) },
       env, { waitUntil: task => pending.push(task) });
     await Promise.all(pending);
-    const posts = calls.filter(call => call.method === "POST");
+    const posts = calls.filter(call => call.method === "POST" && !call.body.includes("weathernext"));
     assert.deepEqual(posts.map(post => post.url.match(/workflows\/([^/]+)\/dispatches$/)[1]), expected);
     if (minute === 14) {
       assert.deepEqual(JSON.parse(posts[1].body), { ref: "main", inputs: { command: "obs", dry_run: false } });
@@ -530,7 +530,7 @@ test("ecmwf ingest rides the meteogram trigger only in the APIHUB publication wi
     dispatcher.scheduled({ cron: "4,14,24,34,44,54 * * * *", scheduledTime: Date.UTC(2026, 11, 19, hour, minute) },
       env, { waitUntil: task => pending.push(task) });
     await Promise.all(pending);
-    const posts = calls.filter(call => call.method === "POST");
+    const posts = calls.filter(call => call.method === "POST" && !call.body.includes("weathernext"));
     assert.deepEqual(posts.map(post => post.url.match(/workflows\/([^/]+)\/dispatches$/)[1]), expected, `${hour}:${minute}`);
     if (expected.length > 1) {
       assert.deepEqual(JSON.parse(posts[1].body), { ref: "main", inputs: { dry_run: false, minutes: "55" } });
@@ -549,4 +549,35 @@ test("a waiting ecmwf ingest run prevents another and a running one gets one que
   result = await dispatcher.runTarget("ecmwf-ingest", env);
   assert.equal(result.skipped, false);
   assert.equal(result.behind_run_id, 4);
+});
+
+test("weathernext rides every meteogram tick while a run is due and one an hour otherwise", async () => {
+  const both = ["weathernext", "weathernext-daily"];
+  for (const [hour, minute, expected] of [[6, 24, []], [6, 34, both], [7, 4, both], [9, 54, both], [10, 4, []],
+    [10, 34, both], [12, 44, ["weathernext"]], [15, 54, ["weathernext"]], [16, 4, []], [18, 24, []],
+    [18, 44, both], [21, 54, both], [22, 4, []], [0, 44, ["weathernext"]], [3, 54, ["weathernext"]], [4, 4, []]]) {
+    assert.deepEqual(weathernextTargets(Date.UTC(2026, 11, 24, hour, minute)), expected, `${hour}:${minute}`);
+  }
+  assert.deepEqual(weathernextTargets(undefined), []);
+  const { dispatcher, calls } = fixture();
+  const pending = [];
+  dispatcher.scheduled({ cron: "4,14,24,34,44,54 * * * *", scheduledTime: Date.UTC(2026, 11, 24, 9, 4) },
+    env, { waitUntil: task => pending.push(task) });
+  await Promise.all(pending);
+  const bodies = calls.filter(call => call.method === "POST").map(call => JSON.parse(call.body).inputs);
+  assert.deepEqual(bodies, [{ command: "collect", dry_run: false },
+    ...both.map(command => ({ command, dry_run: false, minutes: "50" }))]);
+});
+
+test("each weathernext command waits only for its own run, and the collector for neither", async () => {
+  const run = { id: 5, status: "in_progress", display_title: "Meteogram weathernext-daily", created_at: new Date().toISOString() };
+  const queued = { ...run, id: 6, status: "queued" };
+  for (const [target, skipped] of [["weathernext-daily", true], ["weathernext", false], ["meteogram", false]]) {
+    const { dispatcher, calls } = fixture((url, options) => options.method === "POST" ? null
+      : Response.json({ workflow_runs: [queued, run] }));
+    const result = await dispatcher.runTarget(target, env);
+    assert.equal(result.skipped, skipped, target);
+    assert.equal(result.behind_run_id, undefined);
+    assert.equal(calls.some(call => call.method === "POST"), !skipped);
+  }
 });

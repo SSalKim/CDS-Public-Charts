@@ -102,6 +102,17 @@ def billed_project(session, name, project, info, scrub, emit):
     return project
 
 
+def by_lead(objects, paid):
+    """{first lead index of a group: [objects, first and last write time]}, in eight groups: does Google write the
+    leads in order? Statistics are indexed lead/..., members member/lead/..."""
+    leads = [int(name.rsplit("/c/", 1)[1].split("/")[1 if paid else 0]) for name, *_ in objects]
+    size = 8 if paid else 45        # 60 six-hourly or 360 hourly leads
+    groups = {}
+    for lead, (*_, written) in zip(leads, objects):
+        groups.setdefault(lead // size * size, []).append(written)
+    return {str(lead): [len(times), min(times), max(times)] for lead, times in sorted(groups.items())}
+
+
 def probe_store(bucket, label, base, paid, emit, now, sample):
     prefixes = bucket.list(base)[0]
     runs = sorted((run_time(p), p) for p in prefixes if run_time(p))
@@ -132,6 +143,11 @@ def probe_store(bucket, label, base, paid, emit, now, sample):
                   "first": objects[0][0].rsplit("/c/", 1)[1], "last": objects[-1][0].rsplit("/c/", 1)[1],
                   "bytes": [min(sizes), sorted(sizes)[len(sizes) // 2], max(sizes)],
                   "written": [min(o[2] for o in objects), max(o[2] for o in objects)]})
+    for _, prefix in main[-3:]:
+        for name in [n for n in ("temperature_2m_mean", "station_head_temperature_2m_mean", "geopotential") if n in found]:
+            objects = bucket.list(f"{prefix}predictions.zarr/{name}/c/", None, 2000)[1]
+            emit({"event": "weathernext_order", "store": label, "run": prefix[len(base):], "name": name,
+                  "listed": len(objects), "by_lead": by_lead(objects, paid)})
     past = [item for item in main if item[0] <= now - PAST]
     if not past:
         emit({"event": "weathernext_no_past_run", "store": label})
