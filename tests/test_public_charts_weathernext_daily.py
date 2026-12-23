@@ -128,6 +128,17 @@ class DailyTest(unittest.TestCase):
         self.run_daily()
         self.assertEqual(self.paid.call_count, 2)
 
+    def test_new_runs_store_full_names_and_expire_by_them(self):
+        now = NOW + timedelta(days=1)
+        self.assertEqual(self.run_daily(now=now, cycles=["2026122412"]), 0)
+        names = self.storage.json(INDEX)["cycles"]["2026122412"]["charts"]["6"]
+        self.assertRegex(names[1], r"\Awn3_hkor_acptot_s006_2026122412_[a-f0-9]{16}\Z")
+        images = [key for key in self.storage.objects if key.endswith(".webp")]
+        self.assertIn(f"state/charts/weathernext/2026122412/{names[1]}.webp", images)
+        self.assertEqual(len(images), 56)
+        self.run_daily(now=now + timedelta(days=9), cycles=["2026122412"])
+        self.assertFalse([key for key in self.storage.objects if key.endswith(".webp")])
+
     def test_waits_for_missing_data_without_paying(self):
         self.members.missing = ("specific_humidity/c/63/39/",)
         self.assertEqual(self.run_daily(), 0)

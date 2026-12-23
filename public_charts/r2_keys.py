@@ -90,7 +90,8 @@ STATE_CHART_ERROR = Kind("state/charts/{model}/{cycle}/error{task}.txt", model=M
 # The charts themselves, what is drawn, and what the month's averages have cost (weathernext_daily.py).
 # cloudflare/private.js serves the charts and their index to people who signed in.
 STATE_CHART_IMAGE = Kind("state/charts/{model}/{cycle}/{name}.webp", model=MODEL, cycle=CYCLE,
-                         name=Field(r"\d{3}_[a-z0-9]+_(?:asia|hkor)"))
+                         name=Field(r"\d{3}_[a-z0-9]+_(?:asia|hkor)"      # cycles before policy.IMAGE_PREFIX_CUTOVER
+                                    r"|wn3_(?:asia|hkor)_[a-z0-9]+_s\d{3}_\d{10}_[a-f0-9]{16}"))
 STATE_CHART_INDEX = Kind("state/charts/{model}/index.json", model=MODEL)
 STATE_CHART_USAGE = Kind("state/charts/{model}/usage.json", model=MODEL)
 

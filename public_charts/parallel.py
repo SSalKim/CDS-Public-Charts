@@ -358,13 +358,13 @@ def stage_lead(target, work, existing, force=False, raw_override=None, renderer=
         inputs[phase] = status
         send("inputs", {"phase": phase, **status})
 
-    def emit(product, domain, path, alias_of=None):
+    def emit(product, domain, path, alias_of=None, coarse=False):
         if policy.key(model, cycle, hour, product, domain) not in expected:
             raise ValueError("Unexpected staged product")
         phase = ("base" if product in policy.products(cycle) else "total" if product.startswith("acrain")
                  else "window" if product.startswith("acptot") or product == "surfce" and domain == "hkor" and policy.winter(model,cycle)
                  else "surface")
-        artifact = {"product": product, "domain": domain, "alias_of": alias_of,
+        artifact = {"product": product, "domain": domain, "alias_of": alias_of, **({"coarse": True} if coarse else {}),
                     "created_at": datetime.now(timezone.utc).isoformat(), **inputs.get(phase, {})}
         if alias_of:
             artifact["path"] = None

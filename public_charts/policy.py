@@ -72,6 +72,22 @@ def chart_title(model, cycle, latitude):
     return ECMWF_GRID_TITLE.format(grid=f"{spacing:.2f}".rstrip("0"))
 
 
+# From this cycle the file names of the drawn ECMWF charts say which grid was drawn: ecmw1 is 0.1 deg (Korea) and
+# ecmw2 is 0.25 deg (Korea and Asia), and WeatherNext 3 charts are named like every other model's, with wn3
+# (12-24, user). Folders, manifest rows and earlier cycles keep the model names; readers accept both.
+IMAGE_PREFIX_CUTOVER = "2026122406"
+ECMWF_IMAGE_PREFIXES = {"ecmw1": ("ecmwf", ECMWF_FINE), "ecmw2": ("ecmwf",)}
+
+
+def image_prefix(model, cycle, domain, *, coarse=False):
+    """The first part of a chart's file name. ``coarse``: a Korea map that is 0.1 deg in its cycle (00/12Z) was
+    drawn from the 0.25 deg fields after all."""
+    if model not in {"ecmwf", ECMWF_FINE} or cycle < IMAGE_PREFIX_CUTOVER:
+        return model
+    fine = domain == "hkor" and not coarse and (model == ECMWF_FINE or parse_cycle(cycle).hour in (0, 12))
+    return "ecmw1" if fine else "ecmw2"
+
+
 MAX_IMAGE_BYTES = 14_000_000_000
 PIPELINE_VERSION = 7
 WINTER_DIAGNOSTIC_CUTOVER = "2026111800"

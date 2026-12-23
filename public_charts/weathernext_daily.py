@@ -10,6 +10,7 @@ Google's bill is the reference.
 """
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
+import hashlib
 import json
 import multiprocessing
 from pathlib import Path
@@ -20,7 +21,7 @@ import traceback
 
 import numpy as np
 
-from . import r2_keys, weathernext_charts, weathernext_cloud, weathernext_upper
+from . import policy, r2_keys, weathernext_charts, weathernext_cloud, weathernext_upper
 from .gcs import GcsError
 from .meteogram import collector, weathernext
 from .meteogram.grid import UPPER_NAMES
@@ -193,10 +194,33 @@ def fill_guidance(storage, index, emit):
     return failed
 
 
+def image_name(cycle, lead, chart, body):
+    """The stored name without its suffix. ``chart`` is "gph500_asia"; from policy.IMAGE_PREFIX_CUTOVER the names are
+    those of the other models (r2.image_name)."""
+    if cycle < policy.IMAGE_PREFIX_CUTOVER:
+        return f"{lead:03}_{chart}"
+    product, domain = chart.rsplit("_", 1)
+    return f"wn3_{domain}_{product}_s{lead:03}_{cycle}_{hashlib.sha256(body).hexdigest()[:16]}"
+
+
+def listed_name(name):
+    """What the index says of a stored chart: the whole name, or before the cutover "gph500_asia"."""
+    return name if name.startswith("wn3_") else name.split("_", 1)[1]
+
+
+def stored_name(lead, listed):
+    return listed if listed.startswith("wn3_") else f"{int(lead):03}_{listed}"
+
+
 def draw(cycle, lead, asia, korea, totals, folder):
-    """In a drawing process: [(chart name without model and run, file)]."""
+    """In a drawing process: [(stored name, file)]."""
     names = weathernext_charts.draw_lead(cycle, lead, asia, korea, totals, folder, weathernext_charts.REAL_TIME)
-    return [(name.removeprefix(f"{MODEL}_{cycle}_").removesuffix(".webp"), str(Path(folder) / name)) for name in names]
+    charts = []
+    for name in names:
+        path = Path(folder) / name
+        chart = name.removeprefix(f"{MODEL}_{cycle}_{lead:03}_").removesuffix(".webp")
+        charts.append((image_name(cycle, lead, chart, path.read_bytes()), str(path)))
+    return charts
 
 
 def publish(storage, frames, cycle, index, emit, *, pool, clock=time.monotonic, wall=utcnow):
@@ -215,7 +239,7 @@ def publish(storage, frames, cycle, index, emit, *, pool, clock=time.monotonic, 
         lead, job = waiting.pop(0)
         charts = job.result()
         list(uploads.map(upload, charts))
-        entry["charts"][str(lead)] = [name.split("_", 1)[1] for name, _ in charts]
+        entry["charts"][str(lead)] = [listed_name(name) for name, _ in charts]
         emit({"event": "charts_lead", "cycle": cycle, "lead": lead, "charts": len(charts)})
         if clock() - written >= INDEX_SECONDS:
             put_index(storage, index, cycle, wall=wall)
@@ -248,7 +272,7 @@ def expire(storage, index, now):
     for cycle, entry in old.items():
         for lead, charts in entry["charts"].items():
             for chart in charts:
-                storage.delete(r2_keys.STATE_CHART_IMAGE(MODEL, cycle, f"{int(lead):03}_{chart}"))
+                storage.delete(r2_keys.STATE_CHART_IMAGE(MODEL, cycle, stored_name(lead, chart)))
         if not entry.get("guidance"):
             delete_fields(storage, cycle)
 
