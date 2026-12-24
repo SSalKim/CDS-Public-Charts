@@ -128,7 +128,8 @@ class IngestTest(unittest.TestCase):
             job.sleep = lambda seconds: elapsed.__setitem__(0, elapsed[0] + seconds)
             summary = job.run(deadline=job.clock() + 0.3, order=[CYCLE])
             self.assertEqual(summary["staged"], 7)
-            self.assertEqual(files.calls[:8], [0, 1, 2, 3, 4, 5, 6, 7])  # strictly in order, stops at the gap
+            # The chart leads that are out first, then the hourly ones; stops at the gap.
+            self.assertEqual(files.calls[:9], [0, 3, 6, 9, 1, 2, 4, 5, 7])
             state = json.loads(storage.get(stage.done_key(CYCLE)))
             self.assertEqual(state["leads"], [0, 1, 2, 3, 4, 5, 6])
             self.assertFalse(state["complete"])
@@ -150,6 +151,46 @@ class IngestTest(unittest.TestCase):
                         np.testing.assert_allclose(a[key], b[key], atol=1e-3, err_msg=f"{lead} {key}")
                 self.assertEqual(staged_files.calls, [])
                 self.assertEqual(sorted(staged.upper), sorted(direct.upper))
+
+    def replay(self, published, transfer_seconds, leads=range(0, 13), errors=()):
+        """Leads in the order they are staged: lead n is out at ``published(n)`` s, a file takes ``transfer_seconds``."""
+        now = datetime(2026, 12, 13, 19, 0, tzinfo=timezone.utc)
+        errors, clock, staged, asked = dict(errors), [0.0], [], []
+        with tempfile.TemporaryDirectory() as out:
+            job = ecmwf_ingest.Ingest(collector.LocalStorage(out), None, now=lambda: now, clock=lambda: clock[0],
+                                      sleep=lambda s: clock.__setitem__(0, clock[0] + s), emit=lambda event: None)
+
+            def stage_lead(cycle, lead):
+                asked.append((clock[0], lead, any(earlier not in staged for earlier in leads if earlier < lead)))
+                if clock[0] < published(lead):
+                    raise base.NotReady("not yet")
+                clock[0] += transfer_seconds
+                if errors.get(lead):
+                    errors[lead] -= 1
+                    raise ValueError("bad file")
+                staged.append(lead)
+            job.stage_lead, job.stage_isen, job.isen_pending = stage_lead, lambda *args: None, lambda cycle: []
+            with mock.patch.object(mg, "leads", lambda model, cycle: list(leads)):
+                job.run(deadline=3600.0, order=[CYCLE])
+        return staged, asked, job
+
+    def test_behind_the_chart_leads_go_first_and_the_hourly_ones_still_come(self):
+        staged, _, job = self.replay(lambda lead: 0, 30.0)
+        self.assertEqual(staged, [0, 3, 6, 9, 12, 1, 2, 4, 5, 7, 8, 10, 11])
+        self.assertEqual(job.state[CYCLE]["failed"], set())
+
+    def test_up_to_date_the_leads_keep_their_order(self):
+        staged, asked, _ = self.replay(lambda lead: 30.0 * lead, 8.0)
+        self.assertEqual(staged, list(range(13)))
+        # The next chart lead is asked for ahead of its turn at most once per POLL_SECONDS.
+        for lead in range(0, 13, 3):
+            times = [at for at, wanted, ahead in asked if wanted == lead and ahead]
+            self.assertTrue(all(b - a >= ecmwf_ingest.POLL_SECONDS for a, b in zip(times, times[1:])), times)
+
+    def test_a_chart_lead_that_fails_does_not_block_the_others_and_is_asked_again(self):
+        staged, _, job = self.replay(lambda lead: 0, 5.0, leads=range(0, 7), errors={3: 1})
+        self.assertEqual(staged, [0, 6, 1, 2, 4, 5, 3])
+        self.assertEqual(job.state[CYCLE]["failed"], set())
 
     def test_failed_lead_is_marked_and_given_up_after_the_deadline_hours(self):
         late = datetime(2026, 12, 13, 12, 0, tzinfo=timezone.utc) + timedelta(hours=10)
@@ -203,7 +244,7 @@ class IngestTest(unittest.TestCase):
             job = ecmwf_ingest.Ingest(storage, Quota(work), now=lambda: now, sleep=sleep, emit=events.append,
                                       clock=lambda: tick[0])
             job.run(deadline=1500.0, order=[CYCLE])
-            self.assertEqual(sorted(job.state[CYCLE]["leads"]), [0, 1])
+            self.assertEqual(sorted(job.state[CYCLE]["leads"]), [0])   # lead 3 is asked for before lead 1
             self.assertEqual(job.state[CYCLE]["failed"], set())
             self.assertFalse(json.loads(storage.get(stage.done_key(CYCLE)))["complete"])
             self.assertEqual(waits[0], 60.0)
@@ -242,7 +283,7 @@ class IngestTest(unittest.TestCase):
 
     def test_connection_failures_retry_soon_and_a_stuck_runner_hands_over(self):
         job, storage, summary, events, waits = self.network_run([0, 1, 2, 3])
-        self.assertEqual(sorted(job.state[CYCLE]["leads"]), [0, 1])
+        self.assertEqual(sorted(job.state[CYCLE]["leads"]), [0])   # lead 3 is asked for before lead 1
         self.assertEqual(set(waits), {ecmwf_ingest.NETWORK_RETRY_SECONDS})   # never the 60-300 s quota backoff
         self.assertEqual(summary.get("stopped"), "network_stuck")
         stuck = [event for event in events if event["event"] == "ecmwf_ingest_network_stuck"]
@@ -493,7 +534,7 @@ class IngestTest(unittest.TestCase):
             with mock.patch.object(files, "_download", return_value=(4, b"GRIB")) as download:
                 files.get(CYCLE, 252, "nhem")
                 files.get(CYCLE, 252)
-            (nhem, _, large), (asia, _, small) = (call.args for call in download.call_args_list)
+            (nhem, _, large, _), (asia, _, small, _) = (call.args for call in download.call_args_list)
         self.assertEqual(nhem["file"], apihub_ecmwf.file_path("nhem", CYCLE, 252))
         self.assertEqual(asia["file"], apihub_ecmwf.file_path("asia", CYCLE, 252))
         self.assertEqual((large, small), (NHEM_MAX_BYTES, MAX_BYTES))

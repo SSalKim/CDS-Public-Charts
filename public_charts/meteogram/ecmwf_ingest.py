@@ -5,6 +5,9 @@ and the chart pipeline, which would otherwise each download the same ~68 MB file
 Files are published one after another from ~5.8 h after the cycle (h0 14:47 KST for 00Z on 12-18, the
 last of ~145 within ~2 h), so the job downloads strictly one at a time (three parallel streams collapsed
 to 0.1-0.5 MB/s on 12-18), in lead order, waiting ``POLL_SECONDS`` when the next lead is not out yet.
+When it is behind (a chart lead is out while an earlier hourly lead is still to fetch) the chart leads go
+first and the hourly ones, which only the Meteogram reads, fill the waits (``next_lead``): on 12-24 12Z
+APIHUB gave 3.6 MB/s instead of 8-9 and the charts of +162h came 40 min late behind files they do not use.
 A run stays up to its time budget (GitHub's per-job limit is generous, the Worker keeps one run waiting
 behind the running one); a heartbeat in ``done.json`` tells consumers the ingest is alive.
 
@@ -166,6 +169,7 @@ class Ingest:
         self.attempts = {}
         self.nhem_attempts, self.isen_attempts = {}, {}
         self.last_beat = {}
+        self.unpublished = {}       # (cycle, chart lead) -> clock() when it was asked for ahead of its turn
         self.delay, self.deferrals = POLL_SECONDS, 0
         self.network_since = None   # clock() of the first connection failure in a row
         self.connected = False      # APIHUB has answered this run at least once
@@ -343,13 +347,24 @@ class Ingest:
         self.beat(cycle)
 
     # --- loop -------------------------------------------------------------------------------
+    def next_lead(self, cycle, tried):
+        """The lead to ask for now, or None: the first missing one, but a published chart lead goes before the
+        hourly leads only the Meteogram reads. An unpublished one is asked for again after ``POLL_SECONDS``."""
+        record = self.state[cycle]
+        missing = [lead for lead in mg.leads("ecmwf", cycle)
+                   if lead not in record["leads"] and lead not in record["failed"] and lead not in tried]
+        chart = next((lead for lead in missing if stage.chart_lead(lead)), None)
+        asked = self.unpublished.get((cycle, chart))
+        if chart is not None and (asked is None or self.clock() - asked >= POLL_SECONDS):
+            return chart
+        return missing[0] if missing else None
+
     def pass_cycle(self, cycle, deadline):
         """Stage every published lead of ``cycle`` in order; returns True when all are staged or given up."""
         record = self.load(cycle)
         self.stage_nhem(cycle, deadline)
-        for lead in mg.leads("ecmwf", cycle):
-            if lead in record["leads"] or lead in record["failed"]:
-                continue
+        tried = set()    # leads that failed in this pass: asked for again in the next one
+        while (lead := self.next_lead(cycle, tried)) is not None:
             if self.clock() >= deadline:
                 return False
             try:
@@ -401,6 +416,11 @@ class Ingest:
                     record["failed"].add(lead)
                     self.emit({"event": "ecmwf_ingest_gave_up", "cycle": cycle, "lead": lead})
                     continue
+                if stage.chart_lead(lead) and any(
+                        earlier < lead and earlier not in record["leads"] and earlier not in record["failed"]
+                        and earlier not in tried for earlier in mg.leads("ecmwf", cycle)):
+                    self.unpublished[cycle, lead] = self.clock()   # not behind: an hourly lead's turn
+                    continue
                 return False  # files are published in order: later leads are not out either
             except (ecmwf_kma.KmaEcmwfError, ValueError, OSError, KeyError, *decode_errors()) as error:
                 count = self.attempts[cycle, lead] = self.attempts.get((cycle, lead), 0) + 1
@@ -414,6 +434,7 @@ class Ingest:
                     # A cut file is most likely still being written: ask for this lead again, later.
                     self.delay = TRUNCATED_RETRY_SECONDS
                     return False
+                tried.add(lead)
                 continue
             self.connected = True
             record["leads"].add(lead)
@@ -426,7 +447,8 @@ class Ingest:
             if lead in stage.NHEM_LEADS:
                 self.stage_nhem(cycle, deadline)
         self.stage_isen(cycle, deadline)
-        return not self.nhem_pending(cycle) and not self.isen_pending(cycle)
+        # A lead that failed in this pass is asked for again before the cycle counts as complete.
+        return not (tried - record["failed"] or self.nhem_pending(cycle) or self.isen_pending(cycle))
 
     def run(self, deadline, order=None):
         order = order or cycles(self.now())
