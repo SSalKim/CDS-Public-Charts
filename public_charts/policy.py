@@ -418,7 +418,7 @@ def surface_products(cycle):
 # Winter: 270-295 K every 5 K, so that ascent along the surfaces can be read near 925, 850 and 700 hPa (user;
 # over Korea in the 2026122300 and 2026122400 forecasts theta there was 270-282, 273-286 and 280-295 K in 80 %
 # of the cells), then one mid-level and one jet-level surface. The other seasons are not checked yet.
-ISENTROPIC_CUTOVER = "2026122400"
+ISENTROPIC_CUTOVER = "2026122412"
 ISENTROPIC_WINTER = (270, 275, 280, 285, 290, 295, 305, 320)
 ISENTROPIC_SPRING_AUTUMN = (280, 285, 290, 300, 310, 320, 330, 345)
 ISENTROPIC_SUMMER = (300, 305, 310, 315, 325, 335, 345, 350)

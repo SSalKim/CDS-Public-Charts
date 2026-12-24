@@ -14,7 +14,7 @@ from public_charts import ecmwf_stage as stage, isentropic, kma_gate, policy, pr
 from public_charts.meteogram import collector, ecmwf_ingest
 from public_charts.sources import Decoded, NotReady
 
-CYCLE = "2026122400"
+CYCLE = "2026122412"
 
 
 class IsentropicTest(unittest.TestCase):
@@ -182,7 +182,7 @@ class IngestTest(unittest.TestCase):
         # ecmwf_ingest.yml installs only numpy, requests, eccodes and h5py.
         code = ("import sys; sys.modules.update(scipy=None, cartopy=None, matplotlib=None, PIL=None); "
                 "from public_charts import isentropic, ecmwf_stage; isentropic.stage_fields; "
-                "assert len(ecmwf_stage.isentropic_leads('2026122400')) == 53")
+                "assert len(ecmwf_stage.isentropic_leads('2026122412')) == 53")
         subprocess.run([sys.executable, "-c", code], check=True, cwd=Path(__file__).resolve().parents[1])
 
     def test_a_new_cycle_stages_them_from_the_same_download(self):
