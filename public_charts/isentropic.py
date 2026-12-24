@@ -23,7 +23,6 @@ SOURCE_NOTE = "Data sourced from ECMWF (CC BY 4.0)"
 KNOT = .514444
 PRESSURE_SMOOTH_KM = 25
 BARB_COLOR = "#8b0000"
-BARB_WIDTH, BARB_LENGTH_FACTOR = .6, 1.15
 # Pressure contours by surface (lowest theta: line step, bold step, label step in hPa). The upper surfaces are
 # nearly level, so KMA draws them more closely; read off its KIM charts (265-300 K and 345 K).
 CONTOURS = ((330, (4, 16, 8)), (315, (10, 40, 20)), (0, (20, 80, 40)))
@@ -157,6 +156,7 @@ def draw(field, theta, cycle, hour, model_name, source_note, *, scale=1):
     from matplotlib import pyplot as plt
     from matplotlib.cm import ScalarMappable
     from matplotlib.colors import BoundaryNorm, ListedColormap
+    from matplotlib.lines import Line2D
     from matplotlib.patheffects import withStroke
     from matplotlib.ticker import FixedLocator
     from PIL import Image
@@ -213,17 +213,21 @@ def draw(field, theta, cycle, hour, model_name, source_note, *, scale=1):
     u, v = (RegularGridInterpolator((latitude, longitude), np.where(valid, field[name], np.nan),
                                     bounds_error=False)(places[:, 1::-1])/KNOT for name in "uv")
     shown = np.isfinite(u) & np.isfinite(v)
-    ax.barbs(places[shown, 0], places[shown, 1], u[shown], v[shown], transform=plate, length=S.BARB_LENGTH["hkor"]*BARB_LENGTH_FACTOR,
-             linewidth=BARB_WIDTH, color=BARB_COLOR, zorder=6, sizes=S.BARB_SIZES)
+    ax.barbs(places[shown, 0], places[shown, 1], u[shown], v[shown], transform=plate, length=S.BARB_LENGTH["hkor"],
+             linewidth=S.BARB_WIDTH, color=BARB_COLOR, zorder=6, sizes=S.BARB_SIZES)
 
-    halo = [withStroke(linewidth=1.6, foreground="white")]
-    for letter, color, high in (("H", "#0000cd", True), ("L", "red", False)):
+    # The mark, letter and value of plotter's centers (its fs() is 1.25 on the Korea map), in the MSLP chart's colours.
+    halo = [withStroke(linewidth=1.2, foreground=(1, 1, 1, .7))]
+    for letter, color, high in (("H", "blue", True), ("L", "red", False)):
         for _, j, i, value in centers(field, pressure, contour_steps(theta)[0], high):
             if spec["xlim"][0] < x[j, i] < spec["xlim"][1] and spec["ylim"][0] < y[j, i] < spec["ylim"][1]:
-                ax.text(x[j, i], y[j, i], letter, color=color, fontsize=12, family=P.KMA_SERIF, ha="center", va="bottom",
-                        zorder=8, clip_on=True, path_effects=halo)
-                ax.text(x[j, i], y[j, i], f"{value:.0f}", color=color, fontsize=9.5, ha="center", va="top", zorder=8,
-                        clip_on=True, path_effects=halo)
+                for marker, size in (("o", S.CENTER_MARKER_SIZE), ("x", S.CENTER_MARKER_SIZE*.7)):
+                    ax.add_artist(Line2D([x[j, i]], [y[j, i]], color=color, marker=marker, markersize=size, markerfacecolor="none",
+                                         markeredgewidth=S.CENTER_MARKER_WIDTH, zorder=9))
+                for text, offset, size, side in ((letter, 5, 10.5, "bottom"), (f"{value:.0f}", -5, 8.7, "top")):
+                    ax.annotate(text, (x[j, i], y[j, i]), xytext=(0, offset), textcoords="offset points", color=color,
+                                fontsize=size*1.25, ha="center", va=side, zorder=9, annotation_clip=False,
+                                path_effects=halo, clip_on=True).set_clip_path(ax.patch)
 
     bar_axes = figure.add_axes(axes_box(layout["bar"]))
     colors = ScalarMappable(BoundaryNorm(PV_LEVELS, len(PV_COLORS)), ListedColormap(PV_COLORS))
