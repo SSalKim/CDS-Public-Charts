@@ -88,6 +88,11 @@ def image_prefix(model, cycle, domain, *, coarse=False):
     return "ecmw1" if fine else "ecmw2"
 
 
+def image_subject(product, domain):
+    """The map and product part of a chart's file name; the isentropic charts are korea_isen_300K (12-24, user)."""
+    return f"korea_isen_{product[4:]}K" if isentropic(product) else f"{domain}_{product}"
+
+
 MAX_IMAGE_BYTES = 14_000_000_000
 PIPELINE_VERSION = 7
 WINTER_DIAGNOSTIC_CUTOVER = "2026111800"

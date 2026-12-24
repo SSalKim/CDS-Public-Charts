@@ -44,6 +44,14 @@ class EcmwfNameTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 r2.split_manifest(self.manifest(model, cycle, stored))
 
+    def test_the_isentropic_charts_are_named_by_their_surface(self):
+        stored = r2.image_name("ecmwf", MAIN, 24, "isen300", "hkor", SHA)
+        self.assertEqual(stored, f"ecmw1_korea_isen_300K_s024_{MAIN}_{SHA[:16]}.webp")
+        self.assertTrue(r2_keys.PATTERN.fullmatch(r2.image_key("ecmwf", MAIN, stored)))
+        manifest = self.manifest("ecmwf", MAIN, stored)
+        manifest["charts"][0]["product"] = "isen300"
+        self.assertEqual(r2.split_manifest(manifest)[1][f"ecmwf/{MAIN}"]["charts"][0][1:3], ["hkor", "isen300"])
+
     def test_single_and_packed_uploads_name_a_coarse_map_alike(self):
         client = mock.Mock()
         mirror = r2.ImageMirror(lambda: client, emit=lambda item: None)

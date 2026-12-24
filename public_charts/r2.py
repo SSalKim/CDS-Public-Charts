@@ -52,8 +52,10 @@ EXTRA_FIELDS = ("kma_confirmed_at", "kma_reference_hour", "r2", "pack")
 MODELS = "|".join(map(re.escape, policy.RETENTION))
 RUN_PATTERN = re.compile(rf"({MODELS})/\d{{10}}\Z")
 # charts/{model}/{cycle}/{prefix}_{domain}_{product}_s{HHH}_{cycle}_{digest}.webp, immutable. The prefix is the
-# model, or the grid of an ECMWF chart (policy.image_prefix).
-IMAGE_NAME = re.compile(rf"({MODELS}|{'|'.join(policy.ECMWF_IMAGE_PREFIXES)})_(asia|hkor)_([a-z0-9]+)_s(\d{{3}})_(\d{{10}})_([a-f0-9]{{16}})\.webp\Z")
+# model, or the grid of an ECMWF chart (policy.image_prefix). {domain}_{product} of the isentropic charts is
+# korea_isen_{theta}K (policy.image_subject); their rows keep the domain hkor and the product isen{theta}.
+IMAGE_NAME = re.compile(rf"({MODELS}|{'|'.join(policy.ECMWF_IMAGE_PREFIXES)})_(?:(asia|hkor)_([a-z0-9]+)|korea_isen_\d{{3}}K)"
+                        r"_s(\d{3})_(\d{10})_([a-f0-9]{16})\.webp\Z")
 KEY_PATTERN = r2_keys.PATTERN   # object names are declared in r2_keys.py
 IMAGE_MODES = ("off", "dual", "only")
 # Image packs: "dual" stores every image on its own and in a pack, "only" in a pack alone.
@@ -298,7 +300,7 @@ def is_r2_row(row):
 
 
 def image_name(model, cycle, hour, product, domain, sha256, *, coarse=False):
-    name = f"{policy.image_prefix(model, cycle, domain, coarse=coarse)}_{domain}_{product}_s{int(hour):03}_{cycle}_{sha256[:16]}.webp"
+    name = f"{policy.image_prefix(model, cycle, domain, coarse=coarse)}_{policy.image_subject(product, domain)}_s{int(hour):03}_{cycle}_{sha256[:16]}.webp"
     if not IMAGE_NAME.fullmatch(name) or not re.fullmatch(r"[a-f0-9]{64}", sha256 or ""):
         raise ValueError("Invalid chart image identity")
     return name
