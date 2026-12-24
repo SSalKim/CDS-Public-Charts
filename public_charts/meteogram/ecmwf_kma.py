@@ -77,6 +77,8 @@ class KmaEcmwfFiles:
         # True: the last attempt runs on however slow it is. The ingest turns it off while it can hand a
         # trickling transfer over to another runner.
         self.patient = True
+        self.tick = None    # called before each attempt and as bytes arrive: the ingest's heartbeat
+        self._one = threading.Lock()
         self.sleep = sleep or time.sleep
         self.bytes = self.requests = 0
         # After an HTTP 403 (daily quota spent) no request is sent until the reset instead of one a minute.
@@ -84,9 +86,15 @@ class KmaEcmwfFiles:
         self.now = lambda: datetime.now(timezone.utc)
 
     def get(self, cycle, lead, grid="asia"):
-        """``grid``: "asia" (0.1 deg, the default) or "nhem" (0.25 deg, the charts' hemisphere file)."""
+        """``grid``: "asia" (0.1 deg, the default) or "nhem" (0.25 deg, the charts' hemisphere file).
+        One file at a time: the collector's parallel workers queue here (three transfers at once fell to
+        0.1-0.5 MB/s, 12-18)."""
         if not self.auth_key:
             raise KmaEcmwfError("KMA_APIHUB_AUTH_KEY is not set")
+        with self._one:
+            return self._get(cycle, lead, grid)
+
+    def _get(self, cycle, lead, grid):
         if self.blocked_until is not None:
             if self.now() < self.blocked_until:
                 raise base.SourceDeferred("kma_ecmwf_quota_wait")
@@ -116,6 +124,8 @@ class KmaEcmwfFiles:
     def _download(self, params, target, limit=MAX_BYTES, grid="asia", context=None):
         from ..apihub_ecmwf import CHUNK_BYTES, FILE_BYTES, READ_TIMEOUT, SlowTransfer, check_rate, note_rate
         for attempt in range(ATTEMPTS):
+            if self.tick is not None:
+                self.tick()
             started, size = time.monotonic(), 0
             try:
                 response = self.session.get(BASE, params=params, timeout=(10, READ_TIMEOUT), stream=True)
@@ -142,6 +152,8 @@ class KmaEcmwfFiles:
                             # A trickling transfer is cut and asked again (apihub_ecmwf.SLOW_AFTER_SECONDS).
                             check_rate(size, started, guard=not self.patient or attempt < ATTEMPTS - 1,
                                        total=FILE_BYTES.get(grid))
+                            if self.tick is not None:
+                                self.tick()
                 note_rate(size, started)
                 self.requests += 1
                 return size, head

@@ -15,7 +15,8 @@ collector and the chart pipeline no longer download the same ~68 MB file:
 * ``isen-{lead}``  temperature and wind on every level plus surface pressure around Korea for the isentropic
                    charts (12-24, ``isentropic.stage_fields``), for ``isentropic_leads(cycle)``.
 * ``done.json``    which leads are staged, which the ingest gave up on, and a heartbeat. A consumer
-                   that finds no object waits while the heartbeat is fresh and downloads itself
+                   that finds no object waits while the heartbeat is fresh (it also beats inside a
+                   download, 12-25) and downloads itself
                    otherwise, so a dead ingest costs nothing but the old duplicate download. The
                    charts also stop waiting when no lead was staged for ``STALL_SECONDS``.
 """
@@ -44,7 +45,9 @@ NHEM_LEADS = tuple(range(240, 361, NHEM_WINDOW))
 FRESH_SECONDS = 360
 # A chart consumer stops waiting for a lead when the ingest has staged nothing for this long although
 # its heartbeat is fresh (stuck on connection timeouts: 12-21 00Z it heartbeat for 55 min without a lead).
-STALL_SECONDS = 300
+# Longer than one hand-over to another runner (~3 min to give up, 20-70 s to start, the first file), so the
+# charts do not start the same downloads next to the new runner (300 s until 12-25).
+STALL_SECONDS = 480
 IMMUTABLE = "public, max-age=31536000, immutable"
 FRESH = "no-cache"
 MAX_BYTES = 48 * 1024 * 1024

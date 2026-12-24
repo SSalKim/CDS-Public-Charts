@@ -178,6 +178,8 @@ class Ingest:
         self.attempts = {}
         self.nhem_attempts, self.isen_attempts = {}, {}
         self.last_beat = {}
+        self.working = None         # the cycle whose files are being downloaded (``tick``)
+        files.tick = self.tick
         self.unpublished = {}       # (cycle, chart lead) -> clock() when it was asked for ahead of its turn
         self.delay, self.deferrals = POLL_SECONDS, 0
         self.asked_at = None        # clock() when the current file was asked for
@@ -217,6 +219,19 @@ class Ingest:
                                                                     if stage.isentropic_leads(cycle) else ())),
                          cache_control=stage.FRESH, content_type="application/json")
         self.last_beat[cycle] = self.clock()
+
+    def tick(self):
+        """Heartbeat from inside a download. One file can take minutes, and a list older than
+        ``stage.FRESH_SECONDS`` reads as a dead ingest: on 12-24 12Z the Meteogram then downloaded 31 of the
+        files itself, up to four at once, while this job waited for one."""
+        cycle = self.working
+        if cycle is None or self.clock() - self.last_beat.get(cycle, -1e9) < HEARTBEAT_SECONDS:
+            return
+        try:
+            self.beat(cycle)
+        except Exception as error:   # a heartbeat that could not be written never costs the download
+            self.last_beat[cycle] = self.clock()
+            self.emit({"event": "ecmwf_ingest_beat_failed", "cycle": cycle, "error": type(error).__name__})
 
     # --- one lead ---------------------------------------------------------------------------
     def stage_lead(self, cycle, lead):
@@ -376,6 +391,7 @@ class Ingest:
     def pass_cycle(self, cycle, deadline):
         """Stage every published lead of ``cycle`` in order; returns True when all are staged or given up."""
         record = self.load(cycle)
+        self.working = cycle
         self.stage_nhem(cycle, deadline)
         tried = set()    # leads that failed in this pass: asked for again in the next one
         while (lead := self.next_lead(cycle, tried)) is not None:
