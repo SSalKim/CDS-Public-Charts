@@ -1,25 +1,34 @@
 """Isentropic charts: potential vorticity, pressure and wind on a potential temperature surface.
 
-Samples only (user, 12-24): not part of the chart products. PV is computed on the pressure levels
+ECMWF 00/12 UTC, Korea map only, from the APIHUB 0.1 deg Asia files (user, 12-24; ``policy.isentropic_products``).
+The ingest cuts the inputs once per lead (``stage_fields``) and the chart runs draw them (``produce``). PV is computed on the pressure levels
 (``-g[(f + zeta) dtheta/dp - dv/dp dtheta/dx + du/dp dtheta/dy]``) and interpolated in ln p to the
-highest crossing of the surface. Where the surface lies below the model's ground it is left out (gray).
+highest crossing of the surface. Where the surface lies below the model's ground it is left out (white, as on KMA's charts).
 """
 import os
+from pathlib import Path
 import time
 
 import eccodes
 import numpy as np
 from scipy.interpolate import RegularGridInterpolator
-from scipy.ndimage import gaussian_filter, maximum_filter, minimum_filter
+from scipy.ndimage import gaussian_filter
+
+from . import policy
 
 EARTH_RADIUS, OMEGA, GRAVITY, KAPPA = 6371229., 7.292115e-5, 9.80665, 287.04/1004.64
 BOX = (28., 46., 114., 139.)     # south, north, west, east: the Korea map with a margin
 TOP_HPA = 150
+SOURCE_NOTE = "Data sourced from ECMWF (CC BY 4.0)"
 KNOT = .514444
 PRESSURE_SMOOTH_KM = 25
-CENTER_DEGREES = 1.6
-GROUND_COLOR = "#d4d4d4"
 BARB_COLOR = "#8b0000"
+BARB_WIDTH, BARB_LENGTH_FACTOR = .6, 1.15
+# Pressure contours by surface (lowest theta: line step, bold step, label step in hPa). The upper surfaces are
+# nearly level, so KMA draws them more closely; read off its KIM charts (265-300 K and 345 K).
+CONTOURS = ((330, (4, 16, 8)), (315, (10, 40, 20)), (0, (20, 80, 40)))
+# H and L: highest and lowest pressure within the radius, standing out by this share of the line step.
+CENTER_RADIUS_KM, CENTER_PROMINENCE, CENTER_SPACING_KM, CENTER_LIMIT = 110, .3, 200, 5
 PV_LEVELS = np.arange(0, 10.01, .5)
 # Colour bar pixels of KMA's KIM isentropic chart, low to high.
 PV_COLORS = ("#e5e5ff", "#ccccff", "#b2b2ff", "#7f7fff", "#ccff7f", "#99ff66", "#66f24c", "#33e533", "#ffffcd", "#ffff9b",
@@ -58,6 +67,41 @@ def read(path, box=BOX, top=TOP_HPA):
     return *axes, fields, surface
 
 
+def stage_fields(path):
+    """The inputs of ``on_surface`` from one APIHUB Asia file, as the ingest stages them (ecmwf_stage.pack)."""
+    from .sources import Decoded
+    latitude, longitude, fields, surface = read(path)
+    flat = {"sp": surface, **{f"{name}{level}": value for name, levels in fields.items() for level, value in levels.items()}}
+    return {key: Decoded(np.asarray(value, np.float32), latitude, longitude, {}) for key, value in flat.items()}
+
+
+def unstage(decoded):
+    """The ``on_surface`` inputs back from staged fields."""
+    fields = {"t": {}, "u": {}, "v": {}}
+    for key, field in decoded.items():
+        if key != "sp":
+            fields[key[0]][int(key[1:])] = field.values.astype(np.float64)
+    return decoded["sp"].latitude, decoded["sp"].longitude, fields, decoded["sp"].values
+
+
+def staged_inputs(cycle, hour, root):
+    """The staged inputs of a lead, kept in its workspace; NotReady until the ingest has staged them. They are
+    never downloaded here: the file is 68 MB, and the ingest fetches a missing one again."""
+    from . import ecmwf_stage, r2
+    from .sources import NotReady
+    kept = Path(root) / f"isentropic-{cycle}-{hour:03}.npz"
+    if not kept.exists():
+        blob = ecmwf_stage.public_get(r2.PUBLIC_BASE)(ecmwf_stage.lead_key("isen", cycle, hour))
+        if not blob:
+            raise NotReady(f"ECMWF isentropic inputs of {cycle} +{hour}h are not staged")
+        ecmwf_stage.unpack(blob, cycle, hour)
+        temporary = kept.with_suffix(f".{os.getpid()}.tmp")
+        kept.parent.mkdir(parents=True, exist_ok=True)
+        temporary.write_bytes(blob)
+        temporary.replace(kept)
+    return unstage(ecmwf_stage.unpack(kept.read_bytes(), cycle, hour))
+
+
 def on_surface(latitude, longitude, fields, surface_pressure, theta):
     """Pressure (hPa), PV (PVU) and wind (m/s) on ``theta``; ``valid`` is False where it is below ground."""
     levels = sorted(set(fields["t"]) & set(fields["u"]) & set(fields["v"]))      # top first
@@ -92,8 +136,20 @@ def on_surface(latitude, longitude, fields, surface_pressure, theta):
             "valid": valid}
 
 
-def draw(field, theta, cycle, hour, model_name, source_note, target, *, scale=2):
-    """One Korea chart as PNG, ``scale`` times the size of the public charts."""
+def contour_steps(theta):
+    return next(steps for lowest, steps in CONTOURS if theta >= lowest)
+
+
+def centers(field, pressure, step, high):
+    """Pressure centres on the surface, strongest first: (strength, row, column, hPa)."""
+    from . import plotter as P
+    found = P.extrema_candidates(pressure, field["latitude"], field["longitude"], CENTER_RADIUS_KM, CENTER_PROMINENCE*step,
+                                 high, field["valid"])
+    return P.spaced_centers(found, field["latitude"], field["longitude"], CENTER_SPACING_KM, CENTER_LIMIT)
+
+
+def draw(field, theta, cycle, hour, model_name, source_note, *, scale=1):
+    """One Korea chart (RGB image), ``scale`` times the size of the public charts."""
     from . import plotter as P, chart_style as S
     from .dates import parse_cycle
     import cartopy.crs as ccrs
@@ -101,6 +157,7 @@ def draw(field, theta, cycle, hour, model_name, source_note, target, *, scale=2)
     from matplotlib import pyplot as plt
     from matplotlib.cm import ScalarMappable
     from matplotlib.colors import BoundaryNorm, ListedColormap
+    from matplotlib.patheffects import withStroke
     from matplotlib.ticker import FixedLocator
     from PIL import Image
     spec, layout = S.map_spec("hkor", cycle, S.PUBLIC_PROFILE), S.kim_layout("hkor", "gph500")
@@ -114,7 +171,7 @@ def draw(field, theta, cycle, hour, model_name, source_note, target, *, scale=2)
     ax.set_xlim(*spec["xlim"])
     ax.set_ylim(*spec["ylim"])
     ax.set_aspect("auto")
-    ax.set_facecolor(GROUND_COLOR)
+    ax.set_facecolor("white")
     def line_feature(category, name, resolution):
         ax.add_feature(cfeature.NaturalEarthFeature(category, name, resolution, edgecolor="black", facecolor="none"),
                        linewidth=.5, zorder=4)
@@ -131,18 +188,19 @@ def draw(field, theta, cycle, hour, model_name, source_note, target, *, scale=2)
     latitude, longitude, valid = field["latitude"], field["longitude"], field["valid"]
     points = projection.transform_points(plate, *np.meshgrid(longitude, latitude))
     x, y = points[..., 0], points[..., 1]
-    # Negative PV is white, as on KMA's chart; below ground the gray background shows.
+    # Negative PV is white, as on KMA's chart, and so is the ground.
     ax.contourf(x, y, np.ma.masked_where(~valid, np.clip(field["pv"], -1, 9.999)), levels=[-2, *PV_LEVELS],
                 colors=["white", *PV_COLORS], zorder=1)
     sigma = P.contour_sigma(latitude, longitude, PRESSURE_SMOOTH_KM, spec["center"][1])
     share = np.maximum(gaussian_filter(valid.astype(float), sigma), 1e-6)
     pressure = gaussian_filter(np.where(valid, field["pressure"], 0), sigma)/share
     if valid.any():
-        for bold in (False, True):
-            levels = [level for level in range(100, 1100, 20) if (level % 80 == 0) == bold]
-            lines = ax.contour(x, y, np.ma.masked_where(~valid, pressure), levels=levels, colors="black",
-                               linewidths=1.1 if bold else .55, zorder=5)
-            ax.clabel(lines, fmt="%.0f", fontsize=8.5, inline=True, inline_spacing=2)
+        step, thick, labelled = contour_steps(theta)
+        shown = np.ma.masked_where(~valid, pressure)
+        lines = ax.contour(x, y, shown, levels=range(100, 1100, step), colors="black", zorder=5,
+                           linewidths=[1.2 if level % thick == 0 else .55 for level in range(100, 1100, step)])
+        ax.clabel(lines, [level for level in lines.levels if level % labelled == 0], fmt="%.0f", fontsize=8.5,
+                  inline=True, inline_spacing=2)
 
     row_degrees, column_degrees = S.barb_spacing("hkor", cycle)
     metres = np.pi*spec["radius"]/180
@@ -153,19 +211,17 @@ def draw(field, theta, cycle, hour, model_name, source_note, target, *, scale=2)
     u, v = (RegularGridInterpolator((latitude, longitude), np.where(valid, field[name], np.nan),
                                     bounds_error=False)(places[:, 1::-1])/KNOT for name in "uv")
     shown = np.isfinite(u) & np.isfinite(v)
-    ax.barbs(places[shown, 0], places[shown, 1], u[shown], v[shown], transform=plate, length=S.BARB_LENGTH["hkor"],
-             linewidth=S.BARB_WIDTH, color=BARB_COLOR, zorder=6, sizes=S.BARB_SIZES)
+    ax.barbs(places[shown, 0], places[shown, 1], u[shown], v[shown], transform=plate, length=S.BARB_LENGTH["hkor"]*BARB_LENGTH_FACTOR,
+             linewidth=BARB_WIDTH, color=BARB_COLOR, zorder=6, sizes=S.BARB_SIZES)
 
-    reach = 2*round(CENTER_DEGREES/abs(latitude[1]-latitude[0]))+1
-    for letter, color, extreme, outside in (("H", "#0000cd", maximum_filter, -np.inf), ("L", "red", minimum_filter, np.inf)):
-        value = np.where(valid, pressure, outside)
-        for j, i in zip(*np.nonzero((value == extreme(value, reach)) & valid)):
-            across = (x[j, i]-spec["xlim"][0])/np.ptp(spec["xlim"])
-            along = (y[j, i]-spec["ylim"][0])/np.ptp(spec["ylim"])
-            if not (.03 < across < .97 and .06 < along < .96) or not valid[max(j-3, 0):j+4, max(i-3, 0):i+4].all():
-                continue
-            ax.text(x[j, i], y[j, i], letter, color=color, fontsize=11, family=P.KMA_SERIF, ha="center", va="bottom", zorder=8)
-            ax.text(x[j, i], y[j, i], f"{pressure[j, i]:.0f}", color=color, fontsize=9.5, ha="center", va="top", zorder=8)
+    halo = [withStroke(linewidth=1.6, foreground="white")]
+    for letter, color, high in (("H", "#0000cd", True), ("L", "red", False)):
+        for _, j, i, value in centers(field, pressure, contour_steps(theta)[0], high):
+            if spec["xlim"][0] < x[j, i] < spec["xlim"][1] and spec["ylim"][0] < y[j, i] < spec["ylim"][1]:
+                ax.text(x[j, i], y[j, i], letter, color=color, fontsize=12, family=P.KMA_SERIF, ha="center", va="bottom",
+                        zorder=8, clip_on=True, path_effects=halo)
+                ax.text(x[j, i], y[j, i], f"{value:.0f}", color=color, fontsize=9.5, ha="center", va="top", zorder=8,
+                        clip_on=True, path_effects=halo)
 
     bar_axes = figure.add_axes(axes_box(layout["bar"]))
     colors = ScalarMappable(BoundaryNorm(PV_LEVELS, len(PV_COLORS)), ListedColormap(PV_COLORS))
@@ -177,7 +233,7 @@ def draw(field, theta, cycle, hour, model_name, source_note, target, *, scale=2)
                         family=P.KMA_SERIF)
     style = S.KIM_TYPE["hkor"]
     for text, part, color in ((model_name, "model", "#0000ff"),
-                              (f"PV(PVU) and Pressure(hPa) at Isentropic Surface ({theta} K)", "title", "black")):
+                              (f"PV(PVU) and Pressure(hPa) at Isentropic Field ({theta} K)", "title", "black")):
         P.kma_text(figure, canvas, text, style[part], P.KMA_SERIF, weight="bold", x=style[part]["x"],
                    baseline=style[part]["baseline"], color=color, gid=part, limit=canvas[0]-2)
     P.kma_time_footer(figure, canvas, style, parse_cycle(cycle), hour)
@@ -187,7 +243,8 @@ def draw(field, theta, cycle, hour, model_name, source_note, target, *, scale=2)
     figure.canvas.draw()
     image = Image.fromarray(np.asarray(figure.canvas.buffer_rgba())).convert("RGB")
     plt.close(figure)
-    image.resize((canvas[0]*scale, canvas[1]*scale), Image.Resampling.LANCZOS).save(target)
+    size = canvas[0]*scale, canvas[1]*scale
+    return image if image.size == size else image.resize(size, Image.Resampling.LANCZOS)
 
 
 def samples(files, cycle, leads, thetas, folder, emit):
@@ -204,8 +261,8 @@ def samples(files, cycle, leads, thetas, folder, emit):
                 os.unlink(path)
             for theta in thetas:
                 field = on_surface(*inputs, theta)
-                draw(field, theta, cycle, lead, "ECMWF IFS 0.1\u00b0 (TCo1279 L137)", "Data sourced from ECMWF (CC BY 4.0)",
-                     os.path.join(folder, f"ecmw1_hkor_isen{theta}_s{lead:03}_{cycle}.png"))
+                image = draw(field, theta, cycle, lead, policy.chart_title("ecmwf", cycle, field["latitude"]), SOURCE_NOTE, scale=2)
+                image.save(os.path.join(folder, f"ecmw1_hkor_isen{theta}_s{lead:03}_{cycle}.png"))
             emit({"event": "isentropic_lead", "cycle": cycle, "lead": lead, "levels": len(inputs[2]["t"]),
                   "seconds": round(time.monotonic()-started, 1)})
         except Exception as error:      # one lead's failure leaves the others; the message never holds the URL

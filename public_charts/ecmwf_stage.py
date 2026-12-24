@@ -12,6 +12,8 @@ collector and the chart pipeline no longer download the same ~68 MB file:
 * ``nhem-{lead}``  the chart decode of the 0.25 deg hemisphere file (166 MB) for ``NHEM_LEADS`` (12-22):
                    the chart runs downloaded it themselves, 18-22 times a cycle for 11 files, and on
                    12-22 00Z could not connect to APIHUB at all while the ingest could.
+* ``isen-{lead}``  temperature and wind on every level plus surface pressure around Korea for the isentropic
+                   charts (12-24, ``isentropic.stage_fields``), for ``isentropic_leads(cycle)``.
 * ``done.json``    which leads are staged, which the ingest gave up on, and a heartbeat. A consumer
                    that finds no object waits while the heartbeat is fresh and downloads itself
                    otherwise, so a dead ingest costs nothing but the old duplicate download. The
@@ -53,6 +55,11 @@ def lead_key(kind, cycle, lead):
 
 
 done_key = r2_keys.STAGE_ECMWF_DONE
+
+
+def isentropic_leads(cycle):
+    from . import policy
+    return policy.hours("ecmwf", cycle) if policy.isentropic_products("ecmwf", cycle) else ()
 
 
 def chart_lead(lead):
@@ -103,9 +110,11 @@ def unpack(blob, cycle, lead):
                              item["m"]) for key, item in header["fields"].items()}
 
 
-def state_body(cycle, leads, failed, complete, now=None, progress=None, nhem=None, nhem_failed=(), handovers=None):
+def state_body(cycle, leads, failed, complete, now=None, progress=None, nhem=None, nhem_failed=(), handovers=None,
+               isen=None, isen_failed=()):
     """``progress``: when the ingest last staged a lead of this cycle (None before the first).
     ``nhem``: the staged hemisphere leads (None: an ingest that does not collect them).
+    ``isen``: the staged isentropic inputs (None: a cycle without them).
     ``handovers``: {"count", "at"} of runs that left this cycle to another runner over failed
     connections since its last staged lead (ecmwf_ingest), or None."""
     now = now or datetime.now(timezone.utc)
@@ -117,6 +126,8 @@ def state_body(cycle, leads, failed, complete, now=None, progress=None, nhem=Non
         record["progress"] = progress.isoformat(timespec="seconds")
     if nhem is not None:
         record["nhem"], record["nhem_failed"] = sorted(nhem), sorted(nhem_failed)
+    if isen is not None:
+        record["isen"], record["isen_failed"] = sorted(isen), sorted(isen_failed)
     return json.dumps(r2_refusals.mark(record), separators=(",", ":")).encode("utf-8")
 
 

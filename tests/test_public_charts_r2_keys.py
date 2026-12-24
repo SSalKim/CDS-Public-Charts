@@ -245,7 +245,7 @@ class GuardTests(unittest.TestCase):
     def test_replay_124_keys_built_beside_the_registry(self):
         found = self.changed("public_charts/ecmwf_stage.py", "return r2_keys.STAGE_ECMWF_LEAD(cycle, kind, lead)",
                              'return f"stage/ecmwf/{cycle}/{kind}-{lead:03}.npz"')
-        self.assertEqual(sum("ecmwf_ingest.py" in item for item in found), 3, found)   # every lead upload
+        self.assertEqual(sum("ecmwf_ingest.py" in item for item in found), 4, found)   # every lead upload
         found = self.changed("public_charts/ecmwf_stage.py", "return r2_keys.STAGE_ECMWF_LEAD(cycle, kind, lead)",
                              'return f"{PREFIX}{cycle}/{kind}-{lead:03}.npz"')
         self.assertEqual(sum("ecmwf_ingest.py" in item for item in found), 3, found)
