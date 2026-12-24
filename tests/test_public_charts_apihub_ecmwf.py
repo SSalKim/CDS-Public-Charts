@@ -270,7 +270,6 @@ class ApihubEcmwfTest(unittest.TestCase):
             apihub.check_rate(60_000_000, 0.0, total=total)            # slow, but nearly there
             with self.assertRaises(apihub.SlowTransfer):
                 apihub.check_rate(18_000_000, 0.0, total=total)        # 170 s to go, a new one takes about 30
-            self.assertEqual(len(rates), 1)                            # a cut attempt counts as a sample
             with self.assertRaises(apihub.SlowTransfer):
                 apihub.check_rate(18_000_000, 0.0)                     # unknown size
             rates.extend([300_000.0] * 5)
@@ -279,9 +278,9 @@ class ApihubEcmwfTest(unittest.TestCase):
             with self.assertRaises(apihub.SlowTransfer):
                 apihub.check_rate(40_000_000, 0.0, total=total)        # this one only: 43 s against 8
             apihub.note_rate(100, 0.0)                                 # a "not exist" answer is no sample
-            self.assertEqual(rates[-1], 40_000_000 / 61.0)
+            self.assertEqual(list(rates), [9_000_000.0] * 5)
             self.assertTrue(issubclass(apihub.SlowTransfer, requests.RequestException))
-        with mock.patch.object(apihub.time, "monotonic", lambda: 30.0):
+        with mock.patch.object(apihub.time, "monotonic", lambda: 20.0):
             apihub.check_rate(1024, 0.0)                               # too early to judge
 
     def test_apihub_cycles_are_probed_every_minute_from_6_45(self):

@@ -157,7 +157,7 @@ class IngestTest(unittest.TestCase):
         now = datetime(2026, 12, 13, 19, 0, tzinfo=timezone.utc)
         errors, clock, staged, asked = dict(errors), [0.0], [], []
         with tempfile.TemporaryDirectory() as out:
-            job = ecmwf_ingest.Ingest(collector.LocalStorage(out), None, now=lambda: now, clock=lambda: clock[0],
+            job = ecmwf_ingest.Ingest(collector.LocalStorage(out), mock.Mock(), now=lambda: now, clock=lambda: clock[0],
                                       sleep=lambda s: clock.__setitem__(0, clock[0] + s), emit=lambda event: None)
 
             def stage_lead(cycle, lead):
@@ -404,6 +404,105 @@ class IngestTest(unittest.TestCase):
             self.assertEqual(session.replies, [])
             self.assertEqual(files.requests, 1)
 
+    def trickling_files(self, work, clock, events, patient):
+        """Every transfer brings 1 MB in 10 s; KmaEcmwfFiles over it."""
+        from public_charts.meteogram.ecmwf_kma import KmaEcmwfFiles
+        body = [b"GRIB" + b"x" * 999_996] + [b"x" * 1_000_000] * 67
+
+        class Response:
+            status_code = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def iter_content(self, size):
+                for chunk in body:
+                    clock[0] += 10.0
+                    yield chunk
+        files = KmaEcmwfFiles(mock.Mock(get=lambda *args, **kwargs: Response()), "SECRET", work,
+                              sleep=lambda s: None, emit=events.append)
+        files.patient = patient
+        return files
+
+    def test_the_last_attempt_is_cut_only_while_another_runner_can_take_over(self):
+        for patient in (False, True):
+            clock, events = [0.0], []
+            with tempfile.TemporaryDirectory() as work, \
+                    mock.patch.object(apihub_ecmwf, "_rates", type(apihub_ecmwf._rates)(maxlen=5)), \
+                    mock.patch.object(apihub_ecmwf.time, "monotonic", lambda: clock[0]):
+                files = self.trickling_files(work, clock, events, patient)
+                if patient:
+                    self.assertEqual(os.path.getsize(files.get(CYCLE, 174)), 68_000_000)
+                else:
+                    with self.assertRaises(base.SourceDeferred) as caught:
+                        files.get(CYCLE, 174)
+                    self.assertEqual(caught.exception.reason, ecmwf_ingest.SLOW_REASON)
+                    self.assertLess(clock[0], 120)
+                    self.assertEqual(os.listdir(work), [])
+            self.assertEqual([event["attempt"] for event in events], [1, 2] if patient else [1, 2, 3])
+            self.assertEqual({(event["error"], event["lead"], event["bytes"]) for event in events},
+                             {("SlowTransfer", 174, 3_000_000)})
+            self.assertNotIn("SECRET", json.dumps(events))
+
+    def slow_run(self, storage, clock, successor=True, slow=(3,), deadline=3300.0):
+        """One ingest run that gets the ``slow`` leads only at a trickle: 80 s for three cut attempts, 300 s
+        when the last one may run on; other files take 8 s."""
+        class Files(FakeFiles):
+            patient = False
+
+            def get(files, cycle, lead, grid="asia"):
+                if lead in slow:
+                    clock[0] += 300.0 if files.patient else 80.0
+                    if not files.patient:
+                        raise base.SourceDeferred(ecmwf_ingest.SLOW_REASON)
+                else:
+                    clock[0] += 8.0
+                return super().get(cycle, lead, grid)
+
+        work = tempfile.TemporaryDirectory()
+        self.addCleanup(work.cleanup)
+        events, started = [], clock[0]
+        now = datetime(2026, 12, 13, 19, 0, tzinfo=timezone.utc)
+        job = ecmwf_ingest.Ingest(storage, Files(work.name), now=lambda: now + timedelta(seconds=clock[0]),
+                                  clock=lambda: clock[0], sleep=lambda s: clock.__setitem__(0, clock[0] + s),
+                                  emit=events.append, successor=lambda: successor, start=lambda: False)
+        with mock.patch.object(ecmwf_ingest, "addresses", return_value=[]), \
+                mock.patch.object(mg, "leads", lambda model, cycle: [0, 3, 6]):
+            job.run(deadline=started + deadline, order=[CYCLE])
+        return job, events, clock[0] - started
+
+    def test_a_trickling_file_hands_the_cycle_over_and_the_third_runner_waits_for_it(self):
+        with tempfile.TemporaryDirectory() as out:
+            storage, clock = collector.LocalStorage(out), [0.0]
+            for count in (1, 2):
+                job, events, seconds = self.slow_run(storage, clock)
+                self.assertTrue(job.stuck)
+                self.assertLess(seconds, 240)
+                self.assertEqual(json.loads(storage.get(stage.done_key(CYCLE)))["handovers"]["count"], count)
+            # Slow on two runners: the server is slow for everyone, so the third takes the file as it comes.
+            job, events, _ = self.slow_run(storage, clock)
+            self.assertFalse(job.stuck)
+            self.assertEqual(sorted(job.state[CYCLE]["leads"]), [0, 3, 6])
+            self.assertTrue(json.loads(storage.get(stage.done_key(CYCLE)))["complete"])
+
+    def test_the_next_runner_gets_the_trickling_file_at_once(self):
+        with tempfile.TemporaryDirectory() as out:
+            storage, clock = collector.LocalStorage(out), [0.0]
+            self.assertTrue(self.slow_run(storage, clock)[0].stuck)
+            job, _, seconds = self.slow_run(storage, clock, slow=())
+            self.assertEqual(sorted(job.state[CYCLE]["leads"]), [0, 3, 6])
+            self.assertLess(seconds, 30)
+
+    def test_without_another_runner_a_trickling_file_is_taken_as_it_comes(self):
+        with tempfile.TemporaryDirectory() as out:
+            job, events, _ = self.slow_run(collector.LocalStorage(out), [0.0], successor=False)
+            self.assertIn("ecmwf_ingest_network_stuck_staying", [event["event"] for event in events])
+            self.assertFalse(job.stuck)
+            self.assertEqual(sorted(job.state[CYCLE]["leads"]), [0, 3, 6])
+
     def test_network_failure_reasons(self):
         self.assertTrue(ecmwf_ingest.network_failure("kma_ecmwf_ConnectTimeout"))
         self.assertTrue(ecmwf_ingest.network_failure("kma_ecmwf_ChunkedEncodingError"))
@@ -534,7 +633,7 @@ class IngestTest(unittest.TestCase):
             with mock.patch.object(files, "_download", return_value=(4, b"GRIB")) as download:
                 files.get(CYCLE, 252, "nhem")
                 files.get(CYCLE, 252)
-            (nhem, _, large, _), (asia, _, small, _) = (call.args for call in download.call_args_list)
+            (nhem, _, large), (asia, _, small) = (call.args[:3] for call in download.call_args_list)
         self.assertEqual(nhem["file"], apihub_ecmwf.file_path("nhem", CYCLE, 252))
         self.assertEqual(asia["file"], apihub_ecmwf.file_path("asia", CYCLE, 252))
         self.assertEqual((large, small), (NHEM_MAX_BYTES, MAX_BYTES))
