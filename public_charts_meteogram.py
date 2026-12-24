@@ -10,6 +10,7 @@
   python public_charts_meteogram.py weathernext [--minutes 50] [--dry-run]    (needs GCP_SA_KEY and both R2 buckets; private bucket only)
   python public_charts_meteogram.py weathernext-daily [--cycle YYYYMMDDHH]    (needs GCP_SA_KEY, GCP_PROJECT_ID, GITHUB_SHA and the private bucket; costs money)
   python public_charts_meteogram.py watch-kma-ecmwf --minutes 200   (needs KMA_APIHUB_AUTH_KEY; times arrivals of today's 00/12Z run)
+  python public_charts_meteogram.py isentropic-sample --cycle YYYYMMDDHH --leads 72,75 --thetas 285,280,275 --out DIR    (needs KMA_APIHUB_AUTH_KEY; PNG files only)
 
 Without --dry-run objects go to the R2 bucket named by PUBLIC_CHARTS_R2_* (the chart bucket);
 with it they are written under --out so the workflow can upload them as an artifact.
@@ -134,6 +135,22 @@ def run_watch(args):
     return 0
 
 
+def run_isentropic_sample(args):
+    """Isentropic sample charts from the APIHUB 0.1 deg files, as PNG files under --out; writes nothing to R2."""
+    from public_charts import isentropic, weathernext_charts
+    from public_charts.meteogram import ecmwf_kma
+    key = (os.environ.get("KMA_APIHUB_AUTH_KEY") or "").strip()
+    leads, thetas = ([int(value) for value in text.split(",") if value] for text in (args.leads, args.thetas))
+    if not key or not args.cycle or not leads or not thetas:
+        raise SystemExit("isentropic-sample needs KMA_APIHUB_AUTH_KEY, --cycle, --leads and --thetas")
+    os.makedirs(args.work, exist_ok=True)
+    weathernext_charts.fetch_maps()
+    with requests.Session() as session:
+        failed = isentropic.samples(ecmwf_kma.KmaEcmwfFiles(session, key, args.work), args.cycle, leads, thetas,
+                                    args.out, emit)
+    return 1 if failed else 0
+
+
 def run_ecmwf_ingest(args, storage):
     """Download each 00/12Z APIHUB ECMWF file once as it appears and stage it on R2 (ecmwf_ingest)."""
     from public_charts.meteogram import ecmwf_ingest, ecmwf_kma
@@ -171,7 +188,8 @@ def run_dem(args, storage):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("command", choices=("collect", "stations", "dem", "probe-kma-ecmwf", "probe-kma-kim", "watch-kma-ecmwf", "ecmwf-ingest", "probe-weathernext", "weathernext",
-                                            "weathernext-cloud-check", "weathernext-upper", "weathernext-charts", "weathernext-daily"))
+                                            "weathernext-cloud-check", "weathernext-upper", "weathernext-charts", "weathernext-daily",
+                                            "isentropic-sample"))
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--out", default="meteogram-out")
     parser.add_argument("--work", default=os.environ.get("RUNNER_TEMP", "/tmp") + "/meteogram-work")
@@ -183,7 +201,10 @@ def main(argv=None):
     parser.add_argument("--no-poll", action="store_true", help="collect: one pass, then exit")
     parser.add_argument("--cycle", default="", help="weathernext-upper: the run to average, YYYYMMDDHH")
     parser.add_argument("--leads", default="", help="weathernext-upper: only these leads, comma separated")
+    parser.add_argument("--thetas", default="285,280,275", help="isentropic-sample: surfaces in K, comma separated")
     args = parser.parse_args(argv)
+    if args.command == "isentropic-sample":
+        return run_isentropic_sample(args)
     if args.command.startswith("probe-kma-"):
         return run_probe(args, None)
     if args.command == "probe-weathernext":
