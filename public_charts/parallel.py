@@ -69,6 +69,12 @@ FRONT_WINDOW = 6
 FRONT_SAMPLES = 3
 # The other pool takes the front only when its median lead time is under this share of the current one.
 FRONT_MARGIN = 0.75
+# Source errors that say this runner could not fetch an input that is there, in the time it had.
+TRANSFER_REASONS = frozenset({"source_transfer_budget","source_mirrors_transient"})
+# Recent helper leads of a model that show how long it takes, before a lead is handed over to it.
+HANDOVER_SAMPLES = 2
+# A lead handed over to the helper is left to it this long; then the GitHub runner may take it again.
+HANDOVER_SECONDS = 120
 SOURCE_DELAY_ERRORS = frozenset({"SourceDeferred", "DiagnosticDeferred"})
 
 
@@ -474,6 +480,14 @@ class LeadQueue:
         self.claimed_at = {}
         self.lead_seconds = {"local":{},"remote":{}}
         self.helper_tail = set()
+        # Models whose leads the helper takes over when the GitHub runner cannot fetch their inputs. On
+        # 2026-12-24 a runner with a slow line to DWD kept ICON +48 h for 32 minutes: each failed try kept
+        # the lead from the helper for 3 more minutes while the next try started after one, and the leads
+        # the helper had finished waited behind it for the publish order's full 10 minutes.
+        self.takeover_models = frozenset()
+        # Seconds of a lead's earlier unfinished tries by (pool, lead), and the leads handed over: until when
+        # the GitHub runner leaves them to the helper.
+        self.spent_seconds, self.handed_over = {}, {}
 
     def expected(self, target):
         identity = target["model"],target["cycle"],target["hour"]
@@ -486,6 +500,11 @@ class LeadQueue:
         # ECMWF Korea charts of KMA's leads come after every other chart: KMA's image is already there.
         korea = policy.korea_staged(target["model"],target["cycle"],target["hour"])
         return (2 if korea else int(self.expected(target) <= self.published),-int(target["cycle"]))
+
+    @staticmethod
+    def _helper_may_draw(identity):
+        """Korea charts of KMA's leads and cycles read from the APIHUB stay with the GitHub runner."""
+        return not policy.korea_only(*identity) and not apihub_ecmwf.covers(*identity[:2])
 
     def _candidates(self, active, preparing,remote=False):
         if self.attempts >= self.max_leads * len(self.queues) * 4:
@@ -505,7 +524,9 @@ class LeadQueue:
                 cycle, hour = target["cycle"], target["hour"]
                 identity = model, cycle, hour
                 if remote and (self.local_retry_until.get(identity,0)>now or identity in self.remote_excluded
-                               or policy.korea_only(*identity) or apihub_ecmwf.covers(model,cycle)):
+                               or not self._helper_may_draw(identity)):
+                    continue
+                if not remote and model in self.takeover_models and self.handed_over.get(identity,0) > now:
                     continue
                 if identity in self.issued:
                     continue
@@ -529,8 +550,9 @@ class LeadQueue:
         unless one of their operational leads has already waited YIELD_LIMIT_SECONDS since discovery.
 
         models limits the choice to those models. Within a priority, models outside shared come
-        first. A pool takes a model's earliest ready lead, except that the GitHub runner takes the
-        latest one of a tail_models model, which the faster helper works through from the front.
+        first; a model with leads handed over to the helper does not count as shared. A pool takes a
+        model's earliest ready lead, except that the GitHub runner takes the latest one of a
+        tail_models model, which the faster helper works through from the front.
         front_pools() hands the front of such a model to the runner when it measures clearly faster."""
         candidates = self._candidates(active,preparing,remote)
         if models is not None:
@@ -548,7 +570,7 @@ class LeadQueue:
             yielding = [item[0][0] for item in candidates if item[2] in yield_models]
             if others and yielding and min(others) <= min(yielding):
                 candidates = [item for item in candidates if item[2] not in yield_models]
-        shared = frozenset(shared)
+        shared = frozenset(shared)-{model for model,_,_ in self.handed_over}
         tail = (self.tail_models & self.helper_tail if remote
                 else self.tail_models - self.helper_tail)
         chosen = min(candidates,key=lambda item:(item[0],item[2] in shared,item[1],
@@ -561,6 +583,8 @@ class LeadQueue:
         self.attempts += 1
         self.model_attempts[model] += 1
         self.issued.add((model,target["cycle"],target["hour"]))
+        if not remote:
+            self.handed_over.pop((model,target["cycle"],target["hour"]),None)
         self.claimed_at[model,target["cycle"],target["hour"]] = ("remote" if remote else "local",time.monotonic())
         self.run_cycles.add((model,target["cycle"]))
         return target
@@ -637,15 +661,44 @@ class LeadQueue:
     def mark_published(self, keys):
         self.published.update(keys)
 
+    def _hand_over(self, target, pool, spent, error):
+        """Pass a lead whose inputs the GitHub runner could not fetch on to a helper that has shown it is quicker:
+        its usual time for a whole lead of the model is no more than the runner has already spent on this one."""
+        identity = target["model"],target["cycle"],target["hour"]
+        usual = self.lead_seconds["remote"].get(target["model"],())
+        if (pool != "local" or error.get("reason") not in TRANSFER_REASONS
+                or target["model"] not in self.takeover_models or identity in self.remote_excluded
+                or target["model"] in self.helper_tail or not self._helper_may_draw(identity)
+                or len(usual) < HANDOVER_SAMPLES or spent < statistics.median(usual)):
+            return False
+        # The input is there, so the lead stays ready, and no retry pause of the runner holds it back.
+        self.handed_over[identity] = time.monotonic()+HANDOVER_SECONDS
+        self.local_retry_until.pop(identity,None)
+        queued = self.queues.setdefault(target["model"],deque())
+        if target not in queued:
+            queued.appendleft(target)
+        return True
+
     @_queue_locked
     def finished(self, target, error):
         model, cycle = target["model"], target["cycle"]
         self.issued.discard((model, cycle, target["hour"]))
-        claim = self.claimed_at.pop((model,cycle,target["hour"]),None)
-        if claim is not None and not error:
-            self.lead_seconds[claim[0]].setdefault(model,deque(maxlen=FRONT_WINDOW)).append(time.monotonic()-claim[1])
+        pool,claimed = self.claimed_at.pop((model,cycle,target["hour"]),(None,None))
+        if pool is not None:
+            # A lead's time covers every try that worked on it, not only the one that finished it.
+            work = pool,(model,cycle,target["hour"])
+            spent = self.spent_seconds.pop(work,0)
+            if not error or error.get("reason") in TRANSFER_REASONS | {policy.SURFACE_LOADING}:
+                spent += time.monotonic()-claimed
+            if error:
+                self.spent_seconds[work] = spent
+            else:
+                self.lead_seconds[pool].setdefault(model,deque(maxlen=FRONT_WINDOW)).append(spent)
         if not error:
             self.counts[model] += 1
+            self.handed_over.pop((model,cycle,target["hour"]),None)
+        elif error["pending"] and pool is not None and self._hand_over(target,pool,spent,error):
+            return
         elif error["pending"]:
             key = model, cycle
             if error.get("phase") == "surface" and error.get("reason") == policy.SURFACE_LOADING:
@@ -694,11 +747,13 @@ class LeadQueue:
 
     @_queue_locked
     def prefer_local_retry(self,target,*,seconds=None):
+        self.handed_over.pop((target["model"],target["cycle"],target["hour"]),None)
         if seconds is not None or target["model"]=="icon":
             self.local_retry_until[target["model"],target["cycle"],target["hour"]]=time.monotonic()+(seconds or 180)
 
     @_queue_locked
     def exclude_remote(self,target):
+        self.handed_over.pop((target["model"],target["cycle"],target["hour"]),None)
         self.remote_excluded.add((target["model"],target["cycle"],target["hour"]))
 
     @_queue_locked
@@ -773,6 +828,10 @@ class LeadQueue:
     @_queue_locked
     def known(self, target):
         return sorted(self.expected(target) & self.existing)
+
+    @_queue_locked
+    def missing(self, target):
+        return self.expected(target)-self.existing
 
 
 def oom_kills():
@@ -1052,6 +1111,10 @@ def execute_leads(queue, work, workers, consume, *, force=False, raw_override=No
                                 prepare_memory_wait.pop(identity(target),None)
                                 active.add(identity(target))
                                 finished.discard(identity(target))
+                                # Images to be drawn again (a helper's new lease lists what the coordinator
+                                # has) are delivered again.
+                                announced.difference_update((*identity(target),*key.split("/")[-2:]) for key in
+                                                            queue.missing(target))
                                 if prefetch:
                                     memory_budget.start("prepare",target)
                                     try:

@@ -18,7 +18,7 @@ from PIL import Image
 from . import policy
 from .artifacts import ArtifactError, validate_session
 from .chart_style import public_image_size, winter_composite_size
-from .parallel import child_path, model_workspace
+from .parallel import TRANSFER_REASONS, child_path, model_workspace
 
 SCHEMA = 1
 HEARTBEAT_SECONDS = 30
@@ -245,13 +245,16 @@ class RemoteCoordinator:
 
     def helper_failed(self, lease, reason):
         target = lease["target"]
-        self.queue.exclude_remote(target)
         model = target["model"]
-        self.model_failures[model] = self.model_failures.get(model,0)+1
+        # Neither pool could fetch the inputs of a lead the GitHub runner had handed over: the source is at
+        # fault, so the model keeps its helper record.
+        counted = not (reason in TRANSFER_REASONS and identity(target) in self.queue.handed_over)
+        self.queue.exclude_remote(target)
+        self.model_failures[model] = self.model_failures.get(model,0)+counted
         limit = 1 if model in self.trial_models else HELPER_MODEL_FAILURES
         self.emit({"event":"helper_lead_failed",**target,"lease":lease["id"],"reason":reason,
                    "trial":model in self.trial_models,"model_failures":self.model_failures[model]})
-        if self.models is not None and self.model_failures[model] == limit:
+        if self.models is not None and counted and self.model_failures[model] == limit:
             self.emit({"event":"helper_model_withdrawn","model":model,"failures":self.model_failures[model],
                        "trial":model in self.trial_models})
 
@@ -413,7 +416,7 @@ class RemoteCoordinator:
         if self.disabled:
             return
         self.disabled = True
-        self.queue.tail_models = frozenset()
+        self.queue.tail_models = self.queue.takeover_models = frozenset()
         self.stop_transport()
         for lease in self.leases.values():
             self.queue.reclaim(lease["target"])
@@ -483,6 +486,7 @@ class RemoteCoordinator:
                     self.queue.reclaim(lease["target"])
                 self.leases.clear()
                 self.disabled = True
+                self.queue.tail_models = self.queue.takeover_models = frozenset()
                 self.relaunch_pending = True
                 self.emit({"event":"helper_stopped","session":self.session})
         elif message.get("kind") == "bundle":
@@ -596,6 +600,9 @@ class RemoteCoordinator:
             # Before assigning, so a new lead already goes to the right end of each model.
             self.queue.tail_models = (self.proven_models()-FRONT_ONLY_MODELS if self.capacity and not self.disabled
                                       else frozenset())
+            self.queue.takeover_models = (
+                self.proven_models() & (self.assignable_models(now) or frozenset())
+                if self.capacity and now < self.deadline and self.can_assign() else frozenset())
             for model,pool in sorted(self.queue.front_pools().items()):
                 if self.front_pools.get(model,"remote") != pool:
                     self.emit({"event":"lead_front_pool_changed","model":model,"front":pool,
@@ -621,6 +628,7 @@ class RemoteCoordinator:
                                       "expires_at":min(now+LEASE_SECONDS,self.deadline+AFTER_DEADLINE_SECONDS),
                                       "hard_expires_at":min(now+MAX_LEASE_SECONDS,self.deadline+AFTER_DEADLINE_SECONDS)}
                 self.emit({"event":"helper_lead_assigned",**target,"lease":token,
+                           **({"handed_over":True} if identity(target) in self.queue.handed_over else {}),
                            "work_class":"refresh" if self.queue.priority(target)[0] else "operational",
                            **self.queue.discovery_status(target)})
                 changed = True
@@ -644,7 +652,7 @@ class RemoteCoordinator:
 
     def close(self):
         self.disabled = True
-        self.queue.tail_models = frozenset()
+        self.queue.tail_models = self.queue.takeover_models = frozenset()
         self.stop_transport()
         try:
             self.publish_control(stop=True)
