@@ -724,6 +724,26 @@ class StagingTests(unittest.TestCase):
             self.assertEqual(sorted(hours), [0, 6])
             self.assertTrue(refreshed)
 
+    def test_an_image_that_has_to_be_drawn_again_is_delivered_again(self):
+        # A helper's new lease lists what the coordinator has; an image drawn before but lost is not in it.
+        lead = target()
+        queue = LeadQueue([lead], set(), 10)
+        lost = sorted(queue.expected(lead))[0]
+        with tempfile.TemporaryDirectory() as directory:
+            finals = []
+
+            def consume(item, staged):
+                finals.append({policy.key(*(item[name] for name in ("model", "cycle", "hour")),
+                                          artifact["product"], artifact["domain"]) for artifact in staged["artifacts"]})
+                if len(finals) == 1:
+                    with queue.lock:
+                        queue.existing.discard(lost)
+
+            execute_leads(queue, directory, 2, consume, renderer=every_product_renderer,
+                          refresh=lambda: [lead], refresh_seconds=.1, idle_seconds=1)
+        self.assertEqual(len(finals), 2)
+        self.assertIn(lost, finals[1])
+
     def test_an_idle_run_hands_over_as_soon_as_it_stops_taking_leads(self):
         """Nothing running and no new lead allowed: waiting out the window only delays the next run."""
         with tempfile.TemporaryDirectory() as directory:

@@ -53,11 +53,38 @@ class HelperQueue(LeadQueue):
             if target is not None:
                 lease = next((lease for lease in self.runtime.control.get("leases",[])
                               if lease["target"] == target),None)
-                if lease is None or lease.get("revoke_requested") or not self.runtime.valid_lease(lease):
+                if lease is None or not self.runtime.startable(lease):
                     self.reclaim(target,unstarted=True)
                     return None
                 self.runtime.tokens[identity(target)] = lease["id"]
             return target
+
+    def finished(self, target, error):
+        """A finished lead's lease ends with its final result, whatever the result is: only the coordinator
+        starts the lead again, with a new lease. The base queue would retry a lead that waited for its
+        surface inputs by itself; the coordinator had closed that lease, so the images went nowhere."""
+        with self.runtime.assignment_lock:
+            super().finished(target,error)
+            token = self.runtime.tokens.get(identity(target))
+            if token is not None:
+                self.runtime.closed.add(self.runtime.lease_mark(token))
+            with self.lock:
+                queued = self.queues.get(target["model"])
+                if queued and target in queued:
+                    queued.remove(target)
+
+    def adopt(self, lease):
+        """Start a new lease from what the coordinator has: images it lacks are drawn (again), and it has
+        already decided that the lead is due, whatever this helper's own earlier tries say."""
+        target = lease["target"]
+        lead, cycle = identity(target), identity(target)[:2]
+        with self.lock:
+            self.existing.difference_update(self.expected(target)-set(lease["existing"]))
+            for key in (lead,cycle):
+                self.retry_after.pop(key,None)
+                self.blocked.discard(key)
+            self.failures.pop(lead,None)
+            self.failed_leads.pop(cycle,None)
 
     def reclaim(self, target, **kwargs):
         with self.runtime.assignment_lock:
@@ -87,11 +114,30 @@ class ComputeHelper:
         self.reclaim = laptop.LaptopReclaim(input_cache.storage_work(work),self.memory_budget) if use_laptop else None
         self.transport_failures = 0
         self.returned = set()  # leases handed back after a failed upload; never taken up again
+        # Leases (lease_mark) whose final result this helper has made, and those it has taken note of.
+        self.closed, self.adopted = set(), set()
 
     def valid_lease(self, lease):
         return (lease["id"] not in self.returned
                 and not self.control.get("stop") and time.time() < self.control.get("valid_until",0)
                 and time.time() < lease["expires_at"] and time.time() < self.control.get("deadline",0))
+
+    def lease_mark(self, token):
+        """A lease the coordinator keeps for one more try (source_retry) counts as a new one."""
+        return token, any(lease["id"] == token and bool(lease.get("source_retry"))
+                          for lease in self.control.get("leases",[]))
+
+    def startable(self, lease):
+        return (self.valid_lease(lease) and not lease.get("revoke_requested")
+                and self.lease_mark(lease["id"]) not in self.closed)
+
+    def adopt_leases(self):
+        """Take note of new leases; one whose lead is still being drawn waits for the next control."""
+        for lease in self.control.get("leases",[]):
+            mark = self.lease_mark(lease["id"])
+            if mark not in self.adopted and identity(lease["target"]) not in self.queue.issued:
+                self.adopted.add(mark)
+                self.queue.adopt(lease)
 
     def can_schedule(self):
         """New leads may start: the coordinator's control is live and fewer than 350 artifacts were made.
@@ -133,7 +179,7 @@ class ComputeHelper:
         with self.assignment_lock:
             active = list(self.tokens.values())
             waiting = [lease["id"] for lease in self.control.get("leases",[])
-                       if lease["id"] not in active and not lease.get("revoke_requested") and self.valid_lease(lease)]
+                       if lease["id"] not in active and self.startable(lease)]
             released = list(self.released)
         candidates = self.control.get("candidates",[])
         trial = None
@@ -148,7 +194,7 @@ class ComputeHelper:
 
     def targets(self):
         return [lease["target"] for lease in self.control.get("leases",[])
-                if self.valid_lease(lease) and not lease.get("revoke_requested")]
+                if self.startable(lease)]
 
     def target_valid(self,target):
         token=self.tokens.get(identity(target))
@@ -193,6 +239,7 @@ class ComputeHelper:
             self.released = {lease["id"] for lease in message["leases"]
                              if lease.get("revoke_requested") and lease["id"] not in self.tokens.values()}
             with self.queue.lock:
+                self.adopt_leases()
                 for lease in message["leases"]:
                     self.queue.existing.update(lease["existing"])
                     self.queue.mark_published(lease.get("published",lease["existing"]))
@@ -208,6 +255,13 @@ class ComputeHelper:
             except (ArtifactError,OSError) as error:
                 self.return_lead(key,token,target,error)
                 return
+        elif token is not None and not staged.get("partial"):
+            # The final result was not sent (the coordinator's control had lapsed): if the lease is still there when the
+            # control comes back, the lead starts again from what the coordinator has.
+            with self.assignment_lock:
+                mark = self.lease_mark(token)
+                self.closed.discard(mark)
+                self.adopted.discard(mark)
         if not staged.get("partial"):
             self.tokens.pop(key,None)
 
