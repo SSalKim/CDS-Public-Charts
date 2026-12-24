@@ -64,17 +64,19 @@ MAX_BYTES = 400 * 1024 * 1024
 # A transfer that trickles is cut and started again (12-21 00Z: nhem h240 took 42 min in two attempts that
 # each ended in ChunkedEncodingError, h300 15 min; a fresh request usually takes 10-30 s). There is no HTTP
 # Range, so a cut gives up what has arrived: after SLOW_AFTER_SECONDS below MIN_BYTES_PER_SECOND every attempt
-# but the last is cut only when the rest, at its own rate, would take RESTART_GAIN times as long as the whole
+# but the last (the ingest cuts that one too and hands over to another runner) is cut only when the rest, at its own rate, would take RESTART_GAIN times as long as the whole
 # file at the usual rate, the median of this process's last transfers (12-24 12Z: APIHUB was slow for everyone
 # and cuts threw away files that were nearly there). READ_TIMEOUT bounds a silent connection.
-SLOW_AFTER_SECONDS = 60.0
+# 12-23/24, 480 files: 457 took under 60 s, usually ~10, and those cut once at 60 s were complete at 72-91 s.
+SLOW_AFTER_SECONDS = 25.0
 MIN_BYTES_PER_SECOND = 2 * 1024 * 1024
 RESTART_GAIN = 2.0
 FILE_BYTES = {"asia": 68_000_000, "nhem": 166_000_000}   # measured 12-23/24; an unknown size counts as the largest
 RATE_SAMPLE_BYTES = 1 << 20      # "not exist" answers are no transfers
 RATE_SAMPLES = 3                 # before that MIN_BYTES_PER_SECOND counts as the usual rate
-_rates = deque(maxlen=5)         # bytes/s of the last transfers, the cut ones too
+_rates = deque(maxlen=5)         # bytes/s of the last complete transfers
 READ_TIMEOUT = 30
+CHUNK_BYTES = 1 << 16            # small, so that a trickle reaches check_rate every few seconds
 # Without the file this long after the cycle (open data 0.25 is out ~7.5 h after it), use open data.
 FALLBACK_AFTER = timedelta(hours=9)
 # The open data's 0.1 deg files are out ~9 h 34 min after the cycle (12-22 00Z). Without them either by
@@ -119,7 +121,6 @@ def check_rate(size, started, *, guard=True, total=None):
     usual = median(_rates) if len(_rates) >= RATE_SAMPLES else MIN_BYTES_PER_SECOND
     if (total - size) * elapsed <= RESTART_GAIN * total / usual * size:
         return
-    note_rate(size, started)
     raise SlowTransfer(f"{size / 1048576:.0f} MB in {elapsed:.0f} s")
 
 
@@ -426,7 +427,7 @@ class Files:
                             raise ApihubError(f"APIHUB HTTP {status}")
                         size, head = 0, b""
                         with target.open("wb") as stream:
-                            for chunk in response.iter_content(1 << 20):
+                            for chunk in response.iter_content(CHUNK_BYTES):
                                 if len(head) < 200:
                                     head += chunk[:200 - len(head)]
                                 size += len(chunk)

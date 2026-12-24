@@ -20,6 +20,7 @@ starting at the previous lead wins, else the shortest; GRIB step ranges give the
 The key never reaches a log: no raise_for_status, and request errors are re-raised without the URL.
 """
 from datetime import datetime, timedelta, timezone
+import json
 import os
 import tempfile
 import threading
@@ -69,9 +70,13 @@ def file_path(cycle, lead):
 class KmaEcmwfFiles:
     """Downloads one gb1 file per lead to a temporary file and returns its path."""
 
-    def __init__(self, session, auth_key, work, *, sleep=None):
+    def __init__(self, session, auth_key, work, *, sleep=None, emit=None):
         import time
         self.session, self.auth_key, self.work = session, auth_key, work
+        self.emit = emit or (lambda event: print(json.dumps(event), flush=True))
+        # True: the last attempt runs on however slow it is. The ingest turns it off while it can hand a
+        # trickling transfer over to another runner.
+        self.patient = True
         self.sleep = sleep or time.sleep
         self.bytes = self.requests = 0
         # After an HTTP 403 (daily quota spent) no request is sent until the reset instead of one a minute.
@@ -95,7 +100,7 @@ class KmaEcmwfFiles:
         handle, target = tempfile.mkstemp(suffix=".gb1", dir=self.work)
         os.close(handle)
         try:
-            size, head = self._download(params, target, limit, grid)
+            size, head = self._download(params, target, limit, grid, {"cycle": cycle, "lead": lead})
         except BaseException:
             os.unlink(target)
             raise
@@ -108,11 +113,11 @@ class KmaEcmwfFiles:
         self.bytes += size
         return target
 
-    def _download(self, params, target, limit=MAX_BYTES, grid="asia"):
-        from ..apihub_ecmwf import FILE_BYTES, READ_TIMEOUT, check_rate, note_rate
+    def _download(self, params, target, limit=MAX_BYTES, grid="asia", context=None):
+        from ..apihub_ecmwf import CHUNK_BYTES, FILE_BYTES, READ_TIMEOUT, SlowTransfer, check_rate, note_rate
         for attempt in range(ATTEMPTS):
+            started, size = time.monotonic(), 0
             try:
-                started = time.monotonic()
                 response = self.session.get(BASE, params=params, timeout=(10, READ_TIMEOUT), stream=True)
                 with response:
                     status = response.status_code
@@ -125,9 +130,9 @@ class KmaEcmwfFiles:
                         raise base.SourceDeferred("kma_ecmwf_http_403")
                     if status != 200:
                         raise KmaEcmwfError(f"KMA ECMWF HTTP {status}")
-                    size, head = 0, b""
+                    head = b""
                     with open(target, "wb") as stream:
-                        for chunk in response.iter_content(1 << 20):
+                        for chunk in response.iter_content(CHUNK_BYTES):
                             if len(head) < 200:
                                 head += chunk[:200 - len(head)]
                             size += len(chunk)
@@ -135,14 +140,19 @@ class KmaEcmwfFiles:
                                 raise KmaEcmwfError("KMA ECMWF file larger than expected")
                             stream.write(chunk)
                             # A trickling transfer is cut and asked again (apihub_ecmwf.SLOW_AFTER_SECONDS).
-                            check_rate(size, started, guard=attempt < ATTEMPTS - 1, total=FILE_BYTES.get(grid))
+                            check_rate(size, started, guard=not self.patient or attempt < ATTEMPTS - 1,
+                                       total=FILE_BYTES.get(grid))
                 note_rate(size, started)
                 self.requests += 1
                 return size, head
             except requests.RequestException as error:
+                # The error's text can hold the request URL, so only its type is logged.
+                self.emit({"event": "kma_ecmwf_retry", **(context or {}), "grid": grid, "attempt": attempt + 1,
+                           "error": type(error).__name__, "bytes": size,
+                           "seconds": round(time.monotonic() - started, 1)})
                 if attempt == ATTEMPTS - 1:
                     raise base.SourceDeferred(f"kma_ecmwf_{type(error).__name__}") from None
-                self.sleep(5 * (attempt + 1))
+                self.sleep(1 if isinstance(error, SlowTransfer) else 5 * (attempt + 1))
 
 
 def decode(path, lead, previous=None, *, upper=False, meteogram_upper=False):

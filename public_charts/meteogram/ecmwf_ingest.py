@@ -41,6 +41,12 @@ runner, and the user's PC did; the doubled wait and a missing queued run held th
 next runner fetched +123h at once. So a run that has had no HTTP answer at all leaves after
 ``BLOCKED_RUNNER_SECONDS``, for the first ``QUICK_HANDOVERS`` in a row (the doubling starts after those, for
 a real outage), and a run without a successor starts one itself (``start_successor``).
+
+Trickling files (12-25): on 12-24 12Z run 104 got files in 4-10 s and others in 4-8 min, then sat on +174h for
+13 min, while the user's PC had it in 8 s. The third attempt of a download was never cut and reported nothing,
+so no other runner took over. Now it is cut like the others and counts as a connection failure since the
+download began. After ``SLOW_HANDOVERS`` runs left in a row the next one lets the last attempt run on
+(``patient``), so a server that is slow for everyone still delivers.
 """
 from datetime import datetime, timedelta, timezone
 import json
@@ -63,8 +69,11 @@ NETWORK_STUCK_SECONDS = 180.0   # connection failures this long once the cycle p
 NETWORK_STUCK_MAX_SECONDS = 1440.0   # ... doubled after each run past QUICK_HANDOVERS, up to this
 BLOCKED_RUNNER_SECONDS = 60.0   # the same limit for a run that never had an HTTP answer
 QUICK_HANDOVERS = 5             # runs in a row that may leave the same cycle before the wait doubles
+SLOW_STUCK_SECONDS = 120.0      # a file trickling this long, over two downloads of three attempts, ends the run
+SLOW_HANDOVERS = 2              # runs in a row that may leave before a trickling last attempt runs on
 FIRST_FILE_HOURS = 5.75         # h0 is out by then (05:47 UTC for 00Z on 12-21 and 12-22)
 HOST = "apihub-pub.kma.go.kr"
+SLOW_REASON = "kma_ecmwf_SlowTransfer"
 LEAD_ATTEMPTS = 3
 TRUNCATED_RETRY_SECONDS = 30.0
 KEEP_HOURS = 36            # staged cycles older than this are deleted
@@ -171,9 +180,11 @@ class Ingest:
         self.last_beat = {}
         self.unpublished = {}       # (cycle, chart lead) -> clock() when it was asked for ahead of its turn
         self.delay, self.deferrals = POLL_SECONDS, 0
+        self.asked_at = None        # clock() when the current file was asked for
         self.network_since = None   # clock() of the first connection failure in a row
         self.connected = False      # APIHUB has answered this run at least once
         self.stuck = False
+        self.patient = False        # let a trickling last attempt run on (nobody else to hand it to)
         self.progress = {}          # cycle -> datetime of the last staged lead
         self.summary = {"staged": 0, "failed": 0, "cycles": [], "nhem": 0, "isen": 0}
 
@@ -273,6 +284,7 @@ class Ingest:
             if self.clock() >= deadline:
                 return
             started = self.clock()
+            self.files.patient = True   # nothing waits behind these files
             try:
                 path = self.files.get(cycle, lead)
                 try:
@@ -311,6 +323,8 @@ class Ingest:
             if self.clock() >= deadline:
                 return
             started = self.clock()
+            # The last try before the chart runs have to fetch the file themselves runs on.
+            self.files.patient = self.patient or self.nhem_attempts.get((cycle, lead), 0) >= LEAD_ATTEMPTS - 1
             try:
                 path = self.files.get(cycle, lead, "nhem")
                 downloaded = self.clock()
@@ -367,6 +381,10 @@ class Ingest:
         while (lead := self.next_lead(cycle, tried)) is not None:
             if self.clock() >= deadline:
                 return False
+            handed = int(record.get("handovers", {}).get("count", 0))
+            self.patient = self.patient or handed >= SLOW_HANDOVERS
+            self.files.patient = self.patient
+            self.asked_at = self.clock()
             try:
                 self.stage_lead(cycle, lead)
             except base.SourceDeferred as error:
@@ -376,19 +394,22 @@ class Ingest:
                 if network_failure(reason):
                     # No answer at all: retry soon instead of the quota backoff.
                     self.delay = NETWORK_RETRY_SECONDS
+                    if reason == SLOW_REASON:
+                        self.connected = True
                     if self.network_since is None:
-                        self.network_since = self.clock()
+                        # A trickling file has already held the run for its whole download.
+                        self.network_since = self.asked_at if reason == SLOW_REASON else self.clock()
                     failing = self.clock() - self.network_since
                     event.update(failing_seconds=round(failing), addresses=addresses())
                     publishing = record["leads"] or self.now() - parse(cycle) >= timedelta(hours=FIRST_FILE_HOURS)
-                    handed = int(record.get("handovers", {}).get("count", 0))
-                    limit = stuck_limit(handed, self.connected)
+                    limit = SLOW_STUCK_SECONDS if reason == SLOW_REASON else stuck_limit(handed, self.connected)
                     if publishing and failing >= limit:
                         queued = self.successor()
                         if queued is False and self.start():
                             queued = "started"
                         if queued is False:
                             # Nobody would take over: keep trying here (the Worker queues one within 10 min).
+                            self.patient = True
                             self.emit({**event, "event": "ecmwf_ingest_network_stuck_staying", "limit_seconds": limit})
                         else:
                             self.stuck = True
