@@ -34,12 +34,14 @@ and ``korea(model, cycle, root)`` its Korea map:
   (policy.korea_staged) never go down to 0.25 deg. The two 0.1 deg sources hold the same grid and values
   (12-23: +48 h and +252 h equal within GRIB packing), so the steps of one chain may come from either.
 """
+from collections import deque
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import os
 from pathlib import Path
+from statistics import median
 import tempfile
 import threading
 import time
@@ -60,11 +62,18 @@ TAG = "ecmwf-kma"
 ATTEMPTS = 4
 MAX_BYTES = 400 * 1024 * 1024
 # A transfer that trickles is cut and started again (12-21 00Z: nhem h240 took 42 min in two attempts that
-# each ended in ChunkedEncodingError, h300 15 min; a fresh request usually takes 10-30 s). Every attempt
-# but the last is cut once it has run SLOW_AFTER_SECONDS below MIN_BYTES_PER_SECOND on average; the last
-# runs on, so a server that is slow for everyone still delivers. READ_TIMEOUT bounds a silent connection.
+# each ended in ChunkedEncodingError, h300 15 min; a fresh request usually takes 10-30 s). There is no HTTP
+# Range, so a cut gives up what has arrived: after SLOW_AFTER_SECONDS below MIN_BYTES_PER_SECOND every attempt
+# but the last is cut only when the rest, at its own rate, would take RESTART_GAIN times as long as the whole
+# file at the usual rate, the median of this process's last transfers (12-24 12Z: APIHUB was slow for everyone
+# and cuts threw away files that were nearly there). READ_TIMEOUT bounds a silent connection.
 SLOW_AFTER_SECONDS = 60.0
 MIN_BYTES_PER_SECOND = 2 * 1024 * 1024
+RESTART_GAIN = 2.0
+FILE_BYTES = {"asia": 68_000_000, "nhem": 166_000_000}   # measured 12-23/24; an unknown size counts as the largest
+RATE_SAMPLE_BYTES = 1 << 20      # "not exist" answers are no transfers
+RATE_SAMPLES = 3                 # before that MIN_BYTES_PER_SECOND counts as the usual rate
+_rates = deque(maxlen=5)         # bytes/s of the last transfers, the cut ones too
 READ_TIMEOUT = 30
 # Without the file this long after the cycle (open data 0.25 is out ~7.5 h after it), use open data.
 FALLBACK_AFTER = timedelta(hours=9)
@@ -93,11 +102,25 @@ class SlowTransfer(requests.ConnectionError):
     """The transfer fell below MIN_BYTES_PER_SECOND for SLOW_AFTER_SECONDS: cut it and ask again."""
 
 
-def check_rate(size, started, *, guard=True):
-    """Raise SlowTransfer when an attempt that may be cut (``guard``) is trickling."""
+def note_rate(size, started):
+    """Remember how fast a transfer went, for ``check_rate``."""
     elapsed = time.monotonic() - started
-    if guard and elapsed >= SLOW_AFTER_SECONDS and size < MIN_BYTES_PER_SECOND * elapsed:
-        raise SlowTransfer(f"{size / 1048576:.0f} MB in {elapsed:.0f} s")
+    if size >= RATE_SAMPLE_BYTES and elapsed > 0:
+        _rates.append(size / elapsed)
+
+
+def check_rate(size, started, *, guard=True, total=None):
+    """Raise SlowTransfer when an attempt that may be cut (``guard``) is trickling and asking again for its
+    ``total`` bytes is clearly the faster way to the whole file."""
+    elapsed = time.monotonic() - started
+    if not guard or elapsed < SLOW_AFTER_SECONDS or size >= MIN_BYTES_PER_SECOND * elapsed:
+        return
+    total = total or max(FILE_BYTES.values())
+    usual = median(_rates) if len(_rates) >= RATE_SAMPLES else MIN_BYTES_PER_SECOND
+    if (total - size) * elapsed <= RESTART_GAIN * total / usual * size:
+        return
+    note_rate(size, started)
+    raise SlowTransfer(f"{size / 1048576:.0f} MB in {elapsed:.0f} s")
 
 
 def auth_key():
@@ -410,7 +433,9 @@ class Files:
                                 if size > MAX_BYTES:
                                     raise ApihubError("APIHUB file larger than expected")
                                 stream.write(chunk)
-                                check_rate(size, attempt_started, guard=attempt < ATTEMPTS - 1)
+                                check_rate(size, attempt_started, guard=attempt < ATTEMPTS - 1,
+                                           total=None if ext else FILE_BYTES.get(grid))
+                    note_rate(size, attempt_started)
                     break
                 except requests.RequestException as error:
                     print(json.dumps({"event": "apihub_ecmwf_retry", **context, "attempt": attempt + 1,

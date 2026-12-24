@@ -187,7 +187,7 @@ class IngestTest(unittest.TestCase):
 
     def test_a_new_cycle_stages_them_from_the_same_download(self):
         calls, state, storage = self.run_ingest()
-        self.assertEqual((calls, state["isen"], state["complete"]), ([0, 1, 3], [0, 3], True))
+        self.assertEqual((calls, state["isen"], state["complete"]), ([0, 3, 1], [0, 3], True))
         self.assertIsNotNone(storage.get(stage.lead_key("isen", CYCLE, 3)))
 
     def test_a_finished_cycle_without_them_is_fetched_again(self):

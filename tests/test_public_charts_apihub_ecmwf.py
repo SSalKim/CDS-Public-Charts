@@ -1,6 +1,7 @@
 import io
 import json
 import os
+from collections import deque
 from contextlib import redirect_stdout
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -261,11 +262,24 @@ class ApihubEcmwfTest(unittest.TestCase):
             self.assertIn("pressure_msl", apihub.fetch(Client(self.root, session), CYCLE, 252, {"pressure_msl"}, "nhem"))
 
     def test_check_rate(self):
-        with mock.patch.object(apihub.time, "monotonic", lambda: 61.0):
+        total = apihub.FILE_BYTES["asia"]
+        with mock.patch.object(apihub.time, "monotonic", lambda: 61.0), \
+                mock.patch.object(apihub, "_rates", deque(maxlen=5)) as rates:
             apihub.check_rate(130 * 1024 * 1024, 0.0)                  # fast enough
             apihub.check_rate(1024, 0.0, guard=False)                  # last attempt: never cut
+            apihub.check_rate(60_000_000, 0.0, total=total)            # slow, but nearly there
             with self.assertRaises(apihub.SlowTransfer):
-                apihub.check_rate(60 * 1024 * 1024, 0.0)               # under 2 MB/s after a minute
+                apihub.check_rate(18_000_000, 0.0, total=total)        # 170 s to go, a new one takes about 30
+            self.assertEqual(len(rates), 1)                            # a cut attempt counts as a sample
+            with self.assertRaises(apihub.SlowTransfer):
+                apihub.check_rate(18_000_000, 0.0)                     # unknown size
+            rates.extend([300_000.0] * 5)
+            apihub.check_rate(18_000_000, 0.0, total=total)            # slow for everyone: a new one is no faster
+            rates.extend([9_000_000.0] * 5)
+            with self.assertRaises(apihub.SlowTransfer):
+                apihub.check_rate(40_000_000, 0.0, total=total)        # this one only: 43 s against 8
+            apihub.note_rate(100, 0.0)                                 # a "not exist" answer is no sample
+            self.assertEqual(rates[-1], 40_000_000 / 61.0)
             self.assertTrue(issubclass(apihub.SlowTransfer, requests.RequestException))
         with mock.patch.object(apihub.time, "monotonic", lambda: 30.0):
             apihub.check_rate(1024, 0.0)                               # too early to judge

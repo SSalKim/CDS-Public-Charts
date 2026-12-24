@@ -95,7 +95,7 @@ class KmaEcmwfFiles:
         handle, target = tempfile.mkstemp(suffix=".gb1", dir=self.work)
         os.close(handle)
         try:
-            size, head = self._download(params, target, limit)
+            size, head = self._download(params, target, limit, grid)
         except BaseException:
             os.unlink(target)
             raise
@@ -108,8 +108,8 @@ class KmaEcmwfFiles:
         self.bytes += size
         return target
 
-    def _download(self, params, target, limit=MAX_BYTES):
-        from ..apihub_ecmwf import READ_TIMEOUT, check_rate
+    def _download(self, params, target, limit=MAX_BYTES, grid="asia"):
+        from ..apihub_ecmwf import FILE_BYTES, READ_TIMEOUT, check_rate, note_rate
         for attempt in range(ATTEMPTS):
             try:
                 started = time.monotonic()
@@ -135,7 +135,8 @@ class KmaEcmwfFiles:
                                 raise KmaEcmwfError("KMA ECMWF file larger than expected")
                             stream.write(chunk)
                             # A trickling transfer is cut and asked again (apihub_ecmwf.SLOW_AFTER_SECONDS).
-                            check_rate(size, started, guard=attempt < ATTEMPTS - 1)
+                            check_rate(size, started, guard=attempt < ATTEMPTS - 1, total=FILE_BYTES.get(grid))
+                note_rate(size, started)
                 self.requests += 1
                 return size, head
             except requests.RequestException as error:
