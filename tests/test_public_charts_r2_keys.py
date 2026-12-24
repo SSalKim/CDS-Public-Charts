@@ -245,10 +245,10 @@ class GuardTests(unittest.TestCase):
     def test_replay_124_keys_built_beside_the_registry(self):
         found = self.changed("public_charts/ecmwf_stage.py", "return r2_keys.STAGE_ECMWF_LEAD(cycle, kind, lead)",
                              'return f"stage/ecmwf/{cycle}/{kind}-{lead:03}.npz"')
-        self.assertEqual(sum("ecmwf_ingest.py" in item for item in found), 3, found)   # every lead upload
+        self.assertEqual(sum("ecmwf_ingest.py" in item for item in found), 4, found)   # every lead upload
         found = self.changed("public_charts/ecmwf_stage.py", "return r2_keys.STAGE_ECMWF_LEAD(cycle, kind, lead)",
                              'return f"{PREFIX}{cycle}/{kind}-{lead:03}.npz"')
-        self.assertEqual(sum("ecmwf_ingest.py" in item for item in found), 3, found)
+        self.assertEqual(sum("ecmwf_ingest.py" in item for item in found), 4, found)
 
     def test_replay_134_a_new_kind_of_observation_and_the_grib_stage(self):
         with patch.dict(r2_keys.VERIFY_OBS.fields, kind=r2_keys.Field(r"asos|sonde")):

@@ -164,14 +164,14 @@ class Ingest:
         self.emit, self.upper_leads = emit, set(upper_leads)
         self.state = {}      # cycle -> {"leads": set, "failed": set}
         self.attempts = {}
-        self.nhem_attempts = {}
+        self.nhem_attempts, self.isen_attempts = {}, {}
         self.last_beat = {}
         self.delay, self.deferrals = POLL_SECONDS, 0
         self.network_since = None   # clock() of the first connection failure in a row
         self.connected = False      # APIHUB has answered this run at least once
         self.stuck = False
         self.progress = {}          # cycle -> datetime of the last staged lead
-        self.summary = {"staged": 0, "failed": 0, "cycles": [], "nhem": 0}
+        self.summary = {"staged": 0, "failed": 0, "cycles": [], "nhem": 0, "isen": 0}
 
     # --- state ------------------------------------------------------------------------------
     def load(self, cycle):
@@ -182,8 +182,10 @@ class Ingest:
             # A list written before the ingest collected nhem: the charts fetched those leads themselves.
             given_up = record["nhem_failed"] if "nhem" in record else leads & set(stage.NHEM_LEADS)
             handovers = record.get("handovers") if isinstance(record.get("handovers"), dict) else {}
+            # A cycle staged before the isentropic inputs existed has none listed: they are fetched afterwards.
             self.state[cycle] = {"leads": leads, "failed": set(), "nhem": set(record.get("nhem", ())),
-                                 "nhem_failed": set(given_up), "handovers": dict(handovers)}
+                                 "nhem_failed": set(given_up), "handovers": dict(handovers),
+                                 "isen": set(record.get("isen", ())), "isen_failed": set(record.get("isen_failed", ()))}
             try:
                 self.progress[cycle] = datetime.fromisoformat(record["progress"])
             except (KeyError, TypeError, ValueError):
@@ -195,7 +197,9 @@ class Ingest:
         self.storage.put(stage.done_key(cycle), stage.state_body(cycle, record["leads"], record["failed"],
                                                                   complete, self.now(), self.progress.get(cycle),
                                                                   record["nhem"], record["nhem_failed"],
-                                                                  record.get("handovers") or None),
+                                                                  record.get("handovers") or None,
+                                                                  *((record["isen"], record["isen_failed"])
+                                                                    if stage.isentropic_leads(cycle) else ())),
                          cache_control=stage.FRESH, content_type="application/json")
         self.last_beat[cycle] = self.clock()
 
@@ -214,12 +218,13 @@ class Ingest:
             blob = stage.pack(stage.crop(fields), cycle, lead)
             self.storage.put(stage.lead_key("mg", cycle, lead), blob, cache_control=stage.IMMUTABLE,
                              content_type="application/octet-stream", max_bytes=stage.MAX_BYTES)
+            isentropic = self.stage_isentropic(path, cycle, lead) if lead in stage.isentropic_leads(cycle) else None
         finally:
             os.unlink(path)
         self.emit({"event": "ecmwf_ingest_lead", "cycle": cycle, "lead": lead, "bytes": size,
                    "download_seconds": round(downloaded - started, 1),
                    "process_seconds": round(self.clock() - downloaded, 1), "stage_bytes": len(blob),
-                   "chart": chart, "published_after_cycle_min": round((self.now() - parse(cycle)).total_seconds() / 60)})
+                   "chart": chart, "isentropic": isentropic, "published_after_cycle_min": round((self.now() - parse(cycle)).total_seconds() / 60)})
 
     def stage_chart(self, path, cycle, lead):
         """The chart decode for the Korea diagnostics; a failure here never fails the lead."""
@@ -234,6 +239,57 @@ class Ingest:
             self.emit({"event": "ecmwf_ingest_chart_skipped", "cycle": cycle, "lead": lead,
                        "error": type(error).__name__, "detail": str(error)[:160]})
             return None
+
+    def stage_isentropic(self, path, cycle, lead):
+        """The isentropic charts' inputs; a failure never fails the lead, whose file is fetched again later."""
+        try:
+            self.state[cycle]["isen"].add(self.put_isentropic(path, cycle, lead)[0])
+            return True
+        except Exception as error:
+            self.emit({"event": "ecmwf_ingest_isen_skipped", "cycle": cycle, "lead": lead,
+                       "error": type(error).__name__, "detail": str(error)[:160]})
+            return False
+
+    def put_isentropic(self, path, cycle, lead):
+        from .. import isentropic
+        blob = stage.pack(isentropic.stage_fields(path), cycle, lead)
+        self.storage.put(stage.lead_key("isen", cycle, lead), blob, cache_control=stage.IMMUTABLE,
+                         content_type="application/octet-stream", max_bytes=stage.MAX_BYTES)
+        return lead, len(blob)
+
+    def isen_pending(self, cycle):
+        record = self.state[cycle]
+        return [lead for lead in stage.isentropic_leads(cycle) if lead in record["leads"]
+                and lead not in record["isen"] and lead not in record["isen_failed"]]
+
+    def stage_isen(self, cycle, deadline):
+        """Fetch the Asia files again whose isentropic inputs are missing, after every other lead of the cycle."""
+        record = self.state[cycle]
+        for lead in self.isen_pending(cycle):
+            if self.clock() >= deadline:
+                return
+            started = self.clock()
+            try:
+                path = self.files.get(cycle, lead)
+                try:
+                    _, size = self.put_isentropic(path, cycle, lead)
+                finally:
+                    os.unlink(path)
+            except Exception as error:
+                reason = str(getattr(error, "reason", error))[:160]
+                deferred = isinstance(error, base.NotReady)    # quota, server or connection: ask again next pass
+                count = self.isen_attempts[cycle, lead] = self.isen_attempts.get((cycle, lead), 0) + (not deferred)
+                self.emit({"event": "ecmwf_ingest_isen_error", "cycle": cycle, "lead": lead, "attempt": count,
+                           "error": type(error).__name__, "detail": reason})
+                if count >= LEAD_ATTEMPTS:
+                    record["isen_failed"].add(lead)
+                    self.beat(cycle)
+                return
+            record["isen"].add(lead)
+            self.summary["isen"] += 1
+            self.beat(cycle)
+            self.emit({"event": "ecmwf_ingest_isen", "cycle": cycle, "lead": lead, "stage_bytes": size,
+                       "seconds": round(self.clock() - started, 1)})
 
     def nhem_pending(self, cycle):
         record = self.state[cycle]
@@ -369,7 +425,8 @@ class Ingest:
             self.beat(cycle)
             if lead in stage.NHEM_LEADS:
                 self.stage_nhem(cycle, deadline)
-        return not self.nhem_pending(cycle)
+        self.stage_isen(cycle, deadline)
+        return not self.nhem_pending(cycle) and not self.isen_pending(cycle)
 
     def run(self, deadline, order=None):
         order = order or cycles(self.now())
@@ -403,7 +460,8 @@ class Ingest:
     def done(self, cycle):
         """All leads staged already (a previous run finished the cycle)."""
         record = self.state[cycle]
-        return all(lead in record["leads"] for lead in mg.leads("ecmwf", cycle)) and not self.nhem_pending(cycle)
+        return all(lead in record["leads"] for lead in mg.leads("ecmwf", cycle)) and not (
+            self.nhem_pending(cycle) or self.isen_pending(cycle))
 
     def cleanup(self):
         """Delete staged cycles older than KEEP_HOURS (their done.json lists what to remove)."""
@@ -422,7 +480,8 @@ class Ingest:
             for lead in leads:
                 for kind in ("mg", "asia"):
                     self.storage.delete(stage.lead_key(kind, cycle, lead))
-            for lead in record.get("nhem", []):
-                self.storage.delete(stage.lead_key("nhem", cycle, lead))
+            for kind in ("nhem", "isen"):
+                for lead in record.get(kind, []):
+                    self.storage.delete(stage.lead_key(kind, cycle, lead))
             self.storage.delete(stage.done_key(cycle))
             self.emit({"event": "ecmwf_ingest_expired", "cycle": cycle, "leads": len(leads)})

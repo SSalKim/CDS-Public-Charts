@@ -412,6 +412,35 @@ def surface_products(cycle):
     return SURFACE_PRODUCTS if cycle >= SURFACE_PRODUCTS_CUTOVER else ()
 
 
+# Isentropic charts (PV, pressure and wind on potential temperature surfaces; 12-24, user): ECMWF 00/12Z only,
+# Korea map only, from the ingest's 0.1 deg files, after a lead's other charts. KMA draws 260-350 K every 5 K;
+# ours are a choice by season (month of the cycle), which is all that has to change for other surfaces.
+# Winter: 270-295 K every 5 K, so that ascent along the surfaces can be read near 925, 850 and 700 hPa (user;
+# over Korea in the 2026122300 and 2026122400 forecasts theta there was 270-282, 273-286 and 280-295 K in 80 %
+# of the cells), then one mid-level and one jet-level surface. The other seasons are not checked yet.
+ISENTROPIC_CUTOVER = "2026122400"
+ISENTROPIC_WINTER = (270, 275, 280, 285, 290, 295, 305, 320)
+ISENTROPIC_SPRING_AUTUMN = (280, 285, 290, 300, 310, 320, 330, 345)
+ISENTROPIC_SUMMER = (300, 305, 310, 315, 325, 335, 345, 350)
+
+
+def isentropic(product):
+    return re.fullmatch(r"isen\d{3}", product) is not None
+
+
+def isentropic_products(model, cycle):
+    if model != "ecmwf" or cycle < ISENTROPIC_CUTOVER or cycle[8:] not in ("00", "12"):
+        return ()
+    month = int(cycle[4:6])
+    thetas = (ISENTROPIC_WINTER if month in (12, 1, 2, 3) else ISENTROPIC_SUMMER if month in (6, 7, 8, 9)
+              else ISENTROPIC_SPRING_AUTUMN)
+    return tuple(f"isen{theta}" for theta in thetas)
+
+
+def isentropic_keys(model, cycle, hour):
+    return {key(model, cycle, hour, product, "hkor") for product in isentropic_products(model, cycle)}
+
+
 def products(cycle):
     upper = "gph300" if int(cycle[4:6]) in (11, 12, 1, 2, 3, 4) else "gph200"
     return (upper, "gph500", "gph700", "ept850", "ept925", "wnd850", "wnd925")
@@ -447,7 +476,10 @@ def key(model, cycle, hour, product, domain):
     value = f"{model}/{cycle}/{hour:03}/{product}/{domain}"
     if not KEY_PATTERN.fullmatch(value) or hour not in hours(model, cycle):
         raise ValueError("Invalid chart identity")
-    if product not in set(products(cycle)) | set(surface_products(cycle)) | {"surfce", "acptot", "acptot1", "acrain", "acrain1"}:
+    if isentropic(product):
+        if domain != "hkor" or product not in isentropic_products(model, cycle):
+            raise ValueError("Isentropic charts are ECMWF 00/12Z Korea maps of the season's surfaces")
+    elif product not in set(products(cycle)) | set(surface_products(cycle)) | {"surfce", "acptot", "acptot1", "acrain", "acrain1"}:
         raise ValueError("Product is outside the active product catalog")
     if model=="ukmo" and not ukmo_full_catalog(cycle,hour) and (domain!="hkor" or product not in {"acptot","acptot1","acrain","acrain1"}):
         raise ValueError("UKMO only replaces Korea winter precipitation")
@@ -469,7 +501,7 @@ def expected_keys(model, cycle, hour):
         keys.add(key(model, cycle, hour, product, "hkor"))
     keys |= {key(model, cycle, hour, product, domain)
              for product in surface_products(cycle) for domain in domains}
-    return keys
+    return keys | isentropic_keys(model, cycle, hour)
 
 
 def row_key(row):

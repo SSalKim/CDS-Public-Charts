@@ -25,7 +25,8 @@ def gate_key(row):
     if product=="surfce" and domain=="hkor": product="acptot"
     # The surface moisture charts wait for the lead itself, read from KMA's 500 hPa chart of that
     # lead, so they never need KMA file names that were not checked against KMA's server.
-    if product in policy.SURFACE_PRODUCTS: product="gph500"
+    # The isentropic charts likewise: KMA draws none for ECMWF.
+    if product in policy.SURFACE_PRODUCTS or policy.isentropic(product): product="gph500"
     return (model,row["cycle"],reference,product,domain)
 
 

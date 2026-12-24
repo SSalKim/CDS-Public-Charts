@@ -285,6 +285,24 @@ def prepare_lead(target, work):
         gc.collect()
 
 
+def prepare_isentropic(target, work):
+    """Lookahead of a lead that lacks only its isentropic charts: their staged inputs, nothing else."""
+    from .isentropic import staged_inputs
+    report_worker("prepare",target)
+    started = time.monotonic()
+    try:
+        staged_inputs(target["cycle"], target["hour"], child_path(lead_workspace(work, target), "raw-cache"))
+        return {"error": None, "pid":os.getpid(), "requests": 1, "bytes": 0, "field_cache_hits": 0,
+                "reused_prepared": True,    # too small to say how much memory a full preparation takes
+                "inputs": {"observed_at": datetime.now(timezone.utc).isoformat(), "source_last_modified_at": None,
+                           "seconds": round(time.monotonic() - started, 3)}}
+    except Exception as exception:
+        error = error_record(exception)
+        if error["pending"]:
+            error["phase"] = "surface"
+        return {"error": error,"pid":os.getpid()}
+
+
 def prefetch_or_defer(fetch, wait_seconds):
     """Run ``fetch`` (a lead's surface prefetch). Returns None once it is done; a reason when the
     upper-air charts should go ahead without it: policy.SURFACE_LOADING after ``wait_seconds`` (the fetch
@@ -941,6 +959,11 @@ def execute_leads(queue, work, workers, consume, *, force=False, raw_override=No
                                    for future,(kind,item) in pending.items() if kind == "prepare"]
                         return last_worker_yielders(running, slow_sources, prepare_workers, now)
 
+                    def preparer(target):
+                        missing = queue.expected(target) - (set() if force else queue.existing)
+                        only = missing and missing <= policy.isentropic_keys(target["model"], target["cycle"], target["hour"])
+                        return prepare_isentropic if only else prepare_lead
+
                     def submit_render(target, preparation=None):
                         known = policy.expected_keys(target["model"], target["cycle"], target["hour"]) & queue.existing
                         memory_budget.start("render",target)
@@ -1035,7 +1058,8 @@ def execute_leads(queue, work, workers, consume, *, force=False, raw_override=No
                                         slot=next(index for index in range(workers,workers+prepare_workers)
                                                   if index not in task_slots.values())
                                         task_flags[slot]=0
-                                        future = executors["prepare"].submit(invoke_task,slot,prefetcher or prepare_lead, target, work)
+                                        future = executors["prepare"].submit(invoke_task,slot,
+                                                                            prefetcher or preparer(target), target, work)
                                         task_slots[future]=slot
                                         track("prepare", future)
                                     except BaseException:

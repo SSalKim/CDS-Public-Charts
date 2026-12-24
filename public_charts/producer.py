@@ -289,8 +289,57 @@ def draw_surface_products(model, cycle, base, done, emit, draw, korea=None, doma
                 emit(product, domain, draw(selected, product, domain))
 
 
-def produce_lead(model, cycle, hour, root, existing, publish, *, force=False, checkpoint_root=None,
-                 progress=None, with_surface=True):
+def produce_lead(model, cycle, hour, root, existing, publish, *, force=False, progress=None, with_surface=True, **options):
+    """``produce_charts`` and then the lead's isentropic charts, whose inputs are staged separately. A lead that
+    lacks only those skips everything else."""
+    isentropic = policy.isentropic_keys(model, cycle, hour)
+    missing = policy.expected_keys(model, cycle, hour) - (set() if force else set(existing))
+    result = {"complete": True}
+    if not isentropic or missing - isentropic:
+        result = produce_charts(model, cycle, hour, root, existing, publish, force=force, progress=progress,
+                                with_surface=with_surface, **options)
+    # A lead whose surface inputs are still loading comes back in seconds, so the isentropic charts stay last.
+    if not missing & isentropic or not with_surface:
+        return result
+    try:
+        timings = produce_isentropic(model, cycle, hour, root, missing & isentropic, publish, progress)
+    except NotReady as error:
+        return {**result, "complete": False, "pending": str(error), "pending_reason": "isentropic_inputs"}
+    return {**result, **{name: round(result.get(name, 0) + seconds, 3) for name, seconds in timings.items()}}
+
+
+def produce_isentropic(model, cycle, hour, root, wanted, publish, progress=None):
+    from . import isentropic
+    started = time.monotonic()
+    inputs = isentropic.staged_inputs(cycle, hour, root)
+    if progress:
+        progress("surface", {"observed_at": datetime.now(timezone.utc).isoformat(), "sources": [],
+                             "seconds": round(time.monotonic() - started, 3)})
+    timings = {"plot_seconds": 0., "encode_seconds": 0.}
+    for product in policy.isentropic_products(model, cycle):
+        if policy.key(model, cycle, hour, product, "hkor") not in wanted:
+            continue
+        if progress:
+            progress("product_started", {"product": product, "domain": "hkor"})
+        started, theta = time.monotonic(), int(product[4:])
+        field = isentropic.on_surface(*inputs, theta)
+        frame = isentropic.draw(field, theta, cycle, hour, policy.chart_title(model, cycle, field["latitude"]),
+                                MODELS[model]["attribution"])
+        collect_garbage()
+        drawn = time.monotonic()
+        path = Path(root) / "images" / model / f"{cycle}_{hour:03}_{product}_hkor.webp"
+        encode(frame, path, palette=policy.palette_enabled(cycle), cycle=cycle)
+        timings["plot_seconds"] += drawn - started
+        timings["encode_seconds"] += time.monotonic() - drawn
+        if progress:
+            progress("product_finished", {"product": product, "domain": "hkor", "seconds": round(drawn-started, 3)})
+        publish(product, "hkor", path, alias_of=None)
+        path.unlink(missing_ok=True)
+    return timings
+
+
+def produce_charts(model, cycle, hour, root, existing, publish, *, force=False, checkpoint_root=None,
+                   progress=None, with_surface=True):
     """publish(product, domain, path, alias_of=None) commits one verified image.
 
     ``with_surface=False`` draws only the charts of the lead's own base fields (policy.products) and returns
@@ -365,7 +414,8 @@ def produce_lead(model, cycle, hour, root, existing, publish, *, force=False, ch
         progress("base", {"observed_at": datetime.now(timezone.utc).isoformat(),
                           "seconds": round(time.monotonic() - started, 3),
                           "sources": metadata.get("sources", [])})
-    surface_needed = any(key not in completed or force for key in policy.expected_keys(model, cycle, hour)
+    expected = policy.expected_keys(model, cycle, hour) - policy.isentropic_keys(model, cycle, hour)
+    surface_needed = any(key not in completed or force for key in expected
                          if key.split("/")[-2] not in policy.products(cycle))
     deferred = surface_needed and not with_surface
     surface_needed = surface_needed and with_surface
@@ -468,5 +518,5 @@ def produce_lead(model, cycle, hour, root, existing, publish, *, force=False, ch
                               korea=None if korea_grid(model, cycle, root) is None else korea_surface)
     except NotReady as error:
         return {"complete": False, "pending": str(error), "pending_reason": getattr(error, "reason", None)}
-    return {"complete": policy.expected_keys(model, cycle, hour) <= completed,
+    return {"complete": expected <= completed,
             **{key: round(value, 3) for key, value in timings.items()}}
