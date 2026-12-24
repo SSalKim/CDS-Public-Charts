@@ -1,9 +1,11 @@
 """Isentropic charts: potential vorticity, pressure and wind on a potential temperature surface.
 
 ECMWF 00/12 UTC, Korea map only, from the APIHUB 0.1 deg Asia files (user, 12-24; ``policy.isentropic_products``).
-The ingest cuts the inputs once per lead (``stage_fields``) and the chart runs draw them (``produce``). PV is computed on the pressure levels
+The ingest cuts the inputs once per lead (``stage_fields``) and the chart runs draw them
+(``producer.produce_isentropic``). PV is computed on the pressure levels
 (``-g[(f + zeta) dtheta/dp - dv/dp dtheta/dx + du/dp dtheta/dy]``) and interpolated in ln p to the
-highest crossing of the surface. Where the surface lies below the model's ground it is left out (white, as on KMA's charts).
+highest crossing of the surface. Where the surface lies below the model's ground it is left out (white,
+as on KMA's charts).
 """
 import os
 from pathlib import Path
@@ -11,8 +13,6 @@ import time
 
 import eccodes
 import numpy as np
-from scipy.interpolate import RegularGridInterpolator
-from scipy.ndimage import gaussian_filter
 
 from . import policy
 
@@ -160,6 +160,8 @@ def draw(field, theta, cycle, hour, model_name, source_note, *, scale=1):
     from matplotlib.patheffects import withStroke
     from matplotlib.ticker import FixedLocator
     from PIL import Image
+    from scipy.interpolate import RegularGridInterpolator    # not installed where the ingest runs
+    from scipy.ndimage import gaussian_filter
     spec, layout = S.map_spec("hkor", cycle, S.PUBLIC_PROFILE), S.kim_layout("hkor", "gph500")
     canvas, plate, projection = layout["canvas"], ccrs.PlateCarree(), P.map_projection(spec)
     dpi = 160*scale
