@@ -1,6 +1,8 @@
 from datetime import datetime, timezone
 import json
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -175,6 +177,13 @@ class IngestTest(unittest.TestCase):
                 mock.patch.object(isentropic, "stage_fields", return_value=field):
             job.run(deadline=600, order=[CYCLE])
         return calls, json.loads(storage.get(stage.done_key(CYCLE))), storage
+
+    def test_the_ingest_runner_has_no_scipy(self):
+        # ecmwf_ingest.yml installs only numpy, requests, eccodes and h5py.
+        code = ("import sys; sys.modules.update(scipy=None, cartopy=None, matplotlib=None, PIL=None); "
+                "from public_charts import isentropic, ecmwf_stage; isentropic.stage_fields; "
+                "assert len(ecmwf_stage.isentropic_leads('2026122400')) == 53")
+        subprocess.run([sys.executable, "-c", code], check=True, cwd=Path(__file__).resolve().parents[1])
 
     def test_a_new_cycle_stages_them_from_the_same_download(self):
         calls, state, storage = self.run_ingest()
