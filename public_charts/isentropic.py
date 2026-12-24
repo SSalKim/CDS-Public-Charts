@@ -235,7 +235,7 @@ def draw(field, theta, cycle, hour, model_name, source_note, *, scale=1):
                         family=P.KMA_SERIF)
     style = S.KIM_TYPE["hkor"]
     for text, part, color in ((model_name, "model", "#0000ff"),
-                              (f"PV(PVU) and Pressure(hPa) at Isentropic Field ({theta} K)", "title", "black")):
+                              (f"PV and Pressure at Isentropic Field ({theta} K)", "title", "black")):
         P.kma_text(figure, canvas, text, style[part], P.KMA_SERIF, weight="bold", x=style[part]["x"],
                    baseline=style[part]["baseline"], color=color, gid=part, limit=canvas[0]-2)
     P.kma_time_footer(figure, canvas, style, parse_cycle(cycle), hour)
@@ -264,7 +264,7 @@ def samples(files, cycle, leads, thetas, folder, emit):
             for theta in thetas:
                 field = on_surface(*inputs, theta)
                 image = draw(field, theta, cycle, lead, policy.chart_title("ecmwf", cycle, field["latitude"]), SOURCE_NOTE, scale=2)
-                image.save(os.path.join(folder, f"ecmw1_hkor_isen{theta}_s{lead:03}_{cycle}.png"))
+                image.save(os.path.join(folder, f"ecmw1_korea_isen_{theta}K_s{lead:03}_{cycle}.png"))
             emit({"event": "isentropic_lead", "cycle": cycle, "lead": lead, "levels": len(inputs[2]["t"]),
                   "seconds": round(time.monotonic()-started, 1)})
         except Exception as error:      # one lead's failure leaves the others; the message never holds the URL
