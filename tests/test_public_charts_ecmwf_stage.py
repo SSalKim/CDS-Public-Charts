@@ -2,6 +2,8 @@ from datetime import datetime, timedelta, timezone
 import json
 import os
 import tempfile
+import threading
+import time
 import unittest
 from unittest import mock
 
@@ -446,6 +448,80 @@ class IngestTest(unittest.TestCase):
             self.assertEqual({(event["error"], event["lead"], event["bytes"]) for event in events},
                              {("SlowTransfer", 174, 3_000_000)})
             self.assertNotIn("SECRET", json.dumps(events))
+
+    def test_the_meteogram_waits_while_the_ingest_downloads_one_file_for_minutes(self):
+        """12-24 12Z: no heartbeat during a 13 min download, so the Meteogram downloaded 31 files itself."""
+        with tempfile.TemporaryDirectory() as out, tempfile.TemporaryDirectory() as work, \
+                mock.patch.object(apihub_ecmwf, "_rates", type(apihub_ecmwf._rates)(maxlen=5)):
+            storage, clock, events, answers = collector.LocalStorage(out), [0.0], [], []
+            start = datetime(2026, 12, 13, 19, 0, tzinfo=timezone.utc)
+            wall = lambda: start + timedelta(seconds=clock[0])
+            readers = {"meteogram": stage.StageReader(storage.get, clock=lambda: wall().timestamp(), state_ttl=0),
+                       "charts": stage.StageReader(storage.get, clock=lambda: wall().timestamp(), state_ttl=0,
+                                                   stall_seconds=stage.STALL_SECONDS)}
+            storage.put(stage.done_key(CYCLE), stage.state_body(CYCLE, [0], [], False, wall(), wall()),
+                        cache_control=stage.FRESH, content_type="application/json")
+
+            def sent(event):
+                events.append(event)
+            with mock.patch.object(apihub_ecmwf.time, "monotonic", lambda: clock[0]):
+                files = self.trickling_files(work, clock, events, True)
+                job = ecmwf_ingest.Ingest(storage, files, now=wall, clock=lambda: clock[0], emit=sent)
+                job.load(CYCLE)
+                job.working = CYCLE
+                beat = files.tick
+
+                def tick():
+                    beat()
+                    answers.append((clock[0], {name: reader.alive(CYCLE, 3) for name, reader in readers.items()}))
+                files.tick = tick
+                files.get(CYCLE, 3)
+            self.assertGreater(clock[0], 600)
+            self.assertTrue(all(alive["meteogram"] for _, alive in answers))
+            self.assertEqual({alive["charts"] for at, alive in answers if at <= stage.STALL_SECONDS}, {True})
+            self.assertEqual({alive["charts"] for at, alive in answers if at > stage.STALL_SECONDS}, {False})
+            self.assertEqual(json.loads(storage.get(stage.done_key(CYCLE)))["leads"], [0])
+
+    def test_a_heartbeat_that_fails_does_not_cost_the_download(self):
+        with tempfile.TemporaryDirectory() as out:
+            storage, clock, events = collector.LocalStorage(out), [0.0], []
+            job = ecmwf_ingest.Ingest(storage, mock.Mock(), clock=lambda: clock[0], emit=events.append)
+            job.tick()                                             # no cycle yet: nothing to say
+            job.load(CYCLE)
+            job.working = CYCLE
+            with mock.patch.object(storage, "put", side_effect=OSError("R2")) as put:
+                for clock[0] in (0.0, 1.0, 60.0, 119.0):
+                    job.tick()
+                self.assertEqual(put.call_count, 1)                # once per interval, not once per chunk
+            self.assertEqual([event["event"] for event in events], ["ecmwf_ingest_beat_failed"])
+
+    def test_parallel_workers_download_one_file_at_a_time(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from public_charts.meteogram.ecmwf_kma import KmaEcmwfFiles
+        guard, open_now, most = threading.Lock(), [0], [0]
+
+        class Response:
+            status_code = 200
+
+            def __enter__(self):
+                with guard:
+                    open_now[0] += 1
+                    most[0] = max(most[0], open_now[0])
+                return self
+
+            def __exit__(self, *args):
+                with guard:
+                    open_now[0] -= 1
+                return False
+
+            def iter_content(self, size):
+                time.sleep(0.02)
+                yield b"GRIB"
+        with tempfile.TemporaryDirectory() as work:
+            files = KmaEcmwfFiles(mock.Mock(get=lambda *args, **kwargs: Response()), "SECRET", work)
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                paths = list(pool.map(lambda lead: files.get(CYCLE, lead), range(8)))
+            self.assertEqual((len(set(paths)), most[0], files.requests), (8, 1, 8))
 
     def slow_run(self, storage, clock, successor=True, slow=(3,), deadline=3300.0):
         """One ingest run that gets the ``slow`` leads only at a trickle: 80 s for three cut attempts, 300 s

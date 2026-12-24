@@ -330,7 +330,7 @@ class ApihubEcmwfTest(unittest.TestCase):
             staged([240, 246, 252, 258, 264])
             self.assertIs(lead(264)["available"], True)
             # No list, a silent or stuck ingest, or a lead it gave up on: the direct probes decide, as before.
-            for change in (objects.clear, lambda: staged([252], age=400), lambda: staged([252], progress=400),
+            for change in (objects.clear, lambda: staged([252], age=400), lambda: staged([252], progress=500),
                            lambda: staged([252], failed=[276]), lambda: staged([252], complete=True)):
                 now[0] += 6
                 change()
