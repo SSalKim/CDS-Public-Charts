@@ -23,7 +23,7 @@ lead. Untested through the API: an unknown variable leaves the lead without them
 Pressure levels (12-21, user): the pressure group (``data=P``, one call per variable and level with
 ``lvl_lst``, as the verification found 12-18) gives T 925/850/700, u/v 925/850 and hgt 500 at every
 lead (8 calls, ~33 kB each; 12-21, user: every lead). At the 12-hourly verification leads of 00/12 UTC the calls
-use the verification area instead and add rh 700 and u/v 250, so the verification job does not ask
+use the verification area instead and add rh 700 and the top wind, so the verification job does not ask
 the API for the same levels again (``upper``).
 
 The key never reaches a log: no raise_for_status, errors are re-raised without the URL.
@@ -34,7 +34,7 @@ import threading
 import numpy as np
 import requests
 
-from .. import apihub_aux, sources as base
+from .. import apihub_aux, policy, sources as base
 
 BASE = "https://apihub-pub.kma.go.kr/api/typ06/url/nwp_nc_vars_down.php"
 # One grid row/column beyond the meteogram box on every side (box_slices keeps those).
@@ -217,12 +217,14 @@ class KimApiSource:
         area = verify.KIM_AREA if check else AREA
         wanted = [("t", 925), ("t", 850), ("t", 700), ("u", 925), ("v", 925), ("u", 850), ("v", 850), ("gh", 500)]
         if check:
-            wanted += [("rh", 700), ("u", 250), ("v", 250)]
+            top = policy.top_level(cycle)
+            wanted += [("rh", 700), ("u", top), ("v", top)]
         decoded = {f"{kind}{level}": self.level(cycle, lead, kind, level, area) for kind, level in wanted}
         if check:
             try:
-                self.upper[cycle, lead] = verify.kim_pack({key: decoded[key] for key in
-                                                           ("t850", "t700", "rh700", "gh500", "u850", "v850", "u250", "v250")})
+                self.upper[cycle, lead] = verify.kim_pack({
+                    **{key: decoded[key] for key in ("t850", "t700", "rh700", "gh500", "u850", "v850")},
+                    "u_top": decoded[f"u{top}"], "v_top": decoded[f"v{top}"]})
             except ValueError:
                 pass
         names = {"t925": "t925", "t850": "t850", "t700": "t700", "u925": "u925", "v925": "v925", "u850": "u850",

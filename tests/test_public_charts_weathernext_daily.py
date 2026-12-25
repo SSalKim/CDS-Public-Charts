@@ -15,7 +15,7 @@ from public_charts.verify import upper
 
 NOW = datetime(2026, 12, 23, 20, tzinfo=timezone.utc)
 NAMES = ("temperature_850", "temperature_700", "specific_humidity_700", "geopotential_500", "wind_u_850", "wind_v_850",
-         "wind_u_250", "wind_v_250", "temperature_925", "wind_u_925", "wind_v_925")
+         "wind_u_300", "wind_v_300", "temperature_925", "wind_u_925", "wind_v_925")
 FIELDS = weathernext_upper.pack({name: np.full((21, 29), {"t": 260., "s": .001, "g": 54000., "w": 10.}[name[0]]) for name in NAMES},
                                 np.arange(31, 41.1, .5), np.arange(121, 135.1, .5), {"lead": 6})
 

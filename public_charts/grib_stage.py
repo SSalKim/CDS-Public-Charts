@@ -41,14 +41,15 @@ FRESH = "no-cache"
 MAX_BYTES = 16 * 1024 * 1024
 SCRAP_FIELDS = 2             # the meteogram cannot use so few fields without downloading the rest
 SCRAP_HOLD_SECONDS = 60.0
-# Keys the meteogram or the verification reads; the charts' other fields (200/300 hPa, ptype ...) are
+# Keys the meteogram or the verification reads; the charts' other fields (ptype ...) are
 # not staged. Pressure levels: 1000/925/850 (AIGFS humidity estimate), 925/850/700/500 (meteogram),
-# 850/700/500/250 (verification).
+# 850/700/500 and the wind of the top chart's 300 or 200 (verification, 12-26).
 SURFACE_KEYS = frozenset({"temperature_2m", "dewpoint_2m", "relative_humidity_2m", "specific_humidity_2m",
                           "surface_pressure", "pressure_msl", "wind_u_10m", "wind_v_10m", "precipitation",
                           "precipitation_rate", "terrain_height", "land_mask", "temperature_max_2m",
                           "temperature_min_2m"})
-LEVELS = frozenset({1000, 925, 850, 700, 500, 250})
+LEVELS = frozenset({1000, 925, 850, 700, 500})
+TOP_LEVELS = frozenset({300, 200})   # wind only
 # Mirror roots, so the staged name does not depend on the mirror that served the message.
 ROOTS = ("https://ecmwf-forecasts.s3.eu-central-1.amazonaws.com", "https://storage.googleapis.com/ecmwf-open-data",
          "https://data.ecmwf.int/forecasts", "https://noaa-gfs-bdp-pds.s3.amazonaws.com",
@@ -76,7 +77,7 @@ def wanted(key):
     if key in SURFACE_KEYS or key == ICON_KEY or key.startswith(UKMO_KEY + ":"):
         return True
     head, _, level = key.rpartition("_")
-    return bool(head) and level.isdigit() and int(level) in LEVELS
+    return bool(head) and level.isdigit() and (int(level) in LEVELS or int(level) in TOP_LEVELS and head in ("wind_u", "wind_v"))
 
 
 def relative(url):
@@ -317,7 +318,9 @@ def _inside(bounds, box=BOX):
 
 
 def icon_wanted(parameter, level):
-    return parameter in ICON_PARAMETERS if level is None else parameter in ICON_PRESSURE and int(level) in LEVELS
+    if level is None:
+        return parameter in ICON_PARAMETERS
+    return parameter in ICON_PRESSURE and int(level) in LEVELS or parameter in ("U", "V") and int(level) in TOP_LEVELS
 
 
 def icon_record(url, cycle, hour, parameter, level, decoded):

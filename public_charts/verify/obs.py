@@ -1,8 +1,8 @@
 """KMA APIHUB observations for verification: ASOS hourly (kma_sfctm2) and raw radiosonde (upp_raw_down).
 
 Endpoints chosen by the user 12-18. Their exact text layout is not yet confirmed from this side
-(``probe-kma-obs`` prints it): the ASOS parser uses the documented kma_sfctm2 column order and reads
-the wind-direction unit from the second header row; the sonde parser finds its columns by name.
+(``probe-kma-obs`` prints it): the ASOS parser uses the documented kma_sfctm2 column order and
+the 36-point wind-direction codes (``wind_unit``); the sonde parser finds its columns by name.
 
 The key never reaches a log: no raise_for_status, no request URL in errors, only status and size.
 ASOS times are KST in the request (``tm``) and in the answer; everything stored is UTC.
@@ -39,11 +39,13 @@ ASOS_COLUMNS = {"tm": 0, "stn": 1, "wd": 2, "ws": 3, "pa": 7, "ps": 8, "ta": 11,
 ASOS_NAMES = {"wd": "WD", "ws": "WS", "pa": "PA", "ps": "PS", "ta": "TA", "td": "TD", "hm": "HM", "rn": "RN",
               "sd3": "SD_HR3", "sdt": "SD_TOT"}
 # sd3: 3-hour fresh snow (cm, at 3-hourly KST hours), sdt: snow depth (cm); 12-21, weekly guidance OBS snow.
+ASOS_REV = 2  # of the stored days; a day of an older one is fetched again (2: wind direction in 36 points, 12-26)
 ASOS_FIELDS = ("ta", "td", "ps", "ws", "wd", "rn", "sd3", "sdt")
 # Physical limits; outside them the value is dropped (missing flags are -9, -99, -999 ...).
 LIMITS = {"ta": (-50.0, 50.0), "td": (-60.0, 40.0), "ps": (900.0, 1080.0), "ws": (0.0, 75.0),
           "wd": (0.0, 360.0), "rn": (0.0, 300.0), "sd3": (0.0, 200.0), "sdt": (0.0, 500.0)}
-STANDARD_LEVELS = (850, 700, 500, 250)
+STANDARD_LEVELS = (850, 700, 500, 300, 200)
+SONDE_REV = 2  # like ``ASOS_REV``, for the days the job still reads anyway (2: 300 and 200 hPa instead of 250, 12-26)
 SONDE_FIELDS = ("t", "td", "z", "u", "v", "lat", "lon")
 # Column name spellings accepted in the sonde header (upper-cased).
 SONDE_ALIASES = {
@@ -159,20 +161,14 @@ def _limited(name, value):
 def wind_unit(text):
     """Degrees per wind-direction code.
 
-    The help block names the unit ("WD : 풍향 (36방위)"); the live answer (probe 12-18) says 36방위
-    and carries codes 0-36 although the unit row under WD still reads "16", so the help line wins.
+    The help block names the unit ("WD : 풍향 (36방위)", probe 12-18). An answer without it (help=0, as the period
+    query asks) has the same codes 0-36, while the unit row under WD reads "16": that row is wrong and is not read.
+    Until 12-26 it was, so every stored direction since 12-21 was code x 22.5 (``ASOS_REV``).
     """
     match = re.search(r"WD\s*:\s*풍향\s*\((\d+)\s*방위\)", text)
     if match:
         return {"16": 22.5, "36": 10.0}.get(match.group(1), 1.0)
-    for line in text.splitlines():
-        stripped = line.strip()
-        if stripped.startswith("#") and re.match(r"#\s*KST\b", stripped):
-            words = stripped.lstrip("#").split()
-            if len(words) > ASOS_COLUMNS["wd"]:
-                token = words[ASOS_COLUMNS["wd"]]
-                return {"16": 22.5, "36": 10.0}.get(token, 1.0)
-    return 1.0
+    return 10.0
 
 
 def asos_columns(text):

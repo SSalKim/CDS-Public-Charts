@@ -166,7 +166,7 @@ def store_upper(storage, cycle):
         rows, columns = verify_upper.box_slices(fields["latitude"], fields["longitude"], verify_upper.BOX)
         if pack is None:
             pack = verify_upper.UpperPack(MODEL, cycle, fields["latitude"][rows], fields["longitude"][columns], leads)
-        pack.set_lead(lead, verify_upper.physical({name: fields[name][rows, columns] for name in verify_upper.SOURCE_KEYS}))
+        pack.set_lead(lead, verify_upper.physical({name: fields[name][rows, columns] for name in verify_upper.source_keys(cycle)}, cycle))
     storage.put(r2_keys.STATE_GUEST_UPPER(MODEL, cycle), pack.encode(), cache_control=PRIVATE, content_type="application/gzip")
 
 

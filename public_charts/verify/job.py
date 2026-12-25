@@ -11,6 +11,8 @@ from pathlib import Path
 import shutil
 import time
 
+import numpy as np
+
 from .. import r2_keys, r2_refusals, sources as base
 from ..meteogram import collector as mg
 from ..r2 import R2Error
@@ -21,6 +23,8 @@ INDEX_KEY = r2_keys.VERIFY_INDEX
 SUMMARY_KEY = r2_keys.VERIFY_SUMMARY
 STATIONS_KEY = r2_keys.VERIFY_STATIONS
 stations_with_key = r2_keys.VERIFY_STATIONS_WITH   # (guest)
+station_key = r2_keys.VERIFY_STATION               # (station)
+station_daily_key = r2_keys.VERIFY_STATION_DAILY   # (part, day)
 day_key = r2_keys.VERIFY_OBS       # (kind, day)
 daily_key = r2_keys.VERIFY_DAILY   # (day)
 forecast_key = r2_keys.VERIFY_FORECAST   # (day)
@@ -162,6 +166,10 @@ class Verifier:
                 self.write_stations(index)
             except Exception as error:  # the guidance's station note must not cost the index below
                 self.failed("stations", error)
+            try:
+                self.write_station_summaries(index)
+            except Exception as error:  # nor must the page's single stations
+                self.failed("station_summaries", error)
         index.update(format=1, updated_at=self.now.isoformat(timespec="seconds"))
         mg.put_json(self.storage, INDEX_KEY, r2_refusals.mark(index), FRESH)
         self.summary["writes"] = self.storage.writes
@@ -350,12 +358,18 @@ class Verifier:
             self.emit({"event": "verify_obs_skipped", "reason": "no KMA_APIHUB_AUTH_KEY"})
             return
         today = self.now.replace(hour=0, minute=0, second=0, microsecond=0)
-        for back in range(OBS_RECENT_DAYS, -1, -1):
-            day = (today - timedelta(days=back)).strftime("%Y%m%d")
+        recent = [(today - timedelta(days=back)).strftime("%Y%m%d") for back in range(OBS_RECENT_DAYS, -1, -1)]
+        revs = {"asos": obs.ASOS_REV, "sonde": obs.SONDE_REV}
+        outdated = {kind: {day for day, record in index["obs"].get(kind, {}).items() if record.get("rev") != rev}
+                    for kind, rev in revs.items()}
+        outdated["sonde"] &= set(recent)  # no older day has a forecast of the new levels
+        for day in sorted({*recent, *outdated["asos"]}):
+            back = (today - datetime.strptime(day, "%Y%m%d").replace(tzinfo=timezone.utc)).days
             settled = self.now >= today - timedelta(days=back - 1) + timedelta(hours=3)
             for kind, fetch in (("asos", obs.asos_day), ("sonde", obs.sonde_day)):
                 record = index["obs"].setdefault(kind, {}).get(day)
-                if (record and record.get("complete")) or self.expired():
+                again = day in outdated[kind]
+                if (record and record.get("complete") and not again) or (day not in recent and not again) or self.expired():
                     continue
                 if kind == "sonde" and back == 0 and self.now.hour < 3:
                     continue
@@ -377,6 +391,8 @@ class Verifier:
                         return
                 if kind == "asos" and not count:
                     continue
+                if again and (value.get("failed_hours") or count < record.get("hours", 0)):
+                    continue  # no hour of an outdated day may be kept or lost: the next run asks for the whole day again
                 if value.get("failed_hours") and record:
                     # An hour that did not answer now keeps the values an earlier run stored (12-22 17:15 UTC: a
                     # run with timeouts dropped the 00 UTC hour). It stays in failed_hours and is asked again.
@@ -387,7 +403,8 @@ class Verifier:
                 complete = settled and (kind == "sonde" or (count >= 24 and not value.get("failed_hours")))
                 put_gz(self.storage, day_key(kind, day), value)
                 index["obs"][kind][day] = {"key": day_key(kind, day), "hours": count, "complete": complete,
-                                           "fetched_at": self.now.isoformat(timespec="seconds")}
+                                           "fetched_at": self.now.isoformat(timespec="seconds"),
+                                           "rev": revs[kind]}
                 self._json_cache.pop(day_key(kind, day), None)
                 self.summary["obs_days"].append({"kind": kind, "day": day, "hours": count})
 
@@ -461,7 +478,7 @@ class Verifier:
                     if blob:
                         candidates.append(upper.UpperPack.decode(blob))
                 if candidates:
-                    packs[model, cycle] = max(candidates, key=lambda pack: len(pack.filled()))
+                    packs[model, cycle] = max(candidates, key=lambda pack: np.isfinite(pack.data).any(axis=(2, 3)).sum())
         return packs
 
     def archive(self, index, day, packs, stations):
@@ -480,6 +497,7 @@ class Verifier:
     def score(self, index):
         stations = self.stations()
         positions = {station["stn"]: (station["lat"], station["lon"]) for station in stations.values()}
+        listed = [name for name, station in stations.items() if station.get("panel") is not False]
         today = self.now.replace(hour=0, minute=0, second=0, microsecond=0)
         for back in range(SCORE_DAYS, 0, -1):
             if self.expired():
@@ -496,7 +514,7 @@ class Verifier:
                 if not packs and not uppers:
                     continue
                 self.archive(index, day, packs, stations)
-                sums = scores.Sums()
+                sums = scores.Sums(stations=listed)
                 guests = self.guest_packs(index, day) if packs else {}
                 scores.surface_scores(sums, {**packs, **guests}, stations,
                                       obs.asos_lookup(self.obs_files(index, "asos", obs_days)), max_dz=self.max_dz, now=self.now)
@@ -510,12 +528,15 @@ class Verifier:
             digest = hashlib.sha256(obs.dumps({**record, "generated_at": None}).encode()).hexdigest()[:12]
             # Final once the last 240 h lead and its obs are in and the packs are about to expire.
             final = back >= SCORE_DAYS
-            if done and done.get("digest") == digest:
+            if done and done.get("digest") == digest and done.get("station_days"):
                 done["final"] = final
                 continue
             put_gz(self.storage, daily_key(day), record)
             self._json_cache[daily_key(day)] = record
-            index["daily"][day] = {"key": daily_key(day), "digest": digest, "final": final, "models": models}
+            for part, values in zip(("rank", "lead"), scores.station_parts(record, sums, list(SURFACE_MODELS))):
+                put_gz(self.storage, station_daily_key(part, day), {"format": 1, "date": day, "stations": values})
+            index["daily"][day] = {"key": daily_key(day), "digest": digest, "final": final, "models": models,
+                                   "station_days": ["rank", "lead"]}
             self.summary["scored"].append(day)
             self.emit({"event": "verify_daily", "day": day, "models": models, "final": final})
 
@@ -523,7 +544,7 @@ class Verifier:
     def write_summary(self, index):
         groups = {"surface": list(SURFACE_MODELS), "upper": list(upper.MODELS)}
         today = self.now.replace(hour=0, minute=0, second=0, microsecond=0)
-        days, recent = [], []
+        days, recent, loaded = [], [], []
         for day in sorted(index["daily"]):
             age = (today - datetime.strptime(day, "%Y%m%d").replace(tzinfo=timezone.utc)).days
             if age > SUMMARY_DAYS:
@@ -545,6 +566,7 @@ class Verifier:
             if with_guests:
                 days[-1]["guests"] = {guest: {name: found[name] for name in ("sums", "contingency", "ranked")}
                                       for guest, found in with_guests.items()}
+            loaded.append(record)
             if age <= LEAD_WINDOW_DAYS:
                 recent.append(record)
         summary = {"format": 1, "updated_at": self.now.isoformat(timespec="seconds"),
@@ -557,13 +579,21 @@ class Verifier:
                    "days": days,
                    "leads": {"days": LEAD_WINDOW_DAYS, "sums": scores.lead_sums(recent),
                              "contingency": scores.lead_sums(recent, table=True)}}
+        oldest = (today - timedelta(days=SUMMARY_DAYS)).strftime("%Y%m%d")
+        def trend(name, records):
+            """Months that lie wholly in the loaded days are summed again, the older ones stay as they were."""
+            kept = index.setdefault("months", {}).setdefault(name, {})
+            kept.update({month: values for month, values in scores.month_sums(records).items() if month + "01" >= oldest or month not in kept})
+            return dict(sorted(kept.items()))
+        summary["months"] = trend("all", loaded)
         # The guests' forecasts wait in private storage; from the first collected cycle on, the page names them.
         for guest, cycles in index.get("guests", {}).items():
             own = [record["guests"][guest] for record in recent if guest in record.get("guests", {})]
             if cycles:
                 summary.setdefault("guests", {})[guest] = {
                     "from": min(cycles)[:8], "attribution": openmeteo.ATTRIBUTION, "elevation_corrected": False,
-                    "leads": {"sums": scores.lead_sums(own), "contingency": scores.lead_sums(own, table=True)}}
+                    "leads": {"sums": scores.lead_sums(own), "contingency": scores.lead_sums(own, table=True)},
+                    "months": trend(guest, [record["guests"][guest] for record in loaded if guest in record.get("guests", {})])}
         mg.put_json(self.storage, SUMMARY_KEY, summary, FRESH)
 
     def write_stations(self, index):
@@ -594,3 +624,39 @@ class Verifier:
                     joined.append(station_scores.with_guest(record, guest, {cycle[8:]: pack for (_, cycle), pack in packs.items()}))
             mg.put_json(self.storage, stations_with_key(guest), station_scores.build(
                 joined, observed, stations, generated_at=self.now.isoformat(timespec="seconds"), guest=guest), FRESH)
+
+    def write_station_summaries(self, index):
+        """``verify/station/{id}.json`` for the page (12-26, user: rankings per station): the ``days``, ``leads`` and
+        ``guests`` of the summary for one station. A file is written only when its scores changed. The lead parts
+        are deleted once their day has left the lead-time curves."""
+        today = self.now.replace(hour=0, minute=0, second=0, microsecond=0)
+        days, leads = {}, {}
+        for day in sorted(index["daily"]):
+            entry = index["daily"][day]
+            parts = entry.get("station_days") or []
+            age = (today - datetime.strptime(day, "%Y%m%d").replace(tzinfo=timezone.utc)).days
+            if "lead" in parts and age > LEAD_WINDOW_DAYS:
+                self.drop(station_daily_key("lead", day))
+                parts = entry["station_days"] = [part for part in parts if part != "lead"]
+            if age > SUMMARY_DAYS:
+                continue
+            missing = sorted(set(SURFACE_MODELS) - set(entry.get("models", [])))
+            for part, target in (("rank", days), ("lead", leads)):
+                record = get_gz(self.storage, station_daily_key(part, day)) if part in parts else None
+                for station, values in (record or {}).get("stations", {}).items():
+                    target.setdefault(station, []).append(
+                        {"date": day, "missing": missing, **values} if part == "rank" else values)
+        written = index.setdefault("station_files", {})
+        for station, found in days.items():
+            def curves(records):
+                return {"sums": scores.lead_sums(records), "contingency": scores.lead_sums(records, table=True)}
+            own = leads.get(station, [])
+            value = {"format": 1, "station": station, "days": found, "leads": {"days": LEAD_WINDOW_DAYS, **curves(own)}}
+            guests = {guest for record in own for guest in record.get("guests", {})}
+            if guests:
+                value["guests"] = {guest: {"leads": curves([record["guests"][guest] for record in own if guest in record.get("guests", {})])}
+                                   for guest in sorted(guests)}
+            digest = hashlib.sha256(obs.dumps(value).encode()).hexdigest()[:12]
+            if written.get(station) != digest:
+                mg.put_json(self.storage, station_key(station), {**value, "updated_at": self.now.isoformat(timespec="seconds")}, FRESH)
+                written[station] = digest
