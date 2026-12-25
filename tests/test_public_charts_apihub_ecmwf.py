@@ -283,6 +283,31 @@ class ApihubEcmwfTest(unittest.TestCase):
         with mock.patch.object(apihub.time, "monotonic", lambda: 20.0):
             apihub.check_rate(1024, 0.0)                               # too early to judge
 
+    def test_check_rate_judges_the_recent_rate(self):
+        total, clock = apihub.FILE_BYTES["nhem"], [0.0]
+
+        def run(sizes):
+            """Second at which a transfer with these sizes after 1, 2, ... seconds is cut, or None."""
+            marks = []
+            for clock[0], size in enumerate(sizes, 1):
+                try:
+                    apihub.check_rate(size, 0.0, total=total, marks=marks)
+                except apihub.SlowTransfer:
+                    return clock[0]
+            return None
+        with mock.patch.object(apihub.time, "monotonic", lambda: clock[0]), \
+                mock.patch.object(apihub, "_rates", deque([8_000_000.0] * 5, maxlen=5)):
+            fast_then_trickle = [min(second * 6_000_000, 120_000_000 + (second - 20) * 100_000) if second > 20
+                                 else second * 6_000_000 for second in range(1, 460)]
+            self.assertLessEqual(run(fast_then_trickle), 45)       # by its average it looks nearly done
+            slow_then_fast = [second * 200_000 if second < 20 else 4_000_000 + (second - 20) * 8_000_000
+                              for second in range(1, 41)]
+            self.assertIsNone(run(slow_then_fast))                 # it has recovered: leave it alone
+            total = apihub.FILE_BYTES["asia"]
+            nearly_done = [second * 5_000_000 if second < 9 else 45_000_000 + (second - 9) * 600_000
+                           for second in range(1, 47)]
+            self.assertIsNone(run(nearly_done))                    # less to go than RESTART_SECONDS
+
     def test_apihub_cycles_are_probed_every_minute_from_6_45(self):
         from public_charts import policy
         start = datetime.strptime(CYCLE, "%Y%m%d%H").replace(tzinfo=timezone.utc)

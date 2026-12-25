@@ -74,9 +74,12 @@ class KmaEcmwfFiles:
         import time
         self.session, self.auth_key, self.work = session, auth_key, work
         self.emit = emit or (lambda event: print(json.dumps(event), flush=True))
-        # True: the last attempt runs on however slow it is. The ingest turns it off while it can hand a
-        # trickling transfer over to another runner.
+        # True: the last attempt runs on however slow it is (the Meteogram, which has nobody else to ask). The
+        # ingest cuts that one too and takes other files first (``Ingest.download``).
         self.patient = True
+        # Seconds a transfer may trickle before it is cut, instead of SLOW_AFTER_SECONDS; the first cut then
+        # ends the download. The ingest sets it for a file that was too slow several times.
+        self.patience = None
         self.tick = None    # called before each attempt and as bytes arrive: the ingest's heartbeat
         self._one = threading.Lock()
         self.sleep = sleep or time.sleep
@@ -126,7 +129,7 @@ class KmaEcmwfFiles:
         for attempt in range(ATTEMPTS):
             if self.tick is not None:
                 self.tick()
-            started, size = time.monotonic(), 0
+            started, size, marks = time.monotonic(), 0, []
             try:
                 response = self.session.get(BASE, params=params, timeout=(10, READ_TIMEOUT), stream=True)
                 with response:
@@ -151,7 +154,7 @@ class KmaEcmwfFiles:
                             stream.write(chunk)
                             # A trickling transfer is cut and asked again (apihub_ecmwf.SLOW_AFTER_SECONDS).
                             check_rate(size, started, guard=not self.patient or attempt < ATTEMPTS - 1,
-                                       total=FILE_BYTES.get(grid))
+                                       total=FILE_BYTES.get(grid), after=self.patience, marks=marks)
                             if self.tick is not None:
                                 self.tick()
                 note_rate(size, started)
@@ -162,7 +165,7 @@ class KmaEcmwfFiles:
                 self.emit({"event": "kma_ecmwf_retry", **(context or {}), "grid": grid, "attempt": attempt + 1,
                            "error": type(error).__name__, "bytes": size,
                            "seconds": round(time.monotonic() - started, 1)})
-                if attempt == ATTEMPTS - 1:
+                if attempt == ATTEMPTS - 1 or self.patience and isinstance(error, SlowTransfer):
                     raise base.SourceDeferred(f"kma_ecmwf_{type(error).__name__}") from None
                 self.sleep(1 if isinstance(error, SlowTransfer) else 5 * (attempt + 1))
 
