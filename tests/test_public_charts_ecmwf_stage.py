@@ -777,6 +777,22 @@ class IngestTest(unittest.TestCase):
         self.assertEqual(results, ["kma_ecmwf_ConnectTimeout", True])
         self.assertEqual(asked, ["MAIN-KEY"] + ["BACKUP-KEY"] * 3 + ["MAIN-KEY"])
 
+    def test_requests_refused_at_the_same_time_drop_a_key_once(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+        from public_charts import apihub_aux
+        together, keys, events = Barrier(4, timeout=10), ["ONE", "TWO", "THREE"], []
+
+        def get(key):
+            if key == "ONE":
+                together.wait()
+            return mock.Mock(status_code=403 if key == "ONE" else 200, key=key)
+
+        with ThreadPoolExecutor(4) as pool:
+            answers = list(pool.map(lambda _: apihub_aux.ask(get, keys, events.append), range(4)))
+        self.assertEqual([answer.key for answer in answers], ["TWO"] * 4)
+        self.assertEqual((keys, len(events)), (["TWO", "THREE"], 1))
+
     def test_two_refused_keys_wait_for_the_reset_and_fail_no_lead(self):
         day = datetime(2026, 12, 26, 6, 0, tzinfo=timezone.utc)
         for status in (403, 401):       # the backup's quota is spent, or the key does not work
@@ -1075,5 +1091,11 @@ class AuxAccountTest(unittest.TestCase):
         with mock.patch.dict(os.environ, {"KMA_APIHUB_AUTH_KEY": "main", "KMA_APIHUB_AUTH_KEY_2": "aux"}):
             self.assertEqual(apihub_aux.small_key(), "aux")
             self.assertEqual(apihub_aux.pub_keys(), ["main"])       # never the general account
+            self.assertEqual(apihub_aux.small_keys(), ["aux"])
+            with mock.patch.dict(os.environ, {"KMA_APIHUB_AUTH_KEY_BACKUP": "backup"}):
+                self.assertEqual(apihub_aux.small_keys(), ["aux", "backup"])    # the main key stays with ECMWF
+                with mock.patch.dict(os.environ, {"KMA_APIHUB_AUTH_KEY_2": ""}):
+                    self.assertEqual(apihub_aux.small_keys(), ["main", "backup"])
+                self.assertEqual(apihub_aux.rehost(url, "backup"), url)
             self.assertEqual(apihub_aux.rehost(url, "aux"), url.replace("apihub-pub", "apihub"))
             self.assertEqual(apihub_aux.rehost(url, "main"), url)  # the ECMWF key keeps its host

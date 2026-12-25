@@ -1274,6 +1274,37 @@ class KimApiTest(unittest.TestCase):
         with self.assertRaises(kim_api.KimApiError):
             kim_api.KimApi(session, "").get("2026121712", 1, "t2m")
 
+    def test_a_refused_general_account_hands_over_to_the_backup_key(self):
+        asked, test = [], self
+
+        class Session:
+            def __init__(self, backup):
+                self.backup = backup
+
+            def get(self, url, params, timeout):
+                asked.append((url.split("/")[2], params["authKey"]))
+                if params["authKey"] == "KEY-1" or self.backup != 200:
+                    return test.Response(403, b"daily limit")
+                return test.Response(200, kim_api_file("t2m", 280.0))
+
+        with mock.patch.dict(os.environ, {"KMA_APIHUB_AUTH_KEY": "KEY-0", "KMA_APIHUB_AUTH_KEY_2": "KEY-1",
+                                          "KMA_APIHUB_AUTH_KEY_BACKUP": "KEY-2", "KMA_APIHUB_HOST_2": ""}):
+            factory = collector.http_source_factory("unused")
+            with mock.patch("requests.Session", return_value=mock.Mock()):
+                self.assertEqual(factory("kim").api.keys, ["KEY-1", "KEY-2"])
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                api = kim_api.KimApi(Session(200), ["KEY-1", "KEY-2"], sleep=lambda _: None)
+                for lead in (3, 4):
+                    self.assertEqual(float(api.get("2026121712", lead, "t2m")[2][0, 0]), 280.0)
+                self.assertEqual(asked, [("apihub.kma.go.kr", "KEY-1"), ("apihub-pub.kma.go.kr", "KEY-2"),
+                                         ("apihub-pub.kma.go.kr", "KEY-2")])    # the refused key is not asked again
+                with self.assertRaises(kim_api.KimApiError) as caught:
+                    kim_api.KimApi(Session(403), ["KEY-1", "KEY-2"], sleep=lambda _: None).get("2026121712", 3, "t2m")
+            self.assertEqual(str(caught.exception), "KIM API HTTP 403")
+            self.assertIn("apihub_key_refused", out.getvalue())
+            self.assertNotIn("KEY-", out.getvalue())
+
     def test_retries_a_gateway_timeout(self):
         values = {"t2m": lambda h: 280.0}
         session = self.session(values, 10, flaky={("t2m", 3)})

@@ -55,6 +55,39 @@ def probe(session, auth_key, *, emit=print, now=None):
                                for (stn, launch), levels in list(ascents.items())[:2]}}, ensure_ascii=False))
 
 
+def check_small_keys(session, keys, emit, now=None):
+    """Whether each key may read what the small calls ask for: surface observations, daily extremes, soundings and
+    KIM (each is a product of its own to apply for). True, false (refused or useless) or null (no answer)."""
+    from .. import sources as base
+    from ..meteogram.kim_api import KimApi
+    day = ((now or datetime.now(timezone.utc)) - timedelta(days=2)).replace(hour=0, minute=0, second=0, microsecond=0)
+    date, hour = day.strftime("%Y%m%d"), obs.kst_tm(day)
+    reads = {
+        "surface": lambda key: obs.parse_asos(obs.fetch_text(session, obs.ASOS_PERIOD_URL, {
+            "tm1": hour, "tm2": hour, "stn": "", "help": "0"}, key, emit=emit, label="asos_period")),
+        "surface_hour": lambda key: obs.parse_asos(obs.fetch_text(session, obs.ASOS_URL, {
+            "tm": hour, "stn": "0", "help": "0"}, key, emit=emit, label="asos")),
+        "extremes": lambda key: obs.ta_stats(session, key, date, date, emit=emit),
+        "sonde": lambda key: obs.parse_sonde_raw(obs.fetch_text(session, obs.SONDE_URL, {
+            "YY": date[:4], "MM": date[4:6], "DD1": date[6:], "DD2": date[6:], "help": "0"}, key, emit=emit,
+            label="sonde")),
+        "kim": lambda key: KimApi(session, key).get(date + "00", 3, "t2m")}
+    good = True
+    for number, key in enumerate(keys, 1):
+        found = {}
+        for name, read in reads.items():
+            try:
+                found[name] = bool(read(key))
+            except (obs.NoAnswer, base.SourceDeferred):
+                found[name] = None
+            except Exception as error:      # the messages of these readers never hold the key or the URL
+                found[name] = False
+                emit({"event": "apihub_small_key_error", "key": number, "read": name, "error": str(error)[:160]})
+        emit({"event": "apihub_small_key_check", "key": number, "of": len(keys), **found})
+        good = good and all(found.values())
+    return good
+
+
 def show(kind, text, emit):
     lines = text.splitlines()
     headers = [line for line in lines if line.lstrip().startswith("#")][:40]
