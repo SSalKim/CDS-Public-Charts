@@ -241,17 +241,19 @@ class ScoreTest(unittest.TestCase):
             self.assertIn("precip6", station["days"][0]["ranked"])
             self.assertIn("weathernext", station["days"][0]["guests"])
 
-    def test_a_day_without_a_pack_or_the_guest_is_left_out(self):
+    def test_a_cycle_without_a_pack_and_a_day_without_the_guest_are_left_out(self):
         with tempfile.TemporaryDirectory() as folder:
             storage = collector.LocalStorage(Path(folder) / "r2")
             events = self.run_score(folder, storage, skip={("icon", "2026120112")})
-            self.assertEqual(list(json.loads(storage.get(job.INDEX_KEY))["daily"]), ["20261202"])
-            self.assertIn({"event": "backfill_day_left_out", "day": "20261201", "missing": ["icon 2026120112"]}, events)
+            first = json.loads(storage.get(job.SUMMARY_KEY))["days"][0]
+            self.assertEqual(sorted(first["ranked"]), sorted(scores.SURFACE_VARS))
+            self.assertEqual({cell[0] for cell in first["sums"]["t2m"].values()}, {28})
+            self.assertIn({"event": "backfill_cycle_left_out", "cycle": "2026120112", "missing": ["icon"]}, events)
         with tempfile.TemporaryDirectory() as folder:
             storage = collector.LocalStorage(Path(folder) / "r2")
             events = self.run_score(folder, storage, guests=False)
             self.assertEqual(json.loads(storage.get(job.INDEX_KEY))["daily"], {})
-            self.assertEqual(events[0]["missing"], ["weathernext 2026120100", "weathernext 2026120112"])
+            self.assertIn({"event": "backfill_day_left_out", "day": "20261201", "guest": []}, events)
 
 
 class PlanTest(unittest.TestCase):

@@ -281,7 +281,7 @@ def cut(model, cycles, folder, *, work, session, kim_calls=0, emit=print, sleep=
             break
         except Exception as error:
             emit({"event": "backfill_failed", "model": model, "cycle": cycle, "error": type(error).__name__,
-                  "calls": counted.calls if counted else None})
+                  "detail": str(error)[:120] if model in OPEN_METEO else "", "calls": counted.calls if counted else None})
             continue
         finally:
             shutil.rmtree(root, ignore_errors=True)
@@ -295,9 +295,22 @@ def cut(model, cycles, folder, *, work, session, kim_calls=0, emit=print, sleep=
 
 
 # --- scores ----------------------------------------------------------------------------------
+def whole_cycles(verifier, day, models, path_of):
+    """{(model, cycle): path} of the day's cycles that every model has. The others are left out: no archive has two
+    ICON runs and one AIGFS run of November and December. As in the daily job, one cycle is enough to rank a day."""
+    paths = {}
+    for cycle in (day + hour for hour in scores.CYCLES):
+        own = {(model, cycle): path_of(model, cycle) for model in models}
+        lacking = sorted(model for (model, _), path in own.items() if not path.exists())
+        if lacking:
+            verifier.emit({"event": "backfill_cycle_left_out", "cycle": cycle, "missing": lacking})
+        else:
+            paths.update(own)
+    return paths
+
+
 def score(verifier, folder, days):
-    """Score ``days`` with the packs of ``folder`` and write the summary. A day with a missing pack is left out as a
-    whole: its models would not be compared on the same cases.
+    """Score ``days`` with the packs of ``folder`` and write the summary (``whole_cycles``).
 
     A day the daily job is still scoring gets its packs in R2 instead, where that job reads them until the day is
     final. A final day with surface scores is left alone: its station packs have expired."""
@@ -306,11 +319,10 @@ def score(verifier, folder, days):
     def load(index):
         verifier.add_sondes(index, sondes)
         for day in days:
-            paths = {(model, day + hour): pack_path(folder, model, day + hour) for model in upper.MODELS for hour in scores.CYCLES}
-            lacking = sorted(f"{model} {cycle}" for (model, cycle), path in paths.items() if not path.exists())
+            paths = whole_cycles(verifier, day, upper.MODELS, lambda model, cycle: pack_path(folder, model, cycle))
             done = index["daily"].get(day)
-            if lacking or (done and done.get("final") and verifier.has_surface(day)):
-                verifier.emit({"event": "backfill_day_left_out", "day": day, "missing": lacking})
+            if not paths or (done and done.get("final") and verifier.has_surface(day)):
+                verifier.emit({"event": "backfill_day_left_out", "day": day})
                 continue
             if done and not done.get("final"):
                 for (model, cycle), path in paths.items():

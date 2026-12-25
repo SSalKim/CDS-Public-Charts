@@ -196,11 +196,19 @@ class ScoreTest(unittest.TestCase):
             self.assertEqual(index["upper"], {})  # no pack of a finished day is stored
             self.assertIn("20261208", index["obs"]["sonde"])
 
-    def test_a_day_without_one_pack_is_left_out(self):
+    def test_a_cycle_without_one_pack_is_left_out_and_the_other_ranks_the_day(self):
         with tempfile.TemporaryDirectory() as folder:
             storage, events = self.run_score(folder, ["20261201", "20261202"], skip={("kim", "2026120112")})
+            first, second = json.loads(storage.get(job.SUMMARY_KEY))["days"]
+            self.assertEqual(sorted(first["ranked"]), sorted(scores.UPPER_VARS))
+            self.assertEqual([{cell[0] for cell in day["sums"]["t850"].values()} for day in (first, second)], [{14}, {28}])
+            self.assertIn({"event": "backfill_cycle_left_out", "cycle": "2026120112", "missing": ["kim"]}, events)
+
+    def test_a_day_without_a_whole_cycle_is_left_out(self):
+        with tempfile.TemporaryDirectory() as folder:
+            storage, events = self.run_score(folder, ["20261201", "20261202"], skip={("kim", "2026120112"), ("icon", "2026120100")})
             self.assertEqual(sorted(json.loads(storage.get(job.INDEX_KEY))["daily"]), ["20261202"])
-            self.assertIn({"event": "backfill_day_left_out", "day": "20261201", "missing": ["kim 2026120112"]}, events)
+            self.assertIn({"event": "backfill_day_left_out", "day": "20261201"}, events)
 
     def test_a_day_the_daily_job_still_scores_gets_its_packs(self):
         with tempfile.TemporaryDirectory() as folder:

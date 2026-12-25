@@ -248,7 +248,7 @@ def cut(model, cycles, folder, *, work, session, kim_calls=0, emit=print, sleep=
             break
         except Exception as error:
             emit({"event": "backfill_failed", "model": model, "cycle": cycle, "error": type(error).__name__,
-                  "calls": counted.calls if counted else None})
+                  "detail": str(error)[:120] if model in backfill.OPEN_METEO else "", "calls": counted.calls if counted else None})
             continue
         finally:
             shutil.rmtree(root, ignore_errors=True)
@@ -311,7 +311,7 @@ def six_hourly(pack):
 
 # --- scores ----------------------------------------------------------------------------------
 def score(verifier, folder, days):
-    """Score the surface of ``days`` and write the summary; a day without every model's packs is left out. The
+    """Score the surface of ``days`` and write the summary (``backfill.whole_cycles``). The
     upper-air scores a day has stay. The day is final afterwards: the daily job no longer has all its packs."""
     asos = backfill.load_observations(folder, "asos")
 
@@ -319,13 +319,10 @@ def score(verifier, folder, days):
         verifier.add_observations(index, "asos", asos)
         verifier.adopt_guests(index, [day + hour for day in days for hour in scores.CYCLES])
         for day in days:
-            paths = {(model, day + hour): pack_path(folder, model, day + hour) for model in MODELS for hour in scores.CYCLES}
-            lacking = sorted(f"{model} {cycle}" for (model, cycle), path in paths.items() if not path.exists())
-            guest = [day + hour for hour in scores.CYCLES if day + hour not in index.get("guests", {}).get(weathernext.MODEL, {})]
-            if guest:   # the page ranks a surface day only with the guest
-                lacking += [f"{weathernext.MODEL} {cycle}" for cycle in guest]
-            if lacking:
-                verifier.emit({"event": "backfill_day_left_out", "day": day, "missing": lacking})
+            paths = backfill.whole_cycles(verifier, day, MODELS, lambda model, cycle: pack_path(folder, model, cycle))
+            guest = index.get("guests", {}).get(weathernext.MODEL, {})
+            if not paths or not all(cycle in guest for _, cycle in paths):   # the page ranks a surface day with the guest only
+                verifier.emit({"event": "backfill_day_left_out", "day": day, "guest": sorted(guest.keys() & {cycle for _, cycle in paths})})
                 continue
             packs = {key: json.loads(gzip.decompress(path.read_bytes())) for key, path in paths.items()}
             verifier.score_day(index, day, final=True, packs=packs, lacking=LACKING)
