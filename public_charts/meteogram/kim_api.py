@@ -65,7 +65,6 @@ class KimApi:
         """``auth_key``: one key, or several in the order they are used (``apihub_aux.small_keys``)."""
         import time
         self.session, self.keys = session, apihub_aux.key_list(auth_key)
-        self.all_keys = tuple(self.keys)
         self.sleep = sleep or time.sleep
         self.requests = self.retries = 0
 
@@ -82,7 +81,7 @@ class KimApi:
         for attempt in range(ATTEMPTS):
             last = attempt == ATTEMPTS - 1
             try:
-                response = apihub_aux.ask(ask, self.keys)
+                response = apihub_aux.ask(ask, list(self.keys))
             except requests.RequestException as error:
                 if last:
                     raise base.SourceDeferred(f"kim_api_{type(error).__name__}") from None
@@ -104,7 +103,7 @@ class KimApi:
                 raise KimApiError("KIM API answer larger than expected")
             if body.startswith(b"\x89HDF"):
                 return reader(body, name)
-            text = apihub_aux.hide(body[:300].decode("euc-kr", errors="replace"), self.all_keys)
+            text = apihub_aux.hide(body[:300].decode("euc-kr", errors="replace"), self.keys)
             if "파일 없음" in text or "not exist" in text:
                 raise base.NotReady(f"KIM {cycle} +{lead}h not published")
             if "변수 없음" in text:

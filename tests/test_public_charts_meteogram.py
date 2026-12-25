@@ -1278,12 +1278,14 @@ class KimApiTest(unittest.TestCase):
         asked, test = [], self
 
         class Session:
-            def __init__(self, backup):
-                self.backup = backup
+            def __init__(self, backup, refusals=99):
+                self.backup, self.refusals = backup, refusals
 
             def get(self, url, params, timeout):
                 asked.append((url.split("/")[2], params["authKey"]))
-                if params["authKey"] == "KEY-1" or self.backup != 200:
+                if params["authKey"] == "KEY-1":
+                    self.refusals -= 1
+                if self.refusals >= 0 if params["authKey"] == "KEY-1" else self.backup != 200:
                     return test.Response(403, b"daily limit")
                 return test.Response(200, kim_api_file("t2m", 280.0))
 
@@ -1297,10 +1299,12 @@ class KimApiTest(unittest.TestCase):
                 api = kim_api.KimApi(Session(200), ["KEY-1", "KEY-2"], sleep=lambda _: None)
                 for lead in (3, 4):
                     self.assertEqual(float(api.get("2026121712", lead, "t2m")[2][0, 0]), 280.0)
-                self.assertEqual(asked, [("apihub.kma.go.kr", "KEY-1"), ("apihub-pub.kma.go.kr", "KEY-2"),
-                                         ("apihub-pub.kma.go.kr", "KEY-2")])    # the refused key is not asked again
+                self.assertEqual(asked, [("apihub.kma.go.kr", "KEY-1"), ("apihub-pub.kma.go.kr", "KEY-2")] * 2)
+                # The real backup key has no right to KIM: one odd refusal costs one lead, not the rest of the run.
+                api = kim_api.KimApi(Session(403, refusals=1), ["KEY-1", "KEY-2"], sleep=lambda _: None)
                 with self.assertRaises(kim_api.KimApiError) as caught:
-                    kim_api.KimApi(Session(403), ["KEY-1", "KEY-2"], sleep=lambda _: None).get("2026121712", 3, "t2m")
+                    api.get("2026121712", 3, "t2m")
+                self.assertEqual(float(api.get("2026121712", 4, "t2m")[2][0, 0]), 280.0)
             self.assertEqual(str(caught.exception), "KIM API HTTP 403")
             self.assertIn("apihub_key_refused", out.getvalue())
             self.assertNotIn("KEY-", out.getvalue())

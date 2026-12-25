@@ -6,12 +6,13 @@ tiny APIs: the KIM box API (Meteogram and verification upper air) and the ASOS/r
 Without the second key everything uses the main key and host as before. Keys never reach a log.
 
 A second apihub-pub key (``KMA_APIHUB_AUTH_KEY_BACKUP``) takes over the ECMWF files when the main one is
-refused: on 12-26 the hub showed 39 of 50 GB used before 00Z, which needs 11.7 GB. It takes over the tiny
-APIs too when the general account is refused (12-26, user); the main key stays with the ECMWF files.
+refused: on 12-26 the hub showed 39 of 50 GB used before 00Z, which needs 11.7 GB. The tiny APIs try it too
+when the general account is refused (12-26, user); the main key stays with the ECMWF files. The backup key has
+no right to KIM and ``sts_ta`` and cannot apply for them (user), so each small request asks the general account
+first: one odd refusal must not leave the rest of a run with a key that is refused anyway.
 """
 import json
 import os
-import threading
 
 MAIN_HOST = "apihub-pub.kma.go.kr"
 DEFAULT_AUX_HOST = "apihub.kma.go.kr"
@@ -44,27 +45,19 @@ def small_keys():
 
 
 def key_list(keys):
-    """The list ``ask`` works on: of one key, or ``keys`` itself, so that requests sharing it share what was
-    refused."""
-    return keys if isinstance(keys, list) else [keys] if keys else []
-
-
-_refusing = threading.Lock()
+    """A new list of one key or several, for ``ask``."""
+    return [key for key in ([keys] if isinstance(keys, str) else keys or []) if key]
 
 
 def ask(get, keys, emit=None):
     """``get(key)`` with the first of ``keys`` that APIHUB does not refuse. A refused key leaves the list; the
-    last one stays, and its answer is the caller's. Threads may share ``keys``."""
+    last one stays, and its answer is the caller's."""
     while True:
-        key = keys[0]
-        response = get(key)
-        if response.status_code not in REFUSED or key == keys[-1]:
+        response = get(keys[0])
+        if response.status_code not in REFUSED or len(keys) < 2:
             return response
         response.close()
-        with _refusing:
-            if keys[0] != key:
-                continue            # another thread was refused at the same time
-            del keys[0]
+        del keys[0]
         event = {"event": "apihub_key_refused", "status": response.status_code, "keys_left": len(keys)}
         emit(event) if emit else print(json.dumps(event), flush=True)
 

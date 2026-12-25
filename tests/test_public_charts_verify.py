@@ -659,7 +659,7 @@ class BackupKeyTest(unittest.TestCase):
             return mock.Mock(status_code=code, content=ASOS_TEXT.encode() if code == 200 else b"limit of KEY-1")
         return mock.Mock(get=get)
 
-    def test_the_observation_step_changes_the_key_once(self):
+    def test_each_observation_request_tries_the_backup_key_when_refused(self):
         asked, events = [], []
         with tempfile.TemporaryDirectory() as root, mock.patch.dict(os.environ, {
                 "KMA_APIHUB_AUTH_KEY_2": "KEY-1", "KMA_APIHUB_HOST_2": ""}), mock.patch.object(job, "OBS_RECENT_DAYS", 0):
@@ -669,8 +669,7 @@ class BackupKeyTest(unittest.TestCase):
         self.assertEqual(asked[:2], [("apihub.kma.go.kr", "kma_sfctm3.php", "KEY-1"),
                                      ("apihub-pub.kma.go.kr", "kma_sfctm3.php", "KEY-2")])
         self.assertGreater(len(asked), 2)               # soundings and daily extremes follow
-        self.assertEqual({key for _, _, key in asked[2:]}, {"KEY-2"})
-        self.assertEqual([event["keys_left"] for event in events if event["event"] == "apihub_key_refused"], [1])
+        self.assertEqual([key for _, _, key in asked], ["KEY-1", "KEY-2"] * (len(asked) // 2))
         self.assertNotIn("KEY-", json.dumps(events))
 
     def test_both_refused_or_one_key_alone_fails_as_before(self):
