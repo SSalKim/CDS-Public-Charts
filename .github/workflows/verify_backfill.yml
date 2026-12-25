@@ -24,7 +24,11 @@ on:
         type: string
         required: true
       only:
-        description: Cut these models only, comma separated (a test; no day is then whole)
+        description: Cut these models only, comma separated (scored only together with packs_run)
+        type: string
+        default: ''
+      packs_run:
+        description: Number of an earlier run of the same days and scores whose packs the other models take
         type: string
         default: ''
       dry_run:
@@ -110,6 +114,8 @@ jobs:
         env:
           PART: ${{ matrix.part }}
         run: echo "part=${PART%/*}" >> "$GITHUB_OUTPUT"
+      - if: ${{ matrix.model == 'icon' || matrix.model == 'aigfs' }}
+        run: python -m pip install omfiles==1.2.0
       - if: ${{ matrix.model == 'weathernext' }}
         run: python -m pip install google-auth==2.63.7 zstandard==0.26.0
       - name: Cut the packs
@@ -142,7 +148,10 @@ jobs:
           retention-days: 7
   score:
     needs: [obs, cut]
-    if: ${{ !cancelled() && needs.obs.result == 'success' && inputs.only == '' }}
+    if: ${{ !cancelled() && needs.obs.result == 'success' && (inputs.only == '' || inputs.packs_run != '') }}
+    permissions:
+      contents: read
+      actions: read  # packs of another run
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     concurrency:
@@ -165,6 +174,14 @@ jobs:
         with:
           name: backfill-obs-${{ inputs.group }}
           path: verify-backfill
+      - uses: actions/download-artifact@v4
+        if: ${{ inputs.packs_run != '' }}
+        with:
+          pattern: backfill-*-[0-9]
+          path: verify-backfill/${{ env.FOLDER }}
+          merge-multiple: true
+          run-id: ${{ inputs.packs_run }}
+          github-token: ${{ github.token }}
       - uses: actions/download-artifact@v4
         with:
           pattern: backfill-${{ inputs.group }}-*-[0-9]

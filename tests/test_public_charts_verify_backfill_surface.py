@@ -10,8 +10,9 @@ import numpy as np
 
 from public_charts import r2_keys, sources as base
 from public_charts.meteogram import collector, grid, weathernext
-from public_charts.verify import backfill, backfill_surface as surface, job, obs, scores
+from public_charts.verify import backfill, backfill_surface as surface, job, obs, om_archive, scores
 from tests import test_public_charts_weathernext as wn
+from tests.test_public_charts_verify_om_archive import FakeArchive
 
 QUIET = lambda event: None
 NOW = datetime(2026, 12, 26, 3, tzinfo=timezone.utc)
@@ -99,43 +100,33 @@ class ReaderTest(unittest.TestCase):
 
 
 class OpenMeteoTest(unittest.TestCase):
-    def session(self, asked, gap=None):
-        start = int(scores.parse_cycle(CYCLE).timestamp())
-        class Session:
-            def get(self, url, params, timeout):
-                asked.append(params)
-                answers, names = [], params["hourly"].split(",")
-                for y, x in zip(params["latitude"].split(","), params["longitude"].split(",")):
-                    value = lambda name: {"temperature_2m": float(y), "wind_speed_10m": 10.0, "wind_direction_10m": 270.0, "precipitation": 0.5,
-                                          "pressure_msl": 1000.0 + float(x), "wind_speed_925hPa": 5.0}.get(name, 60.0 if "humidity" in name else -4.0)
-                    hourly = {name: [None if (name, k) == gap else value(name) for k in range(200)] for name in names}
-                    answers.append({"hourly": {"time": [start + 3600 * k for k in range(200)], **hourly},
-                                    "hourly_units": {name: "m/s" for name in names if "speed" in name}})
-                return type("Answer", (), {"status_code": 200, "content": json.dumps(answers if len(answers) > 1 else answers[0]).encode()})()
-        return Session()
+    def pack(self, model, ground, gap=None, **options):
+        def value(name, lat, lon, lead):
+            if gap == (name, lead):
+                return np.nan
+            return {"temperature_2m": lat, "wind_u_component_10m": 10.0, "wind_v_component_10m": -1.0, "wind_u_component_925hPa": 3.0,
+                    "wind_v_component_925hPa": 4.0, "pressure_msl": 1000.0 + lon,
+                    "precipitation": 0.5 if lead <= 78 or model == "aigfs" else 1.5}.get(name, 60.0 if "humidity" in name else -4.0)
+        archive = FakeArchive(model, CYCLE, value, options.get("cells"))
+        with archive.patch():
+            return surface.open_meteo_pack(archive, model, CYCLE, STATIONS, ground, sleep=lambda _: None, **options)
 
     def test_icon_is_averaged_over_four_native_cells_as_our_own_field(self):
-        point = (37.5, 127.0)
-        lat = np.array([37.5, 37.55, 37.4, 37.5, 38.5])
-        lon = np.array([127.0, 127.1, 127.0, 126.8, 129.0])
-        mix = surface.icon_mix((lat, lon), [point])[point]
-        self.assertEqual({place for place, _ in mix}, {(37.5, 127.0), (37.55, 127.1), (37.4, 127.0), (37.5, 126.8)})
-        self.assertAlmostEqual(sum(weight for _, weight in mix), 1.0)
-        self.assertGreater(dict(mix)[37.5, 127.0], 0.999)   # a cell on the point itself
-        asked = []
-        shifted = (lat + 0.02, lon + 0.02)
-        found = surface.open_meteo_pack(self.session(asked), "icon", CYCLE, STATIONS, ground(), cells=shifted, sleep=lambda _: None)
-        chosen = found["stations"]["47108"]["grid"]
-        expected = sum(place[0] * weight for place, weight in surface.icon_mix(shifted, [(chosen["lat"], chosen["lon"])])[chosen["lat"], chosen["lon"]])
+        cells = np.array([37.52, 37.57, 37.42, 37.52, 38.52]), np.array([127.02, 127.12, 127.02, 126.82, 129.02])
+        found = self.pack("icon", ground(), cells=cells)
         own = found["stations"]["47108"]
+        point = own["grid"]["lat"], own["grid"]["lon"]
+        expected = sum(place[0] * weight for place, weight in om_archive.icon_mix(cells, [point])[point])
         self.assertAlmostEqual(own["t2m"][0], expected, 2)
-        self.assertEqual((own["precip"][0], own["u10"][0], own["v10"][0], own["td2m"][0]), (3.0, 10.0, 0.0, -4.0))
-        self.assertEqual((found["leads"], asked[0]["elevation"].split(",")[0]), (list(surface.LEADS), "nan"))
+        self.assertEqual((own["u10"][0], own["v10"][0]), (10.0, -1.0))
+        self.assertEqual(set(own["precip"]), {3.0})   # hourly steps, then 3-hourly ones
+        self.assertAlmostEqual(own["td2m"][0], float(surface.dew_point(expected, 60.0)), 1)
+        self.assertEqual(found["leads"], list(surface.LEADS))
 
     def aigfs(self, gap=None):
         lat, lon = np.arange(28.0, 46.1, 0.25), np.arange(114.0, 139.1, 0.25)
         reference = tuple(base.Decoded(np.full((len(lat), len(lon)), value), lat, lon, {}) for value in (86.0, 1.0))
-        return surface.open_meteo_pack(self.session([], gap), "aigfs", CYCLE, STATIONS, ground(0.25), reference=reference, sleep=lambda _: None)
+        return self.pack("aigfs", ground(0.25), gap, reference=reference)
 
     def test_aigfs_dew_point_is_the_estimate_of_the_daily_pack(self):
         own = self.aigfs()["stations"]["47108"]
@@ -144,9 +135,9 @@ class OpenMeteoTest(unittest.TestCase):
         self.assertAlmostEqual(own["td2m"][0], float(expected), 1)
 
     def test_only_the_first_rain_may_be_missing(self):
-        own = self.aigfs(gap=("precipitation", 3))["stations"]["47108"]
-        self.assertEqual((own["precip"][0], own["precip"][1]), (None, 3.0))
-        for gap in (("precipitation", 10), ("temperature_2m", 24)):
+        own = self.aigfs()["stations"]["47108"]
+        self.assertEqual((own["precip"][0], own["precip"][1]), (None, 0.5))
+        for gap in (("precipitation", 12), ("temperature_2m", 24)):
             with self.assertRaisesRegex(ValueError, "missing"):
                 self.aigfs(gap=gap)
 
@@ -259,7 +250,7 @@ class ScoreTest(unittest.TestCase):
 class PlanTest(unittest.TestCase):
     def test_the_plan_names_every_model(self):
         self.assertEqual({item["model"] for item in backfill.plan("surface")}, {*surface.MODELS, weathernext.MODEL})
-        self.assertEqual(backfill.plan("surface", ["aigfs"]), [{"model": "aigfs", "part": "1/2"}, {"model": "aigfs", "part": "2/2"}])
+        self.assertEqual(backfill.plan("surface", ["aigfs"]), [{"model": "aigfs", "part": "1/1"}])
         with self.assertRaises(ValueError):
             backfill.plan("upper", ["weathernext"])
 

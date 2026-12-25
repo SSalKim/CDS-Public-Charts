@@ -2,8 +2,8 @@
 
 A pack holds the 6-hourly leads to +168 h at the grid points the daily packs use (``grid.select_point``), with
 6 h precipitation. ECMWF (0.1 deg open data), AIFS, GFS, CMC, UKMO: the meteogram's own readers on the
-archives. KIM: the box API, 6 calls a lead and two for its terrain. ICON and AIGFS: Open-Meteo's single
-runs at those same points; ICON is averaged from the four native cells of our 0.125 deg remapping, with its terrain.
+archives. KIM: the box API, 6 calls a lead and two for its terrain. ICON and AIGFS: Open-Meteo's archive of single
+runs (``om_archive``) at those same points; ICON is averaged from the four native cells of our 0.125 deg remapping, with its terrain.
 On 2026-12-18 that gave our own packs back within the rounding (12-26). AIGFS has no 2 m
 humidity anywhere, so its dew point is the estimate of ``extended_sources.aigfs_carried_rh`` in its present form.
 
@@ -24,12 +24,12 @@ from .. import apihub_aux, policy, r2_keys, sources as base
 from ..meteogram import collector, grid, weathernext
 from ..meteogram.kim_api import KimApi, KimApiSource, SURFACE as KIM_SURFACE
 from ..meteogram.sources import MODELS, MeteogramSource, dewpoint_from_relative_humidity, physical
-from . import backfill, scores
+from . import backfill, om_archive, scores
 
 STEP = 6
 LEADS = tuple(lead for lead in scores.SURFACE_LEADS if lead <= backfill.LAST_LEAD)
-OPEN_METEO_SURFACE = ("temperature_2m", "pressure_msl", "wind_speed_10m", "wind_direction_10m", "precipitation")
-OPEN_METEO_FIELDS = {"t2m": "temperature_2m", "td2m": "dew_point_2m", "u10": "u10", "v10": "v10", "mslp": "pressure_msl",
+OPEN_METEO_SURFACE = ("temperature_2m", "pressure_msl", "wind_u_component_10m", "wind_v_component_10m", "precipitation")
+OPEN_METEO_FIELDS = {"t2m": "temperature_2m", "td2m": "dew_point_2m", "u10": "wind_u_component_10m", "v10": "wind_v_component_10m", "mslp": "pressure_msl",
                      "precip": "precipitation"}
 AIGFS_LEVELS = (1000, 925, 850)
 # Open-Meteo has no AIGFS precipitation of the first six hours. No model is scored on it then, and the day is
@@ -99,63 +99,33 @@ def archive_pack(source, model, cycle, stations, *, ground=None, workers=4, slee
 
 
 # --- Open-Meteo ------------------------------------------------------------------------------
-def recent(fetch, now):
-    """``fetch(cycle)`` of the newest run that has it: DWD keeps its constant files for a day only."""
-    newest = now.replace(hour=now.hour // 6 * 6)
-    for back in range(1, 9):
-        try:
-            return fetch((newest - timedelta(hours=6 * back)).strftime("%Y%m%d%H"))
-        except base.NotReady as missing:
-            error = missing
-    raise error
-
-
-def icon_cells(client, cycle):
-    """(latitude, longitude) in degrees of ICON's native cells."""
-    from ..icon import native
-    axes = []
-    for parameter in ("CLAT", "CLON"):
-        values, metadata = native(client, cycle, 0, parameter, constant=True)
-        values = np.asarray(values, dtype=np.float64)
-        axes.append(np.rad2deg(values) if metadata["units"].startswith("rad") else values)
-    return axes[0], (axes[1] + 180) % 360 - 180
-
-
-def icon_mix(cells, points):
-    """{point: [(place, weight)]}: the four native cells and weights of our 0.125 deg remapping (``icon.IconRemapper``)."""
-    from scipy.spatial import cKDTree
-    from ..icon import inverse_distance
-    def vector(lat, lon):
-        lat, lon = np.radians(lat), np.radians(lon)
-        return np.stack([np.cos(lat) * np.cos(lon), np.cos(lat) * np.sin(lon), np.sin(lat)], axis=-1)
-    box = grid.BOX
-    near = np.flatnonzero((cells[0] > box["south"] - 1) & (cells[0] < box["north"] + 1)
-                          & (cells[1] > box["west"] - 1) & (cells[1] < box["east"] + 1))
-    chords, found = cKDTree(vector(cells[0][near], cells[1][near])).query(vector(*np.array(points).T), k=4)
-    result = {}
-    for point, chord, own in zip(points, chords, near[found]):
-        weights = inverse_distance(2 * np.arcsin(chord / 2) * grid.EARTH_RADIUS_KM * 1000)
-        result[point] = [((round(float(cells[0][cell]), 4), round(float(cells[1][cell]), 4)), weight)
-                         for cell, weight in zip(own, weights / weights.sum())]
-    return result
+def dew_point(celsius, humidity):
+    """degC, by the formula Open-Meteo made its humidity of DWD's 2 m dew point with."""
+    gamma = np.log(np.clip(humidity, 0.1, 100) / 100) + 17.625 * celsius / (243.04 + celsius)
+    return 243.04 * gamma / (17.625 - gamma)
 
 
 def names_for(model):
     if model != "aigfs":
-        return (*OPEN_METEO_SURFACE, "dew_point_2m")
+        return (*OPEN_METEO_SURFACE, "relative_humidity_2m")
     return (*OPEN_METEO_SURFACE, *(f"temperature_{level}hPa" for level in (*AIGFS_LEVELS, 700)),
-            *(f"relative_humidity_{level}hPa" for level in AIGFS_LEVELS), "wind_speed_925hPa")
+            *(f"relative_humidity_{level}hPa" for level in AIGFS_LEVELS), "wind_u_component_925hPa", "wind_v_component_925hPa")
 
 
 def at_leads(hourly, cycle, names):
-    """{name: values at ``LEADS``}, the precipitation as 6 h sums; only the ``LACKING`` one may be missing (NaN)."""
+    """{name: values at ``LEADS``}, the precipitation as 6 h sums of what the file gives for each step (ICON 1 h, from
+    +78 h on 3 h; AIGFS 6 h). Only the ``LACKING`` one may be missing (NaN)."""
     start = int(scores.parse_cycle(cycle).timestamp())
-    index = {when: k for k, when in enumerate(hourly["time"])}
+    leads = [(when - start) / 3600 for when in hourly["time"]]
+    at = {lead: k for k, lead in enumerate(leads)}
     result = {}
     for name in names:
-        back = range(STEP) if name == "precipitation" else (0,)
-        cells = [[hourly[name][index[start + (lead - hour) * 3600]] for hour in back] for lead in LEADS]
-        result[name] = np.array(cells, dtype=np.float64).sum(axis=1)   # None becomes NaN
+        if name == "precipitation":
+            if any(lead > STEP and lead - STEP not in at for lead in LEADS):
+                raise ValueError("a step across a 6 h sum")
+            result[name] = np.array([hourly[name][[k for k, own in enumerate(leads) if lead - STEP < own <= lead]].sum() for lead in LEADS])
+        else:
+            result[name] = np.array([hourly[name][at[lead]] for lead in LEADS])
         if not np.isfinite(result[name][name == "precipitation":]).all():
             raise ValueError(f"{name} has missing values")
     return result
@@ -183,7 +153,7 @@ def aigfs_dewpoint(values, points, ground):
             humidity[level] = specific_humidity_from_dewpoint(level * units.hPa, dew * units.K).to("kg/kg").m
         t = filled("temperature_2m", 273.15)
         rh, _ = aigfs_carried_rh(policy.AIGFS_SEA_FULL_CUTOVER, t, filled("pressure_msl", 0) * 100, terrain.values, temperature,
-                                 humidity, sea=land.values < .5, wind_925=filled("wind_speed_925hPa"))
+                                 humidity, sea=land.values < .5, wind_925=np.hypot(filled("wind_u_component_925hPa"), filled("wind_v_component_925hPa")))
         result[k] = (dewpoint_from_relative_humidity(t, rh) - 273.15)[at]
     return result
 
@@ -192,19 +162,19 @@ def open_meteo_pack(session, model, cycle, stations, ground, *, reference=None, 
     """``ground``: ``MeteogramSource(model).static``; ``reference``: AIGFS's GFS terrain and land mask;
     ``cells``: ``icon_cells``."""
     lat, lon, terrain, land, _ = ground
-    series = as_stored(grid.GridSeries(model, cycle, lat, lon, LEADS, terrain, land, meta={"attribution": backfill.ATTRIBUTION}))
+    series = as_stored(grid.GridSeries(model, cycle, lat, lon, LEADS, terrain, land, meta={"attribution": om_archive.ATTRIBUTION}))
     lat, lon, terrain, land = series.latitude, series.longitude, series.terrain, series.land
     chosen = sorted({grid.select_point(lat, lon, terrain, land, station["lat"], station["lon"], station.get("elevation_m"))[:2]
                      for station in stations})
     points = [(round(float(lat[j]), 4), round(float(lon[i]), 4)) for j, i in chosen]
-    mix = icon_mix(cells, points) if model == "icon" else {point: [(point, 1.0)] for point in points}
+    mix = om_archive.icon_mix(cells, points) if model == "icon" else {point: [(point, 1.0)] for point in points}
     places = sorted({place for parts in mix.values() for place, _ in parts})
     names = names_for(model)
-    answers = backfill.open_meteo_answers(session, model, cycle, places, sleep, names=names)
+    answers = om_archive.fetch(session, model, cycle, places, names, cells=cells, sleep=sleep)
     values = {place: at_leads(answers[place], cycle, names) for place in places}
-    for own in values.values():
-        speed, angle = own["wind_speed_10m"], np.radians(own["wind_direction_10m"])
-        own["u10"], own["v10"] = -speed * np.sin(angle), -speed * np.cos(angle)
+    if model == "icon":
+        for own in values.values():
+            own["dew_point_2m"] = dew_point(own["temperature_2m"], own["relative_humidity_2m"])
     if model == "aigfs":
         for point, dew in zip(points, aigfs_dewpoint(values, points, reference).T):
             values[point]["dew_point_2m"] = dew
@@ -227,14 +197,14 @@ def cut(model, cycles, folder, *, work, session, kim_calls=0, emit=print, sleep=
             source = SixHourlyKim(KimApi(counted, apihub_aux.small_key(), sleep=sleep))
             kept["ground"] = kept.get("ground") or source.static(cycle)
             return archive_pack(source, model, cycle, stations, ground=kept["ground"], workers=1, sleep=sleep)
-        if model not in backfill.OPEN_METEO:
+        if model not in om_archive.MODELS:
             return archive_pack(source_for(model, base.HttpCache(root)), model, cycle, stations, sleep=sleep)
         if not kept:
             client = base.HttpCache(root)
             source = MeteogramSource(model, client)
-            kept["ground"] = recent(source.static, now)
+            kept["ground"] = om_archive.recent(source.static, now)
             kept["reference"] = source._reference
-            kept["cells"] = recent(lambda cycle: icon_cells(client, cycle), now) if model == "icon" else None
+            kept["cells"] = om_archive.recent(lambda cycle: om_archive.icon_cells(client, cycle), now) if model == "icon" else None
         return open_meteo_pack(session, model, cycle, stations, kept["ground"], reference=kept["reference"],
                                cells=kept["cells"], sleep=sleep)
 
@@ -248,7 +218,7 @@ def cut(model, cycles, folder, *, work, session, kim_calls=0, emit=print, sleep=
             break
         except Exception as error:
             emit({"event": "backfill_failed", "model": model, "cycle": cycle, "error": type(error).__name__,
-                  "detail": str(error)[:120] if model in backfill.OPEN_METEO else "", "calls": counted.calls if counted else None})
+                  "detail": str(error)[:120] if model in om_archive.MODELS else "", "calls": counted.calls if counted else None})
             continue
         finally:
             shutil.rmtree(root, ignore_errors=True)
