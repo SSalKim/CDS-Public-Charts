@@ -1,10 +1,16 @@
 name: Verification backfill
-run-name: Verification backfill ${{ inputs.first }}-${{ inputs.last }}${{ inputs.dry_run && ' (dry run)' || '' }}
-# Past upper-air scores (12-26, user), started by hand: public_charts/verify/backfill.py. Only the short last job
-# writes to R2 and shares the group of verify.yml, so the hourly observation runs go on while the packs are cut.
+run-name: Verification backfill ${{ inputs.group }} ${{ inputs.first }}-${{ inputs.last }}${{ inputs.dry_run && ' (dry run)' || '' }}
+# Past scores (12-26, user), started by hand: public_charts/verify/backfill.py and backfill_surface.py. Only the short
+# last job writes to the charts' bucket and shares the group of verify.yml, so the hourly observation runs go on
+# while the packs are cut. WeatherNext 3's packs (surface) go straight to the private bucket.
 on:
   workflow_dispatch:
     inputs:
+      group:
+        description: Which scores
+        type: choice
+        options: [upper, surface]
+        default: upper
       first:
         description: First init day (YYYYMMDD, UTC)
         type: string
@@ -14,9 +20,17 @@ on:
         type: string
         required: true
       kim_calls:
-        description: KMA calls KIM may use, answered or not (112 per cycle, 224 per day)
+        description: KMA calls KIM may use, answered or not (a day upper 224, surface 336 and two more)
         type: string
         required: true
+      only:
+        description: Cut these models only, comma separated (scored only together with packs_run)
+        type: string
+        default: ''
+      packs_run:
+        description: Number of an earlier run of the same days and scores whose observations and other packs are taken
+        type: string
+        default: ''
       dry_run:
         description: Write to a run artifact instead of R2 (reads R2 read-only)
         type: boolean
@@ -24,7 +38,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: cds-verify-backfill
+  group: cds-verify-backfill-${{ inputs.group }}
   cancel-in-progress: false
 env:
   PYTHONUTF8: '1'
@@ -32,10 +46,17 @@ env:
   OMP_NUM_THREADS: '1'
   FIRST: ${{ inputs.first }}
   LAST: ${{ inputs.last }}
+  GROUP: ${{ inputs.group }}
+  FOLDER: ${{ inputs.group == 'surface' && 'surface' || 'packs' }}
 jobs:
   obs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    permissions:
+      contents: read
+      actions: read  # observations of another run
+    outputs:
+      plan: ${{ steps.plan.outputs.plan }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -48,14 +69,31 @@ jobs:
             requirements-public-charts.txt
             requirements-icon-charts.txt
       - run: python -m pip install -r requirements-icon-charts.txt
-      - name: Soundings
+      - name: Plan
+        id: plan
         env:
+          ONLY: ${{ inputs.only }}
+        run: echo "plan=$(python public_charts_verify.py backfill-plan --group "$GROUP" --only "$ONLY")" >> "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@v4
+        if: ${{ inputs.packs_run != '' }}
+        with:
+          pattern: "{backfill-obs-${{ inputs.group }},${{ inputs.group == 'upper' && 'backfill-sonde' || 'none' }}}"
+          path: verify-backfill
+          merge-multiple: true
+          run-id: ${{ inputs.packs_run }}
+          github-token: ${{ github.token }}
+      - name: Observations
+        env:
+          PUBLIC_CHARTS_R2_ACCOUNT_ID: ${{ inputs.group == 'surface' && secrets.PUBLIC_CHARTS_R2_ACCOUNT_ID || '' }}
+          PUBLIC_CHARTS_R2_ACCESS_KEY_ID: ${{ inputs.group == 'surface' && secrets.PUBLIC_CHARTS_R2_ACCESS_KEY_ID || '' }}
+          PUBLIC_CHARTS_R2_SECRET_ACCESS_KEY: ${{ inputs.group == 'surface' && secrets.PUBLIC_CHARTS_R2_SECRET_ACCESS_KEY || '' }}
+          PUBLIC_CHARTS_R2_BUCKET: ${{ inputs.group == 'surface' && secrets.PUBLIC_CHARTS_R2_BUCKET || '' }}
           KMA_APIHUB_AUTH_KEY: ${{ secrets.KMA_APIHUB_AUTH_KEY }}
           KMA_APIHUB_AUTH_KEY_2: ${{ secrets.KMA_APIHUB_AUTH_KEY_2 }}
-        run: python public_charts_verify.py backfill-obs --first "$FIRST" --last "$LAST"
+        run: python public_charts_verify.py backfill-obs --group "$GROUP" --first "$FIRST" --last "$LAST"
       - uses: actions/upload-artifact@v4
         with:
-          name: backfill-sonde
+          name: backfill-obs-${{ inputs.group }}
           path: verify-backfill
           retention-days: 7
   cut:
@@ -65,18 +103,7 @@ jobs:
     strategy:
       fail-fast: false
       max-parallel: 4  # the chart and guidance runs need runners too
-      matrix:
-        include:
-          - {model: kim, part: 1/1}
-          - {model: ecmwf, part: 1/1}
-          - {model: cmc, part: 1/1}
-          - {model: aifs, part: 1/1}
-          - {model: gfs, part: 1/1}
-          - {model: icon, part: 1/1}
-          - {model: aigfs, part: 1/1}
-          - {model: ukmo, part: 1/3}
-          - {model: ukmo, part: 2/3}
-          - {model: ukmo, part: 3/3}
+      matrix: ${{ fromJSON(needs.obs.outputs.plan) }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -91,13 +118,17 @@ jobs:
       - run: python -m pip install -r requirements-icon-charts.txt
       - uses: actions/download-artifact@v4
         with:
-          name: backfill-sonde
+          name: backfill-obs-${{ inputs.group }}
           path: verify-backfill
       - name: Name of the artifact
         id: name
         env:
           PART: ${{ matrix.part }}
         run: echo "part=${PART%/*}" >> "$GITHUB_OUTPUT"
+      - if: ${{ matrix.model == 'icon' || matrix.model == 'aigfs' }}
+        run: python -m pip install omfiles==1.2.0
+      - if: ${{ matrix.model == 'weathernext' }}
+        run: python -m pip install google-auth==2.63.7 zstandard==0.26.0
       - name: Cut the packs
         env:
           # The main account (apihub-pub) only: the auxiliary one, which the daily KIM collection uses, is
@@ -106,20 +137,32 @@ jobs:
           MODEL: ${{ matrix.model }}
           PART: ${{ matrix.part }}
           KIM_CALLS: ${{ inputs.kim_calls }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          GCP_SA_KEY: ${{ matrix.model == 'weathernext' && secrets.GCP_SA_KEY || '' }}
+          PUBLIC_CHARTS_R2_ACCOUNT_ID: ${{ matrix.model == 'weathernext' && secrets.PUBLIC_CHARTS_R2_ACCOUNT_ID || '' }}
+          PUBLIC_CHARTS_R2_BUCKET: ${{ matrix.model == 'weathernext' && secrets.PUBLIC_CHARTS_R2_BUCKET || '' }}
+          PUBLIC_CHARTS_R2_STATE_ACCESS_KEY_ID: ${{ matrix.model == 'weathernext' && secrets.PUBLIC_CHARTS_R2_STATE_ACCESS_KEY_ID || '' }}
+          PUBLIC_CHARTS_R2_STATE_SECRET_ACCESS_KEY: ${{ matrix.model == 'weathernext' && secrets.PUBLIC_CHARTS_R2_STATE_SECRET_ACCESS_KEY || '' }}
+          PUBLIC_CHARTS_R2_STATE_BUCKET: ${{ matrix.model == 'weathernext' && secrets.PUBLIC_CHARTS_R2_STATE_BUCKET || '' }}
         run: |
-          python public_charts_verify.py backfill-cut --first "$FIRST" --last "$LAST" --models "$MODEL" \
-            --part "$PART" --kim-calls "$KIM_CALLS" --work "$RUNNER_TEMP/verify-work"
+          args=(backfill-cut --group "$GROUP" --first "$FIRST" --last "$LAST" --only "$MODEL" --part "$PART"
+                --kim-calls "$KIM_CALLS" --work "$RUNNER_TEMP/verify-work")
+          if [[ "$DRY_RUN" == true ]]; then args+=(--dry-run); fi
+          python public_charts_verify.py "${args[@]}"
       # Also after a failed cycle: the days that are whole can still be scored.
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         with:
-          name: backfill-${{ matrix.model }}-${{ steps.name.outputs.part }}
-          path: verify-backfill/packs
+          name: backfill-${{ inputs.group }}-${{ matrix.model }}-${{ steps.name.outputs.part }}
+          path: verify-backfill/${{ env.FOLDER }}
           if-no-files-found: ignore
           retention-days: 7
   score:
     needs: [obs, cut]
-    if: ${{ !cancelled() && needs.obs.result == 'success' }}
+    if: ${{ !cancelled() && needs.obs.result == 'success' && (inputs.only == '' || inputs.packs_run != '') }}
+    permissions:
+      contents: read
+      actions: read  # packs of another run
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     concurrency:
@@ -140,12 +183,20 @@ jobs:
       - run: python -m pip install -r requirements-icon-charts.txt
       - uses: actions/download-artifact@v4
         with:
-          name: backfill-sonde
+          name: backfill-obs-${{ inputs.group }}
           path: verify-backfill
       - uses: actions/download-artifact@v4
+        if: ${{ inputs.packs_run != '' }}
         with:
           pattern: backfill-*-[0-9]
-          path: verify-backfill/packs
+          path: verify-backfill/${{ env.FOLDER }}
+          merge-multiple: true
+          run-id: ${{ inputs.packs_run }}
+          github-token: ${{ github.token }}
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: backfill-${{ inputs.group }}-*-[0-9]
+          path: verify-backfill/${{ env.FOLDER }}
           merge-multiple: true
       - name: Score
         env:
@@ -159,7 +210,7 @@ jobs:
           VERIFY_MAX_DZ_M: ${{ vars.VERIFY_MAX_DZ_M }}
           DRY_RUN: ${{ inputs.dry_run }}
         run: |
-          args=(backfill-score --first "$FIRST" --last "$LAST" --minutes 30)
+          args=(backfill-score --group "$GROUP" --first "$FIRST" --last "$LAST" --minutes 30)
           if [[ "$DRY_RUN" == true ]]; then args+=(--dry-run --out "$RUNNER_TEMP/verify-out"); fi
           python public_charts_verify.py "${args[@]}"
       - uses: actions/upload-artifact@v4

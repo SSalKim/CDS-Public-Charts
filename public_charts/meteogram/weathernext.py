@@ -45,6 +45,7 @@ FIELDS = {"station_head_temperature_2m_mean": ("K", "0p05"), "station_head_dewpo
           "u_component_of_wind_10m_mean": ("m s**-1", "0p1"), "v_component_of_wind_10m_mean": ("m s**-1", "0p1"),
           "wind_speed_10m_mean": ("m s**-1", "0p1")}
 HEAD_FIELDS = ("t2m", "td2m")
+RAIN = "total_precipitation_1hr_mean"
 FIRST_HOURS = 6.4            # a run's folder appears about 6.5 h after its init time
 RECENT_HOURS = 30            # all four cycles this far back, for the guidance
 BACKFILL_DAYS = 12           # 00/12 UTC this far back, for the scores (verify.job.SCORE_DAYS)
@@ -178,9 +179,12 @@ class Store:
             raise ValueError(f"{name} +{lead}h has missing values in the box")
         return values[::-1] if box.flip else values
 
-    def lead(self, lead):
-        """(t2m, td2m) in degC on the 0.05 deg box, and the other required fields on the 0.1 deg box."""
+    def lead(self, lead, hours=1):
+        """(t2m, td2m) in degC on the 0.05 deg box, and the other required fields on the 0.1 deg box; the
+        precipitation is that of the last ``hours``."""
         t2m, td2m, mslp, rain, u, v, speed = (self.field(name, lead) for name in FIELDS)
+        for earlier in range(lead - hours + 1, lead):
+            rain = rain + self.field(RAIN, earlier)
         vector = np.hypot(u, v)
         scale = np.divide(speed, vector, out=np.zeros_like(speed), where=vector > 1e-6)
         heads = np.stack([t2m, np.minimum(td2m, t2m)]) - 273.15
@@ -204,25 +208,25 @@ def terrain_and_land(static, now, latitude, longitude):
     raise error
 
 
-def collect(store, terrain, land, *, workers=WORKERS):
+def collect(store, terrain, land, *, workers=WORKERS, leads=LEADS):
     """(GridSeries on the 0.1 deg box, station-head values [field, lead, lat, lon]), or NotReady: a run is
-    stored whole or not at all."""
+    stored whole or not at all. ``leads``: evenly spaced ones when not all are wanted (``verify.backfill``)."""
     for name in FIELDS:  # the last lead first: an unfinished run costs seven small answers, not a download
         if not store.bucket.list(f"{store.root}{name}/c/{LEADS[-1] - 1}/", None, 1)[1]:
             raise NotReady(f"{name} +{LEADS[-1]}h is not there yet")
     box, fine = store.boxes["0p1"], store.boxes["0p05"]
     at = np.ix_(*(nearest(axis, wanted) for axis, wanted in ((fine.latitude, box.latitude), (fine.longitude, box.longitude))))
-    series = grid.GridSeries(MODEL, store.cycle, box.latitude, box.longitude, LEADS, terrain, land,
+    series = grid.GridSeries(MODEL, store.cycle, box.latitude, box.longitude, leads, terrain, land,
                              meta={"attribution": ATTRIBUTION, "source": SOURCE, "tie_tolerance_m": grid.TIE_TOLERANCE_M,
                                    "station_head": {"fields": list(HEAD_FIELDS), "lat": [round(float(v), 5) for v in fine.latitude],
                                                     "lon": [round(float(v), 5) for v in fine.longitude]},
                                    "grid_note": "0.1 deg ensemble mean; terrain and land mask of ECMWF 0.1 deg"})
-    heads = np.empty((2, len(LEADS), len(fine.latitude), len(fine.longitude)), dtype=np.float32)
+    heads = np.empty((2, len(leads), len(fine.latitude), len(fine.longitude)), dtype=np.float32)
     pool = ThreadPoolExecutor(workers)
     try:
-        for k, (own, fields) in enumerate(pool.map(store.lead, LEADS)):
+        for k, (own, fields) in enumerate(pool.map(lambda lead: store.lead(lead, leads[0]), leads)):
             heads[:, k] = own
-            series.set_lead(LEADS[k], {"t2m": own[0][at], "td2m": own[1][at], **fields})
+            series.set_lead(leads[k], {"t2m": own[0][at], "td2m": own[1][at], **fields})
     finally:
         pool.shutdown(cancel_futures=True)
     return series, heads

@@ -10,6 +10,7 @@ import requests
 
 from public_charts.meteogram import collector
 from public_charts.verify import backfill, job, scores, upper
+from tests.test_public_charts_verify_om_archive import FakeArchive
 
 QUIET = lambda event: None
 NOW = datetime(2026, 12, 26, 3, tzinfo=timezone.utc)
@@ -113,56 +114,35 @@ class BudgetTest(unittest.TestCase):
 
 class OpenMeteoTest(unittest.TestCase):
     CYCLE = "2026120100"
+    CELLS = tuple(axis.ravel() for axis in np.meshgrid(np.arange(35.0, 39.0, 0.1), np.arange(125.0, 130.0, 0.1), indexing="ij"))
 
-    def session(self, asked, gap=None):
-        start = int(scores.parse_cycle(self.CYCLE).timestamp())
-        class Session:
-            def get(self, url, params, timeout):
-                asked.append(params)
-                answers = []
-                for y, x in zip(params["latitude"].split(","), params["longitude"].split(",")):
-                    names = params["hourly"].split(",")
-                    base = {"temperature_850hPa": float(y), "wind_speed_850hPa": 10.0, "wind_direction_850hPa": 270.0,
-                            "wind_speed_300hPa": 50.0, "wind_direction_300hPa": 180.0, "temperature_700hPa": -5.0,
-                            "relative_humidity_700hPa": 100.0, "geopotential_height_500hPa": 5000.0 + float(x)}
-                    hourly = {name: [None if name == gap else base[name]] * 200 for name in names}
-                    answers.append({"hourly": {"time": [start + 3600 * k for k in range(200)], **hourly},
-                                    "hourly_units": {name: "m/s" for name in names if "speed" in name}})
-                return Answer(200, answers if len(answers) > 1 else answers[0])
-        return Session()
-
-    def pack(self, model, **kwargs):
+    def pack(self, model, gap=None):
+        def value(name, lat, lon, lead):
+            return np.nan if name == gap else {
+                "temperature_850hPa": lat, "wind_u_component_850hPa": 10.0, "wind_v_component_850hPa": 0.0,
+                "wind_u_component_300hPa": 0.0, "wind_v_component_300hPa": 50.0, "temperature_700hPa": -5.0,
+                "relative_humidity_700hPa": 100.0, "geopotential_height_500hPa": 5000.0 + lon}[name]
         sondes = backfill.obs.sonde_lookup(sonde_days("20261201", 9, lat=37.061, lon=127.313).values())
-        asked = []
-        return backfill.open_meteo_pack(self.session(asked, **kwargs), model, self.CYCLE, sondes, sleep=lambda _: None), asked
+        archive = FakeArchive(model, self.CYCLE, value, self.CELLS)
+        with archive.patch():
+            return backfill.open_meteo_pack(archive, model, self.CYCLE, sondes, cells=self.CELLS, sleep=lambda _: None)
 
-    def test_icon_takes_the_nearest_cell_as_it_is(self):
-        pack, asked = self.pack("icon")
-        self.assertEqual((asked[0]["latitude"], asked[0]["longitude"], asked[0]["elevation"]), ("37.061", "127.313", "nan"))
-        read = lambda name, lead=24: pack.at(name, lead, 37.061, 127.313)
-        self.assertAlmostEqual(read("t850"), 37.061, 2)
-        self.assertAlmostEqual(read("z500"), 5127.313, 0)
-        self.assertAlmostEqual(read("u850"), 10.0, 2)
-        self.assertAlmostEqual(read("v_top", 168), 50.0, 2)
-        self.assertAlmostEqual(read("td700"), -5.0, 2)
-        self.assertIsNone(pack.at("t850", 24, 35.0, 129.0))
-
-    def test_aigfs_is_read_between_its_four_grid_points(self):
-        pack, asked = self.pack("aigfs")
-        self.assertEqual(sorted(set(asked[0]["latitude"].split(","))), ["37.0", "37.25"])
-        self.assertAlmostEqual(pack.at("t850", 24, 37.061, 127.313), 37.061, 2)
+    def test_both_are_read_between_the_grid_points_around_the_sounding(self):
+        for model in ("icon", "aigfs"):
+            with self.subTest(model=model):
+                pack = self.pack(model)
+                read = lambda name, lead=24: pack.at(name, lead, 37.061, 127.313)
+                self.assertAlmostEqual(read("t850"), 37.061, 1)
+                self.assertAlmostEqual(read("z500"), 5127.313, 0)
+                self.assertAlmostEqual(read("u850"), 10.0, 2)
+                self.assertAlmostEqual(read("v_top", 168), 50.0, 2)
+                self.assertAlmostEqual(read("td700"), -5.0, 2)
+                self.assertIsNone(pack.at("t850", 24, 35.0, 129.0))
 
     def test_a_missing_value_stays_missing(self):
-        pack, _ = self.pack("icon", gap="wind_direction_850hPa")
+        pack = self.pack("icon", gap="wind_v_component_850hPa")
         self.assertIsNone(pack.at("t850", 24, 37.061, 127.313))
         self.assertIsNotNone(pack.at("z500", 24, 37.061, 127.313))
-
-    def test_a_refusal_is_asked_again_then_given_up(self):
-        session = mock.Mock()
-        session.get.return_value = Answer(429)
-        with self.assertRaisesRegex(RuntimeError, "429"):
-            backfill.open_meteo_answers(session, "icon", self.CYCLE, [(37.0, 127.0)], lambda _: None)
-        self.assertEqual(session.get.call_count, backfill.ATTEMPTS)
 
 
 class ScoreTest(unittest.TestCase):
@@ -196,11 +176,19 @@ class ScoreTest(unittest.TestCase):
             self.assertEqual(index["upper"], {})  # no pack of a finished day is stored
             self.assertIn("20261208", index["obs"]["sonde"])
 
-    def test_a_day_without_one_pack_is_left_out(self):
+    def test_a_cycle_without_one_pack_is_left_out_and_the_other_ranks_the_day(self):
         with tempfile.TemporaryDirectory() as folder:
             storage, events = self.run_score(folder, ["20261201", "20261202"], skip={("kim", "2026120112")})
+            first, second = json.loads(storage.get(job.SUMMARY_KEY))["days"]
+            self.assertEqual(sorted(first["ranked"]), sorted(scores.UPPER_VARS))
+            self.assertEqual([{cell[0] for cell in day["sums"]["t850"].values()} for day in (first, second)], [{14}, {28}])
+            self.assertIn({"event": "backfill_cycle_left_out", "cycle": "2026120112", "missing": ["kim"]}, events)
+
+    def test_a_day_without_a_whole_cycle_is_left_out(self):
+        with tempfile.TemporaryDirectory() as folder:
+            storage, events = self.run_score(folder, ["20261201", "20261202"], skip={("kim", "2026120112"), ("icon", "2026120100")})
             self.assertEqual(sorted(json.loads(storage.get(job.INDEX_KEY))["daily"]), ["20261202"])
-            self.assertIn({"event": "backfill_day_left_out", "day": "20261201", "missing": ["kim 2026120112"]}, events)
+            self.assertIn({"event": "backfill_day_left_out", "day": "20261201"}, events)
 
     def test_a_day_the_daily_job_still_scores_gets_its_packs(self):
         with tempfile.TemporaryDirectory() as folder:

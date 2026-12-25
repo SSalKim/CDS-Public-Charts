@@ -7,7 +7,7 @@ Three steps, so the hourly observation runs are never blocked (``verify_backfill
   score  the days through ``job.Verifier``, the only step that writes to R2
 
 Sources: the archives the daily job reads too (ECMWF 0.1 deg open data, AIFS, GFS, CMC, UKMO) and the KIM box
-API. ICON (DWD keeps a day) and AIGFS (NOMADS keeps ten) come from Open-Meteo's single-runs API. On cycles we
+API. ICON (DWD keeps a day) and AIGFS (NOMADS keeps ten) come from Open-Meteo's archive (``om_archive``). On cycles we
 have ourselves AIGFS is the same data, and ICON's nearest native cell gives the RMSE of our 0.125 deg field within
 0.02 K, 0.11 m/s and 0.3 gpm (12-26). AIGFS on the graphcastgfs bucket is another run and is not used.
 
@@ -24,16 +24,13 @@ import time
 import numpy as np
 
 from .. import apihub_aux, policy, sources as base
-from . import obs, scores, upper
+from . import obs, om_archive, scores, upper
 
 LAST_LEAD = scores.RANK_LEADS[1]
 LEADS = [lead for lead in scores.UPPER_LEADS if lead <= LAST_LEAD]
-OPEN_METEO = {"icon": "icon_global", "aigfs": "ncep_aigfs025"}
-OPEN_METEO_URL = "https://single-runs-api.open-meteo.com/v1/forecast"
-OPEN_METEO_BATCH = 100      # locations of a request; the free limit is 600 a minute and 10,000 a day
-OPEN_METEO_PAUSE_S = 12
-ATTRIBUTION = "Weather data by Open-Meteo.com (CC BY 4.0)"
 ATTEMPTS = 4
+PATIENCE = 8
+ASOS_CHUNK_DAYS = 7
 
 
 class BudgetSpent(RuntimeError):
@@ -68,20 +65,48 @@ def cycles_of(days, part=1, parts=1):
     return [day + hour for day in days[::-1][part - 1::parts] for hour in scores.CYCLES[::-1]]
 
 
-def obs_path(folder, day):
-    return Path(folder) / "sonde" / f"{day}.json"
+def obs_path(folder, day, kind="sonde"):
+    return Path(folder) / kind / f"{day}.json"
 
 
 def pack_path(folder, model, cycle):
     return Path(folder) / "packs" / model / f"{cycle}.bin.gz"
 
 
+# How many jobs share a model's days.
+PARTS = {"upper": {"kim": 1, "ecmwf": 1, "cmc": 1, "aifs": 1, "gfs": 1, "icon": 1, "aigfs": 1, "ukmo": 3},
+         "surface": {"kim": 1, "weathernext": 1, "cmc": 1, "icon": 1, "ecmwf": 1, "aifs": 1, "gfs": 1, "aigfs": 1, "ukmo": 3}}
+
+
+def plan(group, only=()):
+    """The matrix of the workflow's cut job, the slowest first; ``only``: these models."""
+    unknown = set(only) - set(PARTS[group])
+    if unknown:
+        raise ValueError(f"No {group} archive for {sorted(unknown)}")
+    return [{"model": model, "part": f"{part}/{parts}"} for model, parts in PARTS[group].items()
+            if not only or model in only for part in range(1, parts + 1)]
+
+
 # --- observations ----------------------------------------------------------------------------
+def patiently(fetch, sleep):
+    """``fetch()``, tried for some minutes more when the server does not answer: from GitHub that happens in spells."""
+    for attempt in range(PATIENCE):
+        try:
+            return fetch()
+        except obs.NoAnswer:
+            if attempt == PATIENCE - 1:
+                raise
+            sleep(45)
+
+
 def fetch_sondes(session, auth_key, days, folder, *, emit=None, sleep=time.sleep):
-    """The sonde days that the forecasts of ``days`` end on; a day without any ascent stops the work."""
+    """The sonde days that the forecasts of ``days`` end on; a day without any ascent stops the work. Days already
+    in ``folder`` (from an earlier run) stay. One day a call: it is 5 MB, and three pass ``obs.MAX_BYTES``."""
     last = datetime.strptime(days[-1], "%Y%m%d") + timedelta(hours=LAST_LEAD + 12)
     for day in days_between(days[0], last.strftime("%Y%m%d")):
-        value = obs.sonde_day(session, auth_key, day, emit=emit, sleep=sleep)
+        if obs_path(folder, day).exists():
+            continue
+        value = patiently(lambda: obs.sonde_day(session, auth_key, day, emit=emit, sleep=sleep), sleep)
         if not value["hours"]:
             raise obs.ObsError(f"no radiosonde on {day}")
         path = obs_path(folder, day)
@@ -89,8 +114,35 @@ def fetch_sondes(session, auth_key, days, folder, *, emit=None, sleep=time.sleep
         path.write_text(obs.dumps(value), encoding="utf-8")
 
 
+def fetch_asos(session, auth_key, days, folder, *, emit=None, sleep=time.sleep):
+    """The hourly station observations of the same days, ``ASOS_CHUNK_DAYS`` a call; a missing hour stops the work. Days
+    already in ``folder`` stay."""
+    last = datetime.strptime(days[-1], "%Y%m%d") + timedelta(hours=LAST_LEAD + 12)
+    wanted = days_between(days[0], last.strftime("%Y%m%d"))
+    for first in range(0, len(wanted), ASOS_CHUNK_DAYS):
+        chunk = wanted[first:first + ASOS_CHUNK_DAYS]
+        if all(obs_path(folder, day, "asos").exists() for day in chunk):
+            continue
+        found = patiently(lambda: obs.asos_days(session, auth_key, chunk[0], chunk[-1], emit=emit, sleep=sleep), sleep)
+        for day in chunk:
+            needed = {f"{hour:02}" for hour in range(24) if f"{day}{hour:02}" <= last.strftime("%Y%m%d%H")}
+            if not needed <= set((found.get(day) or {}).get("hours", {})):
+                raise obs.ObsError(f"hours of {day} are missing")
+            path = obs_path(folder, day, "asos")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(obs.dumps(found[day]), encoding="utf-8")
+
+
+def load_observations(folder, kind):
+    return {path.stem: json.loads(path.read_text(encoding="utf-8")) for path in sorted((Path(folder) / kind).glob("*.json"))}
+
+
 def load_sondes(folder):
-    return {path.stem: json.loads(path.read_text(encoding="utf-8")) for path in sorted((Path(folder) / "sonde").glob("*.json"))}
+    return load_observations(folder, "sonde")
+
+
+def load_stations(folder):
+    return json.loads((Path(folder) / "stations.json").read_text(encoding="utf-8"))["stations"]
 
 
 # --- Open-Meteo ------------------------------------------------------------------------------
@@ -120,8 +172,8 @@ def corners(lat, lon, point):
 
 
 def variables(level, cycle):
-    names = {850: ("temperature", "wind_speed", "wind_direction"), 700: ("temperature", "relative_humidity"),
-             500: ("geopotential_height",)}.get(level, ("wind_speed", "wind_direction"))
+    names = {850: ("temperature", "wind_u_component", "wind_v_component"), 700: ("temperature", "relative_humidity"),
+             500: ("geopotential_height",)}.get(level, ("wind_u_component", "wind_v_component"))
     return [f"{name}_{level}hPa" for name in names]
 
 
@@ -129,71 +181,40 @@ def level_fields(level, hourly, k):
     """{pack field: value} of one location and time; {} when a value is missing."""
     values = []
     for name in variables(level, None):
-        series = hourly.get(name) or []
-        value = series[k] if k < len(series) else None
-        if not isinstance(value, (int, float)) or not math.isfinite(value):
+        value = float(hourly[name][k])
+        if not math.isfinite(value):
             return {}
-        values.append(float(value))
+        values.append(value)
     if level == 500:
         return {"z500": values[0]}
     if level == 700:
         t, gamma = values[0], math.log(min(max(values[1], 0.1), 100.0) / 100.0) + 17.67 * values[0] / (values[0] + 243.5)
         return {"t700": t, "td700": 243.5 * gamma / (17.67 - gamma)}
-    speed, angle = values[-2], math.radians(values[-1])
-    wind = -speed * math.sin(angle), -speed * math.cos(angle)
-    return {"t850": values[0], "u850": wind[0], "v850": wind[1]} if level == 850 else {"u_top": wind[0], "v_top": wind[1]}
+    return dict(zip(("t850", "u850", "v850") if level == 850 else ("u_top", "v_top"), values))
 
 
-def open_meteo_answers(session, model, cycle, places, sleep):
-    """{(lat, lon): hourly} of one run, times as unix seconds."""
-    names = [name for level in (850, 700, 500, policy.top_level(cycle)) for name in variables(level, cycle)]
-    result = {}
-    for first in range(0, len(places), OPEN_METEO_BATCH):
-        batch = places[first:first + OPEN_METEO_BATCH]
-        params = {"latitude": ",".join(str(lat) for lat, _ in batch), "longitude": ",".join(str(lon) for _, lon in batch),
-                  "elevation": ",".join("nan" for _ in batch), "hourly": ",".join(names), "models": OPEN_METEO[model],
-                  "run": f"{cycle[:4]}-{cycle[4:6]}-{cycle[6:8]}T{cycle[8:]}:00", "forecast_days": LAST_LEAD // 24 + 1,
-                  "wind_speed_unit": "ms", "timeformat": "unixtime", "timezone": "GMT", "cell_selection": "nearest"}
-        for attempt in range(ATTEMPTS):
-            sleep(OPEN_METEO_PAUSE_S * (1 if attempt == 0 else 6))  # HTTP 429 lasts until the next minute
-            try:
-                response = session.get(OPEN_METEO_URL, params=params, timeout=(15, 90))
-                status = response.status_code
-            except Exception as error:
-                status = type(error).__name__
-            if status == 200:
-                break
-        else:
-            raise RuntimeError(f"Open-Meteo {model} {cycle}: {status}")
-        answers = json.loads(response.content)
-        answers = answers if isinstance(answers, list) else [answers]
-        if len(answers) != len(batch):
-            raise RuntimeError(f"Open-Meteo {model} {cycle}: {len(answers)} answers to {len(batch)} locations")
-        for place, answer in zip(batch, answers):
-            units = answer.get("hourly_units") or {}
-            if any(unit != "m/s" for name, unit in units.items() if name.startswith("wind_speed")):
-                raise RuntimeError(f"Open-Meteo {model}: unexpected wind unit")
-            result[place] = answer["hourly"]
-    return result
-
-
-def open_meteo_pack(session, model, cycle, sondes, *, sleep=time.sleep):
-    """A pack with values only around the soundings. AIGFS: the four grid points around each position. ICON: the
-    native cell nearest to the position, written to its four lattice points, so nothing is averaged."""
+def open_meteo_pack(session, model, cycle, sondes, *, cells=None, sleep=time.sleep):
+    """A pack with values only at the four grid points around each sounding's position. ICON: averaged from the four
+    native cells of our own remapping."""
     lat, lon = lattice(model)
-    wanted, places = [], set()
+    wanted, points = [], set()
     for lead, level, y, x in sonde_points(cycle, sondes):
         for j, i in corners(lat, lon, (y, x)):
-            place = (float(lat[j]), float(lon[i])) if model == "aigfs" else (round(y, 3), round(x, 3))
-            wanted.append((lead, level, j, i, place))
-            places.add(place)
-    answers = open_meteo_answers(session, model, cycle, sorted(places), sleep)
-    pack = upper.UpperPack(model, cycle, lat, lon, LEADS, meta={"attribution": ATTRIBUTION})
+            point = float(lat[j]), float(lon[i])
+            wanted.append((lead, level, j, i, point))
+            points.add(point)
+    mix = om_archive.icon_mix(cells, sorted(points)) if model == "icon" else {point: [(point, 1.0)] for point in points}
+    places = {place for parts in mix.values() for place, _ in parts}
+    names = [name for level in (850, 700, 500, policy.top_level(cycle)) for name in variables(level, cycle)]
+    answers = om_archive.fetch(session, model, cycle, sorted(places), names, cells=cells, sleep=sleep)
+    pack = upper.UpperPack(model, cycle, lat, lon, LEADS, meta={"attribution": om_archive.ATTRIBUTION})
     start = int(scores.parse_cycle(cycle).timestamp())
-    index = {place: {when: k for k, when in enumerate(hourly["time"])} for place, hourly in answers.items()}
-    for lead, level, j, i, place in wanted:
-        k = index[place].get(start + lead * 3600)
-        for name, value in (level_fields(level, answers[place], k) if k is not None else {}).items():
+    at = {(when - start) / 3600: k for k, when in enumerate(next(iter(answers.values()))["time"])}
+    for lead, level, j, i, point in wanted:
+        if lead not in at:
+            continue
+        hourly = {name: [sum(answers[place][name][at[lead]] * weight for place, weight in mix[point])] for name in variables(level, cycle)}
+        for name, value in level_fields(level, hourly, 0).items():
             pack.data[upper.FIELD_NAMES.index(name), LEADS.index(lead), j, i] = value
     return pack
 
@@ -218,18 +239,24 @@ def archive_pack(source, model, cycle, *, sleep=time.sleep):
     return pack
 
 
+def icon_ground(work):
+    return om_archive.recent(lambda cycle: om_archive.icon_cells(base.HttpCache(Path(work) / "icon-cells"), cycle), datetime.now(timezone.utc))
+
+
 def cut(model, cycles, folder, *, work, session, kim_calls=0, emit=print, sleep=time.sleep, source_factory=None):
     """Packs of ``cycles`` into ``folder``. A cycle that fails is left out (its day is then not ranked); returns the
     cycles written."""
-    sondes = obs.sonde_lookup(load_sondes(folder).values()) if model in OPEN_METEO else {}
+    past = model in om_archive.MODELS
+    sondes = obs.sonde_lookup(load_sondes(folder).values()) if past else {}
+    cells = icon_ground(work) if model == "icon" else None
     counted = CountedSession(session, kim_calls) if model == "kim" else None
     written = []
     for cycle in cycles:
         root = Path(work) / f"{model}-{cycle}"
         began = time.monotonic()
         try:
-            if model in OPEN_METEO:
-                pack = open_meteo_pack(session, model, cycle, sondes, sleep=sleep)
+            if past:
+                pack = open_meteo_pack(session, model, cycle, sondes, cells=cells, sleep=sleep)
             else:
                 source = (source_factory or upper.UpperSource)(model, base.HttpCache(root))
                 if counted is not None:
@@ -241,7 +268,7 @@ def cut(model, cycles, folder, *, work, session, kim_calls=0, emit=print, sleep=
             break
         except Exception as error:
             emit({"event": "backfill_failed", "model": model, "cycle": cycle, "error": type(error).__name__,
-                  "calls": counted.calls if counted else None})
+                  "detail": str(error)[:120] if past else "", "calls": counted.calls if counted else None})
             continue
         finally:
             shutil.rmtree(root, ignore_errors=True)
@@ -255,9 +282,22 @@ def cut(model, cycles, folder, *, work, session, kim_calls=0, emit=print, sleep=
 
 
 # --- scores ----------------------------------------------------------------------------------
+def whole_cycles(verifier, day, models, path_of):
+    """{(model, cycle): path} of the day's cycles that every model has. The others are left out: no archive has two
+    ICON runs and one AIGFS run of November and December. As in the daily job, one cycle is enough to rank a day."""
+    paths = {}
+    for cycle in (day + hour for hour in scores.CYCLES):
+        own = {(model, cycle): path_of(model, cycle) for model in models}
+        lacking = sorted(model for (model, _), path in own.items() if not path.exists())
+        if lacking:
+            verifier.emit({"event": "backfill_cycle_left_out", "cycle": cycle, "missing": lacking})
+        else:
+            paths.update(own)
+    return paths
+
+
 def score(verifier, folder, days):
-    """Score ``days`` with the packs of ``folder`` and write the summary. A day with a missing pack is left out as a
-    whole: its models would not be compared on the same cases.
+    """Score ``days`` with the packs of ``folder`` and write the summary (``whole_cycles``).
 
     A day the daily job is still scoring gets its packs in R2 instead, where that job reads them until the day is
     final. A final day with surface scores is left alone: its station packs have expired."""
@@ -266,11 +306,10 @@ def score(verifier, folder, days):
     def load(index):
         verifier.add_sondes(index, sondes)
         for day in days:
-            paths = {(model, day + hour): pack_path(folder, model, day + hour) for model in upper.MODELS for hour in scores.CYCLES}
-            lacking = sorted(f"{model} {cycle}" for (model, cycle), path in paths.items() if not path.exists())
+            paths = whole_cycles(verifier, day, upper.MODELS, lambda model, cycle: pack_path(folder, model, cycle))
             done = index["daily"].get(day)
-            if lacking or (done and done.get("final") and verifier.has_surface(day)):
-                verifier.emit({"event": "backfill_day_left_out", "day": day, "missing": lacking})
+            if not paths or (done and done.get("final") and verifier.has_surface(day)):
+                verifier.emit({"event": "backfill_day_left_out", "day": day})
                 continue
             if done and not done.get("final"):
                 for (model, cycle), path in paths.items():
