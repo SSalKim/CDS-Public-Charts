@@ -1,6 +1,10 @@
+import contextlib
+import dataclasses
 from datetime import datetime, timedelta, timezone
+import io
 import json
 import os
+from pathlib import Path
 import tempfile
 import threading
 import time
@@ -429,7 +433,24 @@ class IngestTest(unittest.TestCase):
         files.patient = patient
         return files
 
-    def test_the_last_attempt_is_cut_only_while_another_runner_can_take_over(self):
+    def test_with_patience_one_request_gets_that_long(self):
+        for patience, whole in ((60.0, False), (900.0, True)):
+            clock, events = [0.0], []
+            with tempfile.TemporaryDirectory() as work, \
+                    mock.patch.object(apihub_ecmwf, "_rates", type(apihub_ecmwf._rates)(maxlen=5)), \
+                    mock.patch.object(apihub_ecmwf.time, "monotonic", lambda: clock[0]):
+                files = self.trickling_files(work, clock, events, False)
+                files.patience = patience
+                if whole:
+                    self.assertEqual(os.path.getsize(files.get(CYCLE, 174)), 68_000_000)
+                else:
+                    with self.assertRaises(base.SourceDeferred) as caught:
+                        files.get(CYCLE, 174)
+                    self.assertEqual(caught.exception.reason, ecmwf_ingest.SLOW_REASON)
+                    self.assertEqual(clock[0], 60.0)
+            self.assertEqual(len(events), 0 if whole else 1)
+
+    def test_the_last_attempt_is_cut_unless_there_is_nobody_else_to_ask(self):
         for patient in (False, True):
             clock, events = [0.0], []
             with tempfile.TemporaryDirectory() as work, \
@@ -523,16 +544,24 @@ class IngestTest(unittest.TestCase):
                 paths = list(pool.map(lambda lead: files.get(CYCLE, lead), range(8)))
             self.assertEqual((len(set(paths)), most[0], files.requests), (8, 1, 8))
 
-    def slow_run(self, storage, clock, successor=True, slow=(3,), deadline=3300.0):
-        """One ingest run that gets the ``slow`` leads only at a trickle: 80 s for three cut attempts, 300 s
-        when the last one may run on; other files take 8 s."""
+    def slow_run(self, storage, clock, successor=True, slow=(3,), slow_nhem=(), leads=(0, 3, 6), out=360,
+                 deadline=3300.0):
+        """One ingest run in which the ``slow`` files need 200 s in one request: 80 s for three cut attempts, or
+        ``patience`` seconds, for nothing before that. Others take 8 s, "not published" (after +``out``h) 0.2 s."""
+        calls = []
+
         class Files(FakeFiles):
-            patient = False
+            patient, patience = False, None
 
             def get(files, cycle, lead, grid="asia"):
-                if lead in slow:
-                    clock[0] += 300.0 if files.patient else 80.0
-                    if not files.patient:
+                calls.append((clock[0], lead, grid, files.patience))
+                if grid == "asia" and lead > out:
+                    clock[0] += 0.2
+                    raise base.NotReady("not yet")
+                if lead in (slow_nhem if grid == "nhem" else slow):
+                    allowed = 200.0 if files.patient else files.patience or 0.0
+                    clock[0] += 200.0 if allowed >= 200.0 else files.patience or 80.0
+                    if allowed < 200.0:
                         raise base.SourceDeferred(ecmwf_ingest.SLOW_REASON)
                 else:
                     clock[0] += 8.0
@@ -544,25 +573,95 @@ class IngestTest(unittest.TestCase):
         now = datetime(2026, 12, 13, 19, 0, tzinfo=timezone.utc)
         job = ecmwf_ingest.Ingest(storage, Files(work.name), now=lambda: now + timedelta(seconds=clock[0]),
                                   clock=lambda: clock[0], sleep=lambda s: clock.__setitem__(0, clock[0] + s),
-                                  emit=events.append, successor=lambda: successor, start=lambda: False)
+                                  emit=lambda event: events.append({**event, "at": clock[0] - started}),
+                                  successor=lambda: successor, start=lambda: False)
+        job.calls = calls
         with mock.patch.object(ecmwf_ingest, "addresses", return_value=[]), \
-                mock.patch.object(mg, "leads", lambda model, cycle: [0, 3, 6]):
+                mock.patch.object(apihub_ecmwf, "decode", side_effect=lambda *args: {"t": decoded(1.0)}), \
+                mock.patch.object(mg, "leads", lambda model, cycle: list(leads)):
             job.run(deadline=started + deadline, order=[CYCLE])
         return job, events, clock[0] - started
 
-    def test_a_trickling_file_hands_the_cycle_over_and_the_third_runner_waits_for_it(self):
+    @staticmethod
+    def staged_at(events, kind="ecmwf_ingest_lead"):
+        return {event["lead"]: event["at"] for event in events if event["event"] == kind}
+
+    def test_a_trickling_file_does_not_hold_the_files_behind_it(self):
+        with tempfile.TemporaryDirectory() as out:
+            job, events, _ = self.slow_run(collector.LocalStorage(out), [0.0], leads=(0, 3, 6, 9, 12, 15))
+            order = [(lead, patience) for _, lead, _, patience in job.calls]
+            self.assertEqual(order[:3], [(0, None), (3, None), (6, None)])
+            at = self.staged_at(events)
+            self.assertLess(max(at[lead] for lead in (6, 9, 12, 15)), 8 + 2 * 80 + 5 * 8)
+            self.assertIn(3, [lead for lead, _ in order[3:]])      # asked for again after ASIDE_SECONDS
+
+    def test_runners_hand_a_file_over_and_the_one_that_stays_gives_it_more_time(self):
         with tempfile.TemporaryDirectory() as out:
             storage, clock = collector.LocalStorage(out), [0.0]
             for count in (1, 2):
                 job, events, seconds = self.slow_run(storage, clock)
                 self.assertTrue(job.stuck)
-                self.assertLess(seconds, 240)
+                self.assertLess(seconds, 300)
                 self.assertEqual(json.loads(storage.get(stage.done_key(CYCLE)))["handovers"]["count"], count)
-            # Slow on two runners: the server is slow for everyone, so the third takes the file as it comes.
+            # Slow on two runners: the third keeps the cycle, but still takes the other files first.
             job, events, _ = self.slow_run(storage, clock)
             self.assertFalse(job.stuck)
             self.assertEqual(sorted(job.state[CYCLE]["leads"]), [0, 3, 6])
+            self.assertEqual([patience for _, lead, _, patience in job.calls if lead == 3],
+                             [None, None, None, ecmwf_ingest.PATIENCE_SECONDS])
             self.assertTrue(json.loads(storage.get(stage.done_key(CYCLE)))["complete"])
+
+    def test_the_run_that_stays_does_not_keep_later_files_waiting(self):
+        """12-25 00Z: the third runner in a row let nhem h288 trickle for 610 s, with every later file behind it."""
+        record = {"cycle": CYCLE, "leads": [276, 282], "failed": [], "complete": False, "nhem": [276],
+                  "nhem_failed": [], "handovers": {"count": 2, "at": "2026-12-13T18:59:00+00:00"}}
+        with tempfile.TemporaryDirectory() as out, mock.patch.object(stage, "isentropic_leads", return_value=()):
+            storage = collector.LocalStorage(out)
+            storage.put(stage.done_key(CYCLE), json.dumps(record).encode(), cache_control="x",
+                        content_type="application/json")
+            job, events, _ = self.slow_run(storage, [0.0], slow=(), slow_nhem=(288,),
+                                           leads=(276, 282, 288, 294, 300, 306, 312, 318, 324))
+            asia, nhem = self.staged_at(events), self.staged_at(events, "ecmwf_ingest_nhem")
+            self.assertLess(asia[324], 8 * 10 + 3 * 80 + 60)
+            self.assertEqual(sorted(nhem), [300, 312, 324])
+            self.assertLess(nhem[300], 8 * 5 + 80)                 # the next one first, then +288h again
+            tries = [patience for _, lead, grid, patience in job.calls if (lead, grid) == (288, "nhem")]
+            self.assertEqual(tries, [None] * ecmwf_ingest.LEAD_ATTEMPTS)
+            state = json.loads(storage.get(stage.done_key(CYCLE)))
+            self.assertEqual((state["nhem_failed"], state["complete"]), ([288], True))   # the chart run's turn
+
+    def test_an_unpublished_file_is_not_asked_for_in_a_row_while_another_is_set_aside(self):
+        with tempfile.TemporaryDirectory() as out:
+            job, events, seconds = self.slow_run(collector.LocalStorage(out), [0.0], out=3, successor=False,
+                                                 leads=(0, 1, 2, 3, 6, 9), slow=(1,), deadline=600.0)
+            asked = [at for at, lead, _, _ in job.calls if lead > 3]
+            self.assertLess(len(asked), 30)
+            self.assertGreater(len([1 for _, lead, _, _ in job.calls if lead == 1]), 3)
+
+    def test_a_server_slow_for_every_file_still_delivers_them_all(self):
+        with tempfile.TemporaryDirectory() as out:
+            storage, leads = collector.LocalStorage(out), tuple(range(0, 60, 3))
+            job, events, _ = self.slow_run(storage, [0.0], successor=False, slow=leads, leads=leads,
+                                           deadline=9000.0)
+            self.assertEqual(sorted(job.state[CYCLE]["leads"]), list(leads))
+            state = json.loads(storage.get(stage.done_key(CYCLE)))
+            self.assertEqual(state["handovers"]["level"], 0)       # and the next run knows it from the start
+            at = sorted(self.staged_at(events).values())
+            self.assertLess(at[0], 800)
+            self.assertLess(at[-1] - at[0], 201 * len(leads))      # once it knows, one request a file
+
+    def test_a_run_after_a_slow_one_starts_with_the_time_files_needed(self):
+        record = {"cycle": CYCLE, "leads": [0], "failed": [], "complete": False,
+                  "handovers": {"count": 2, "level": 0, "at": "2026-12-13T18:59:00+00:00"}}
+        for slow, after in (((3, 6), {"count": 2, "level": 0}), ((), None)):
+            with tempfile.TemporaryDirectory() as out:
+                storage = collector.LocalStorage(out)
+                storage.put(stage.done_key(CYCLE), json.dumps(record).encode(), cache_control="x",
+                            content_type="application/json")
+                job, _, _ = self.slow_run(storage, [0.0], slow=slow)
+                self.assertEqual([lead for _, lead, _, _ in job.calls], [3, 6])     # once each
+                kept = json.loads(storage.get(stage.done_key(CYCLE))).get("handovers")
+                self.assertEqual(kept and {key: kept[key] for key in ("count", "level")}, after)
 
     def test_the_next_runner_gets_the_trickling_file_at_once(self):
         with tempfile.TemporaryDirectory() as out:
@@ -572,7 +671,7 @@ class IngestTest(unittest.TestCase):
             self.assertEqual(sorted(job.state[CYCLE]["leads"]), [0, 3, 6])
             self.assertLess(seconds, 30)
 
-    def test_without_another_runner_a_trickling_file_is_taken_as_it_comes(self):
+    def test_without_another_runner_a_trickling_file_gets_more_time(self):
         with tempfile.TemporaryDirectory() as out:
             job, events, _ = self.slow_run(collector.LocalStorage(out), [0.0], successor=False)
             self.assertIn("ecmwf_ingest_network_stuck_staying", [event["event"] for event in events])
@@ -774,6 +873,89 @@ class ChartStageTest(unittest.TestCase):
                     self.assertTrue(reader.announced(CYCLE, 252))
                     with self.assertRaises(AssertionError):          # downloaded here, as before
                         files.fields("nhem", CYCLE, 252)
+
+
+class LeaveForStageTest(unittest.TestCase):
+    """A chart run that started a download itself goes back to the ingest's file as soon as there is one."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.clock, self.objects, self.requests = [0.0], {}, []
+        self.staged_at = None                    # clock at which the ingest stages nhem h288
+        self.listed_only = False
+        stale = datetime.now(timezone.utc) - timedelta(seconds=stage.STALL_SECONDS + 60)
+
+        def get(key):
+            here = self.staged_at is not None and self.clock[0] >= self.staged_at
+            if key == stage.done_key(CYCLE):
+                now = datetime.now(timezone.utc)
+                return stage.state_body(CYCLE, [276, 288], [], False, now, now if here else stale,
+                                        nhem=[276, 288] if here else [276])
+            if key == stage.lead_key("nhem", CYCLE, 288) and here and not self.listed_only:
+                return stage.pack({"temperature_850": decoded(288.0)}, CYCLE, 288)
+            return None
+
+        test = self
+
+        class Response:
+            status_code = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def iter_content(self, size):
+                for start in range(120):         # 1 MB in 10 s
+                    test.clock[0] += 10.0
+                    yield (b"GRIB" if start == 0 else b"") + b"x" * 1_000_000
+
+        session = mock.Mock(get=lambda *args, **kwargs: self.requests.append(self.clock[0]) or Response())
+        client = mock.Mock(root=self.temp.name, hits=0, deadline=None, session=session, context={}, requests=0,
+                           bytes=0, records=[])
+        client._stage_reader = stage.StageReader(get, state_ttl=0, stall_seconds=stage.STALL_SECONDS)
+        self.files = apihub_ecmwf.Files(client, sleep=lambda seconds: self.clock.__setitem__(0, self.clock[0] + seconds))
+        for patcher in (mock.patch.object(apihub_ecmwf.time, "monotonic", lambda: self.clock[0]),
+                        mock.patch.object(apihub_ecmwf, "_rates", type(apihub_ecmwf._rates)(maxlen=5)),
+                        mock.patch.object(apihub_ecmwf, "decode", return_value={
+                            "temperature_850": dataclasses.replace(decoded(1.0), metadata={})}),
+                        mock.patch.dict(os.environ, {"KMA_APIHUB_AUTH_KEY": "SECRET"})):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def value(self):
+        with contextlib.redirect_stdout(io.StringIO()) as self.out:
+            return float(self.files.fields("nhem", CYCLE, 288)["temperature_850"].values[0, 0])
+
+    def test_a_running_download_is_dropped_for_the_staged_file(self):
+        self.staged_at = 300.0                   # the last attempt runs by then
+        self.assertEqual(self.value(), 288.0)
+        self.assertLess(self.clock[0], 300 + 2 * apihub_ecmwf.STAGE_CHECK_SECONDS + 10)
+        self.assertIn("instead_of_download", self.out.getvalue())
+        self.assertEqual(list(Path(self.temp.name).rglob("*.grb")), [])
+        self.assertEqual(self.value(), 288.0)    # kept like a downloaded one
+        self.assertEqual(self.files.client.hits, 1)
+
+    def test_the_download_goes_on_without_a_readable_staged_file(self):
+        for self.listed_only, self.staged_at in ((False, None), (True, 300.0)):
+            self.assertEqual(self.value(), 1.0)
+            self.assertGreater(self.clock[0], 1200)
+            for path in Path(self.temp.name).rglob("*.npz"):
+                path.unlink()
+            self.clock[0], self.files._look_at = 0.0, 0.0
+
+    def test_waiting_for_another_download_ends_when_the_file_is_staged(self):
+        import errno
+        self.staged_at, self.files.client.deadline = 40.0, 180.0
+        sleep = lambda seconds: self.clock.__setitem__(0, self.clock[0] + seconds)
+        busy = mock.Mock(side_effect=OSError(errno.EACCES, "locked"))
+        target = "msvcrt.locking" if os.name == "nt" else "fcntl.flock"
+        with mock.patch(target, busy), mock.patch.object(apihub_ecmwf.time, "sleep", sleep):
+            self.assertEqual(self.value(), 288.0)
+        self.assertEqual(self.requests, [])
+        self.assertLess(self.clock[0], 60)
 
 
 class AuxAccountTest(unittest.TestCase):

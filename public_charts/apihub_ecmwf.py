@@ -64,19 +64,25 @@ MAX_BYTES = 400 * 1024 * 1024
 # A transfer that trickles is cut and started again (12-21 00Z: nhem h240 took 42 min in two attempts that
 # each ended in ChunkedEncodingError, h300 15 min; a fresh request usually takes 10-30 s). There is no HTTP
 # Range, so a cut gives up what has arrived: after SLOW_AFTER_SECONDS below MIN_BYTES_PER_SECOND every attempt
-# but the last (the ingest cuts that one too and hands over to another runner) is cut only when the rest, at its own rate, would take RESTART_GAIN times as long as the whole
-# file at the usual rate, the median of this process's last transfers (12-24 12Z: APIHUB was slow for everyone
-# and cuts threw away files that were nearly there). READ_TIMEOUT bounds a silent connection.
+# but the last (the ingest cuts that one too and takes other files first) is cut only when the rest, at its own
+# rate, would take RESTART_GAIN times as long as the whole file at the usual rate, the median of this process's
+# last transfers (12-24 12Z: APIHUB was slow for everyone and cuts threw away files that were nearly there), and
+# more than RESTART_SECONDS, since a new request is not always a fast one. READ_TIMEOUT bounds a silent connection.
 # 12-23/24, 480 files: 457 took under 60 s, usually ~10, and those cut once at 60 s were complete at 72-91 s.
+# "Its own rate" is that of the last RECENT_SECONDS: by the average since the start, a transfer that began fast
+# and then trickled always looked nearly done (12-25 00Z: nhem h336 ran 258 s uncut).
 SLOW_AFTER_SECONDS = 25.0
 MIN_BYTES_PER_SECOND = 2 * 1024 * 1024
 RESTART_GAIN = 2.0
+RESTART_SECONDS = 30.0
+RECENT_SECONDS = 15.0
 FILE_BYTES = {"asia": 68_000_000, "nhem": 166_000_000}   # measured 12-23/24; an unknown size counts as the largest
 RATE_SAMPLE_BYTES = 1 << 20      # "not exist" answers are no transfers
 RATE_SAMPLES = 3                 # before that MIN_BYTES_PER_SECOND counts as the usual rate
 _rates = deque(maxlen=5)         # bytes/s of the last complete transfers
 READ_TIMEOUT = 30
 CHUNK_BYTES = 1 << 16            # small, so that a trickle reaches check_rate every few seconds
+STAGE_CHECK_SECONDS = 10.0       # a download, or the wait for one, looks this often whether the ingest has the file
 # Without the file this long after the cycle (open data 0.25 is out ~7.5 h after it), use open data.
 FALLBACK_AFTER = timedelta(hours=9)
 # The open data's 0.1 deg files are out ~9 h 34 min after the cycle (12-22 00Z). Without them either by
@@ -104,6 +110,14 @@ class SlowTransfer(requests.ConnectionError):
     """The transfer fell below MIN_BYTES_PER_SECOND for SLOW_AFTER_SECONDS: cut it and ask again."""
 
 
+class Staged(Exception):
+    """The ingest staged the file while it was being downloaded here, or waited for: ``fields``."""
+
+    def __init__(self, fields):
+        super().__init__("staged by the ingest")
+        self.fields = fields
+
+
 def note_rate(size, started):
     """Remember how fast a transfer went, for ``check_rate``."""
     elapsed = time.monotonic() - started
@@ -111,15 +125,25 @@ def note_rate(size, started):
         _rates.append(size / elapsed)
 
 
-def check_rate(size, started, *, guard=True, total=None):
+def check_rate(size, started, *, guard=True, total=None, after=None, marks=None):
     """Raise SlowTransfer when an attempt that may be cut (``guard``) is trickling and asking again for its
-    ``total`` bytes is clearly the faster way to the whole file."""
-    elapsed = time.monotonic() - started
-    if not guard or elapsed < SLOW_AFTER_SECONDS or size >= MIN_BYTES_PER_SECOND * elapsed:
+    ``total`` bytes is clearly the faster way to the whole file. ``after``: seconds before it is judged, instead
+    of SLOW_AFTER_SECONDS. ``marks``: the attempt's own list, kept here to measure its recent rate."""
+    now = time.monotonic()
+    elapsed = now - started
+    rate = size / elapsed if elapsed > 0 else float("inf")
+    if marks is not None:
+        if not marks or now - marks[-1][0] >= 1:
+            marks.append((now, size))
+        while len(marks) > 1 and now - marks[1][0] >= RECENT_SECONDS:
+            del marks[0]
+        if now - marks[0][0] >= RECENT_SECONDS:
+            rate = (size - marks[0][1]) / (now - marks[0][0])
+    if not guard or elapsed < (after or SLOW_AFTER_SECONDS) or rate >= MIN_BYTES_PER_SECOND:
         return
     total = total or max(FILE_BYTES.values())
     usual = median(_rates) if len(_rates) >= RATE_SAMPLES else MIN_BYTES_PER_SECOND
-    if (total - size) * elapsed <= RESTART_GAIN * total / usual * size:
+    if total - size <= rate * max(RESTART_GAIN * total / usual, RESTART_SECONDS):
         return
     raise SlowTransfer(f"{size / 1048576:.0f} MB in {elapsed:.0f} s")
 
@@ -275,8 +299,9 @@ def specific_humidity(relative_humidity, temperature, pressure_pa):
 
 
 @contextmanager
-def _serial(directory, deadline):
-    """One APIHUB download at a time across this machine's processes and threads."""
+def _serial(directory, deadline, waiting=None):
+    """One APIHUB download at a time across this machine's processes and threads. ``waiting`` is called while
+    another one runs and may raise."""
     directory.mkdir(parents=True, exist_ok=True)
     with _thread_lock, (directory / ".download.lock").open("a+b") as handle:
         while True:
@@ -293,6 +318,8 @@ def _serial(directory, deadline):
                 if deadline is not None and time.monotonic() >= deadline:
                     from .sources import SourceDeferred
                     raise SourceDeferred("apihub_download_queue") from None
+                if waiting is not None:
+                    waiting()
                 time.sleep(.5)
         try:
             yield
@@ -313,6 +340,7 @@ class Files:
         self.client, self.now = client, now
         self.sleep = sleep or (lambda seconds: time.sleep(seconds))
         self.directory = cache_directory(client)
+        self._look_at = 0.0     # monotonic time of the next look at the stage (``_leave_if_staged``)
 
     def _cache(self, grid, cycle, hour, ext):
         return self.directory / cycle / f"{grid}{'-ext' if ext else ''}-{hour:03}.npz"
@@ -331,18 +359,40 @@ class Files:
         if is_stage_only(self.client.root):
             from .sources import NotReady
             raise NotReady(f"ECMWF {grid} {cycle} +{hour}h is not staged; this lead does not download it")
-        with _serial(self.directory, self.client.deadline):
-            cached = self._load(path)
-            if cached is not None:
-                return cached
-            raw = self._download(grid, cycle, hour, ext)
-            try:
-                fields = (decode_ext if ext else decode)(raw, grid, cycle, hour)
-            finally:
-                raw.unlink(missing_ok=True)
+        look = lambda: self._leave_if_staged(grid, cycle, hour, ext)
+        try:
+            with _serial(self.directory, self.client.deadline, look):
+                cached = self._load(path)
+                if cached is not None:
+                    return cached
+                raw = self._download(grid, cycle, hour, ext)
+                try:
+                    fields = (decode_ext if ext else decode)(raw, grid, cycle, hour)
+                finally:
+                    raw.unlink(missing_ok=True)
+                self._save(path, fields)
+        except Staged as staged:
+            fields = staged.fields
+            print(json.dumps({"event": "ecmwf_stage_hit", "cycle": cycle, "hour": hour, "grid": grid,
+                              "instead_of_download": True}), flush=True)
             self._save(path, fields)
-            _trim(self.directory, path)
-            return fields
+        _trim(self.directory, path)
+        return fields
+
+    def _leave_if_staged(self, grid, cycle, hour, ext=False):
+        """Raise ``Staged`` once the ingest has this file: it may get it after this run stopped waiting for it
+        (12-25 00Z: nhem h288 was staged 3 min after this download began, which then took 14 min more)."""
+        reader = getattr(self.client, "_stage_reader", None)
+        now = time.monotonic()
+        if ext or reader is None or now < self._look_at:
+            return
+        self._look_at = now + STAGE_CHECK_SECONDS
+        try:
+            fields = reader.fields(grid, cycle, hour) if reader.staged(grid, cycle, hour) else None
+        except Exception:   # listed but not readable: this download goes on
+            return
+        if fields is not None:
+            raise Staged(fields)
 
     def _staged(self, grid, cycle, hour, ext):
         """The fields the ECMWF ingest job already decoded (ecmwf_stage), if staged. A lead the ingest is
@@ -415,8 +465,9 @@ class Files:
         started = time.monotonic()
         try:
             for attempt in range(ATTEMPTS):
+                self._leave_if_staged(grid, cycle, hour, ext)
                 try:
-                    attempt_started = time.monotonic()
+                    attempt_started, marks = time.monotonic(), []
                     with self.client.session.get(BASE, params={"file": path, "authKey": key}, stream=True,
                                                  timeout=(10, READ_TIMEOUT)) as response:
                         self.client.requests += 1
@@ -435,7 +486,8 @@ class Files:
                                     raise ApihubError("APIHUB file larger than expected")
                                 stream.write(chunk)
                                 check_rate(size, attempt_started, guard=attempt < ATTEMPTS - 1,
-                                           total=None if ext else FILE_BYTES.get(grid))
+                                           total=None if ext else FILE_BYTES.get(grid), marks=marks)
+                                self._leave_if_staged(grid, cycle, hour, ext)
                     note_rate(size, attempt_started)
                     break
                 except requests.RequestException as error:

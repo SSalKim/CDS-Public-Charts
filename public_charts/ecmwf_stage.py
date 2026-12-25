@@ -118,8 +118,9 @@ def state_body(cycle, leads, failed, complete, now=None, progress=None, nhem=Non
     """``progress``: when the ingest last staged a lead of this cycle (None before the first).
     ``nhem``: the staged hemisphere leads (None: an ingest that does not collect them).
     ``isen``: the staged isentropic inputs (None: a cycle without them).
-    ``handovers``: {"count", "at"} of runs that left this cycle to another runner over failed
-    connections since its last staged lead (ecmwf_ingest), or None."""
+    ``handovers``: {"count", "at"} of runs that left this cycle to another runner over failed or
+    trickling connections since its last staged lead (ecmwf_ingest), or None; "level" is there
+    while files come only with more time per request, for the next run."""
     now = now or datetime.now(timezone.utc)
     record = {"cycle": cycle, "leads": sorted(leads), "failed": sorted(failed), "complete": bool(complete),
               "updated": now.isoformat(timespec="seconds")}
@@ -175,6 +176,11 @@ class StageReader:
                 return False
             return self.clock() - progress <= self.stall_seconds
         return True
+
+    def staged(self, kind, cycle, lead):
+        """The ingest lists this file ("asia" or "nhem") as staged."""
+        state = self.state(cycle) or {}
+        return lead in (state.get("nhem" if kind == "nhem" else "leads") or ())
 
     def nhem_pending(self, cycle, lead):
         """The ingest collects this hemisphere lead and has neither staged it nor given it up."""
