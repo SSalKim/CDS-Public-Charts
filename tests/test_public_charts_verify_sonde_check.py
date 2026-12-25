@@ -92,6 +92,7 @@ class JobTest(unittest.TestCase):
             verifier.add_sondes(index, sonde_days("20261202", 1))
             self.assertEqual(len(verifier.sondes(index, ["20261202"])), 2)
             self.assertNotIn("check", index["obs"]["sonde"]["20261202"])
+            verifier.sondes(index, ["20261202"], lambda *_: self.fail("asked twice in a run"))
 
 
 if __name__ == "__main__":

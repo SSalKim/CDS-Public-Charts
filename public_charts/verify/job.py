@@ -117,6 +117,7 @@ class Verifier:
         self.unreachable = False  # no hour of a day came back, so the other KMA calls are skipped (fetch_obs)
         self.no_answer = False    # ... because no request got an HTTP answer; another runner may get through
         self._json_cache = {}
+        self._sonde_faults = {}   # of this run, for days whose verdict is not final yet
         self.past_packs = None   # (model, cycle) -> UpperPack or None, for the check of past soundings (``backfill``)
 
     def expired(self):
@@ -528,7 +529,7 @@ class Verifier:
             own = {key: levels for key, levels in lookup.items() if key[0].strftime("%Y%m%d") == day}
             if not own:
                 continue
-            found = entry.get("faults") if entry.get("check") == sonde_check.REVISION else None
+            found = entry.get("faults") if entry.get("check") == sonde_check.REVISION else self._sonde_faults.get(day)
             if found is None:
                 found, enough = {}, True
                 for when in sorted({when for when, _ in own}):
@@ -542,6 +543,7 @@ class Verifier:
                 for key in [key for key in packs if key[1] < (when - timedelta(hours=24)).strftime("%Y%m%d%H")]:
                     del packs[key]
                 self.emit({"event": "verify_sonde_check", "day": day, "ascents": len(own), "faults": found, "enough": enough})
+                self._sonde_faults[day] = found
                 if enough and entry.get("complete"):
                     entry.update(check=sonde_check.REVISION, faults=found)
             for (when, stn), levels in own.items():
