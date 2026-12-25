@@ -106,14 +106,15 @@ def fetch_sondes(session, auth_key, days, folder, *, emit=None, sleep=time.sleep
 
 
 def fetch_asos(session, auth_key, days, folder, *, emit=None, sleep=time.sleep):
-    """The hourly station observations of the same days, ``ASOS_CHUNK_DAYS`` a call; an incomplete day stops the work."""
+    """The hourly station observations of the same days, ``ASOS_CHUNK_DAYS`` a call; a missing hour stops the work."""
     last = datetime.strptime(days[-1], "%Y%m%d") + timedelta(hours=LAST_LEAD + 12)
     wanted = days_between(days[0], last.strftime("%Y%m%d"))
     for first in range(0, len(wanted), ASOS_CHUNK_DAYS):
         chunk = wanted[first:first + ASOS_CHUNK_DAYS]
         found = obs.asos_days(session, auth_key, chunk[0], chunk[-1], emit=emit, sleep=sleep)
         for day in chunk:
-            if len((found.get(day) or {}).get("hours", {})) < 24:
+            needed = {f"{hour:02}" for hour in range(24) if f"{day}{hour:02}" <= last.strftime("%Y%m%d%H")}
+            if not needed <= set((found.get(day) or {}).get("hours", {})):
                 raise obs.ObsError(f"hours of {day} are missing")
             path = obs_path(folder, day, "asos")
             path.parent.mkdir(parents=True, exist_ok=True)

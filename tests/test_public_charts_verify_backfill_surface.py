@@ -270,6 +270,18 @@ class PlanTest(unittest.TestCase):
             backfill.fetch_asos(None, "k", ["20261118", "20261217"], folder)
             self.assertEqual(len(asked), 6)
             self.assertEqual(len(backfill.load_observations(folder, "asos")), 37)
+        def until(hour):
+            def fetch(session, key, first, last, **kwargs):
+                days = asos_days(first, 7)
+                if "20261225" in days:
+                    days["20261225"]["hours"] = {name: rows for name, rows in days["20261225"]["hours"].items() if int(name) <= hour}
+                return days
+            return fetch
+        with tempfile.TemporaryDirectory() as folder:   # the day that has not ended yet needs its hours to 12 UTC
+            with mock.patch.object(obs, "asos_days", until(12)):
+                backfill.fetch_asos(None, "k", ["20261218"], folder)
+            with mock.patch.object(obs, "asos_days", until(11)), self.assertRaises(obs.ObsError):
+                backfill.fetch_asos(None, "k", ["20261218"], folder)
 
     def test_a_range_of_days_in_one_call(self):
         line = "{} 108 18  2.0   -9   -9.0  -9  1010.0 1020.5 -9 -9.0   3.5  -5.0  50.0   4.0  -9.0  -9.0  -9.0  -9.0   1.2  -9.0   3.0 -9 -9 -"
