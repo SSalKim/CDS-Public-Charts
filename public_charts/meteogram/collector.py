@@ -601,7 +601,7 @@ def http_source_factory(work, storage=None):
             import requests
             from .kim_api import KimApi, KimApiSource
             session = requests.Session()
-            source = KimApiSource(KimApi(session, apihub_aux.small_key()))
+            source = KimApiSource(KimApi(session, apihub_aux.small_keys()))
             source.cleanup = session.close
             return source
         root = Path(work) / f"grib-{model}-{time.monotonic_ns()}"

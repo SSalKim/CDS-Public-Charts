@@ -270,7 +270,7 @@ class UpperSource:
             import requests
             from ..meteogram.kim_api import KimApi
             self._session = requests.Session()
-            self._kim = KimApi(self._session, apihub_aux.small_key())
+            self._kim = KimApi(self._session, apihub_aux.small_keys())
             self._kim_names = {}
             previous = getattr(self, "cleanup", None)
 

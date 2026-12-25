@@ -97,7 +97,7 @@ def main(argv=None):
         private = job.ReadOnlyStorage(private)
     max_dz = float((os.environ.get("VERIFY_MAX_DZ_M") or "").strip() or scores.MAX_DZ_M)
     with requests.Session() as session:
-        verifier = job.Verifier(storage, session=session, auth_key=key, work=args.work, emit=emit, max_dz=max_dz, private=private,
+        verifier = job.Verifier(storage, session=session, auth_key=apihub_aux.small_keys(), work=args.work, emit=emit, max_dz=max_dz, private=private,
                                 deadline=time.monotonic() + args.minutes * 60)
         if args.command == "backfill-score":
             backfill.score(verifier, args.folder, backfill.days_between(args.first, args.last))

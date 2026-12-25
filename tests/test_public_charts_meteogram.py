@@ -1274,6 +1274,49 @@ class KimApiTest(unittest.TestCase):
         with self.assertRaises(kim_api.KimApiError):
             kim_api.KimApi(session, "").get("2026121712", 1, "t2m")
 
+    def test_a_spent_general_account_hands_the_request_to_the_main_key(self):
+        asked, test = [], self
+
+        class Session:
+            def __init__(self, *general):
+                self.general = list(general)            # its answers, then 200
+
+            def get(self, url, params, timeout):
+                asked.append((url.split("/")[2], params["authKey"]))
+                if params["authKey"] == "KEY-1" and self.general:
+                    return test.Response(*self.general.pop(0))
+                return test.Response(200, kim_api_file("t2m", 280.0))
+
+        def refused(message):
+            return 403, json.dumps({"result": {"status": 403, "message": message}}, ensure_ascii=False).encode()
+
+        general, main = ("apihub.kma.go.kr", "KEY-1"), ("apihub-pub.kma.go.kr", "KEY-0")
+        with mock.patch.dict(os.environ, {"KMA_APIHUB_AUTH_KEY": "KEY-0", "KMA_APIHUB_AUTH_KEY_2": "KEY-1",
+                                          "KMA_APIHUB_AUTH_KEY_BACKUP": "KEY-2", "KMA_APIHUB_HOST_2": ""}):
+            factory = collector.http_source_factory("unused")
+            with mock.patch("requests.Session", return_value=mock.Mock()):
+                self.assertEqual(factory("kim").api.keys, ["KEY-1", "KEY-0"])
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                api = kim_api.KimApi(Session(refused("한도 KEY-1")), ["KEY-1", "KEY-0"], sleep=lambda _: None)
+                for lead in (3, 4):
+                    self.assertEqual(float(api.get("2026121712", lead, "t2m")[2][0, 0]), 280.0)
+                self.assertEqual(asked, [general, main, general])       # the next request starts over
+                self.assertEqual(json.loads(out.getvalue()), {"event": "apihub_quota_spent", "message": "한도 ***"})
+                asked.clear()                                           # a server error is no spent limit
+                api = kim_api.KimApi(Session((504, b"")), ["KEY-1", "KEY-0"], sleep=lambda _: None)
+                api.get("2026121712", 3, "t2m")
+                self.assertEqual(asked, [general, general])
+                for answer, text in (((401, b"key"), "KIM API HTTP 401"),
+                                     (refused("일반사용자용 도메인입니다."), "KIM API HTTP 403 일반사용자용 도메인입니다."),
+                                     (refused("활용신청이 필요합니다."), "KIM API HTTP 403 활용신청이 필요합니다.")):
+                    asked.clear()
+                    with self.assertRaises(kim_api.KimApiError) as caught:
+                        kim_api.KimApi(Session(answer), ["KEY-1", "KEY-0"], sleep=lambda _: None).get("2026121712", 3, "t2m")
+                    self.assertEqual((str(caught.exception), asked), (text, [general]))
+            self.assertEqual(out.getvalue().count("apihub_quota_spent"), 1)
+            self.assertNotIn("KEY-", out.getvalue())
+
     def test_retries_a_gateway_timeout(self):
         values = {"t2m": lambda h: 280.0}
         session = self.session(values, 10, flaky={("t2m", 3)})

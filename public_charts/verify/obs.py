@@ -120,13 +120,15 @@ def decode_text(body):
 
 
 def fetch_text(session, url, params, auth_key, *, sleep=time.sleep, emit=None, label="obs"):
-    """GET with the key; returns text or None when the answer is empty. Never logs the URL."""
-    url = apihub_aux.rehost(url, auth_key)
-    if not auth_key:
+    """GET with the key (of several, ``apihub_aux.small_keys``, the next when a daily limit is spent); returns
+    text or None when the answer is empty. Never logs the URL."""
+    keys = apihub_aux.key_list(auth_key)
+    ask = lambda key: session.get(apihub_aux.rehost(url, key), params={**params, "authKey": key}, timeout=(10, 90))
+    if not keys:
         raise ObsError("KMA_APIHUB_AUTH_KEY is not set")
     for attempt in range(ATTEMPTS):
         try:
-            response = session.get(url, params={**params, "authKey": auth_key}, timeout=(10, 90))
+            response = apihub_aux.ask_small(ask, keys, emit)
         except requests.RequestException as error:
             if emit:
                 emit({"event": "verify_obs_request", "kind": label, "error": type(error).__name__})
@@ -138,9 +140,9 @@ def fetch_text(session, url, params, auth_key, *, sleep=time.sleep, emit=None, l
         if emit:
             emit({"event": "verify_obs_request", "kind": label, "status": response.status_code, "bytes": len(body)})
         if response.status_code == 200:
-            return decode_text(body).replace(auth_key, "***")
+            return apihub_aux.hide(decode_text(body), keys)
         if response.status_code not in (429, 500, 502, 503, 504) or attempt == ATTEMPTS - 1:
-            raise ObsError(f"{label} HTTP {response.status_code}")
+            raise ObsError(f"{label} HTTP {response.status_code} {apihub_aux.refusal(response, keys)}".strip())
         sleep(3 * (attempt + 1))
     return None
 

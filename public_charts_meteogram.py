@@ -5,7 +5,7 @@
   python public_charts_meteogram.py dem      [--dry-run --out DIR]
   python public_charts_meteogram.py ecmwf-ingest [--minutes 55]    (needs KMA_APIHUB_AUTH_KEY; stages APIHUB ECMWF files on R2)
   python public_charts_meteogram.py probe-kma-ecmwf                 (needs KMA_APIHUB_AUTH_KEY; prints only)
-  python public_charts_meteogram.py probe-kma-keys                  (whether each apihub-pub key may read the ECMWF files; prints only)
+  python public_charts_meteogram.py probe-kma-keys                  (what each key may read: ECMWF files, KIM, observations; prints only)
   python public_charts_meteogram.py probe-kma-kim                   (needs KMA_APIHUB_AUTH_KEY; prints only)
   python public_charts_meteogram.py probe-weathernext               (needs GCP_SA_KEY, GCP_PROJECT_ID; prints only)
   python public_charts_meteogram.py weathernext [--minutes 50] [--dry-run]    (needs GCP_SA_KEY and both R2 buckets; private bucket only)
@@ -85,11 +85,15 @@ def run_stations(args, storage):
 
 
 def run_key_check():
-    keys = apihub_aux.pub_keys()
-    emit({"event": "apihub_keys", "set": [name for name in apihub_aux.PUB_KEYS if os.environ.get(name)],
-          "different": len(keys)})
+    from public_charts.verify import probe
+    keys, small = apihub_aux.pub_keys(), apihub_aux.small_keys()
+    emit({"event": "apihub_keys", "ecmwf": [name for name in apihub_aux.PUB_KEYS if os.environ.get(name)],
+          "different": len(keys), "small": (["KMA_APIHUB_AUTH_KEY_2"] if apihub_aux.aux_key() else [])
+          + [apihub_aux.PUB_KEYS[0]]})
     with requests.Session() as session:
-        return 0 if keys and ecmwf_probe.check_keys(session, keys, lambda line: print(line, flush=True)) else 1
+        good = [ecmwf_probe.check_keys(session, keys, lambda line: print(line, flush=True)),
+                probe.check_small_keys(session, small, emit)]
+    return 0 if keys and all(good) else 1
 
 
 def run_probe(args, storage):

@@ -1,5 +1,6 @@
 import gzip
 import json
+import os
 import tempfile
 import unittest
 from unittest import mock
@@ -11,7 +12,7 @@ import numpy as np
 from public_charts import r2, r2_keys
 from public_charts import sources as base
 from public_charts.meteogram import collector, stations
-from public_charts.verify import archive, due, job, obs, openmeteo, scores, station_scores, upper
+from public_charts.verify import archive, due, job, obs, openmeteo, probe, scores, station_scores, upper
 
 UTC = timezone.utc
 
@@ -646,6 +647,57 @@ class DueTest(unittest.TestCase):
     def test_the_full_times_are_the_workflow_cron(self):
         text = (Path(__file__).resolve().parents[1] / ".github/workflows/verify.yml").read_text(encoding="utf-8")
         self.assertIn(f"- cron: '{due.MINUTE} {','.join(map(str, due.HOURS))} * * *'", text)
+
+
+class SpentLimitTest(unittest.TestCase):
+    """12-26, user: the surface observations go to the main key when the general account's limit is spent."""
+
+    def session(self, asked, status):
+        def get(url, params, timeout):
+            asked.append((url.split("/")[2], url.rsplit("/", 1)[1], params["authKey"]))
+            code = status(params["authKey"], url)
+            return mock.Mock(status_code=code, content=ASOS_TEXT.encode() if code == 200 else b"limit of KEY-1")
+        return mock.Mock(get=get)
+
+    def test_each_observation_request_goes_to_the_main_key_when_the_limit_is_spent(self):
+        asked, events = [], []
+        with tempfile.TemporaryDirectory() as root, mock.patch.dict(os.environ, {
+                "KMA_APIHUB_AUTH_KEY_2": "KEY-1", "KMA_APIHUB_HOST_2": ""}), mock.patch.object(job, "OBS_RECENT_DAYS", 0):
+            job.Verifier(collector.LocalStorage(root), auth_key=["KEY-1", "KEY-2"], emit=events.append,
+                         session=self.session(asked, lambda key, url: 403 if key == "KEY-1" else 200),
+                         now=datetime(2026, 12, 18, 17, 15, tzinfo=UTC)).run(steps=("obs",))
+        self.assertEqual(asked[:2], [("apihub.kma.go.kr", "kma_sfctm3.php", "KEY-1"),
+                                     ("apihub-pub.kma.go.kr", "kma_sfctm3.php", "KEY-2")])
+        self.assertGreater(len(asked), 2)               # soundings and daily extremes follow
+        self.assertIn({"event": "apihub_quota_spent", "message": "limit of ***"}, events)
+        self.assertEqual([key for _, _, key in asked], ["KEY-1", "KEY-2"] * (len(asked) // 2))
+        self.assertNotIn("KEY-", json.dumps(events))
+
+    def test_both_refused_or_one_key_alone_fails_as_before(self):
+        for keys in ("KEY-1", ["KEY-1", "KEY-2"]):
+            with self.assertRaisesRegex(obs.ObsError, "^asos HTTP 403 limit of [*]{3}$"):
+                obs.fetch_text(self.session([], lambda key, url: 403), obs.ASOS_URL, {}, keys, emit=lambda event: None,
+                               label="asos")
+        for keys in ("", []):
+            with self.assertRaisesRegex(obs.ObsError, "not set"):
+                obs.fetch_text(self.session([], lambda key, url: 200), obs.ASOS_URL, {}, keys)
+
+    def test_key_check_tells_what_each_key_may_read(self):
+        events, asked = [], []
+
+        def status(key, url):
+            if key == "KEY-2" and "nwp_nc_vars" in url:
+                raise base.requests.ConnectTimeout("no answer for KEY-2")
+            return 403 if key == "KEY-1" and "sts_ta" in url else 200
+
+        with mock.patch("time.sleep"):
+            good = probe.check_small_keys(self.session(asked, status), ["KEY-1", "KEY-2"], events.append,
+                                          datetime(2026, 12, 20, 1, tzinfo=UTC))
+        checks = [event for event in events if event["event"] == "apihub_small_key_check"]
+        self.assertFalse(good)
+        self.assertEqual([(check["surface"], check["surface_hour"], check["extremes"], check["kim"]) for check in checks],
+                         [(True, True, False, False), (True, True, False, None)])   # the fake text is no KIM file
+        self.assertNotIn("KEY-", json.dumps(events))
 
 
 class ObsOutageTest(unittest.TestCase):
