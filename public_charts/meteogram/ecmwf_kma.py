@@ -29,7 +29,7 @@ import time
 import numpy as np
 import requests
 
-from .. import sources as base
+from .. import policy, sources as base
 
 BASE = "https://apihub-pub.kma.go.kr/api/typ06/url/nwp_file_down.php"
 SHORT_NAMES = {"2t": "temperature_2m", "2d": "dewpoint_2m", "10u": "wind_u_10m", "10v": "wind_v_10m",
@@ -37,8 +37,7 @@ SHORT_NAMES = {"2t": "temperature_2m", "2d": "dewpoint_2m", "10u": "wind_u_10m",
 # Pressure-level fields kept for radiosonde verification (verify.upper) at its 12-hourly leads:
 # the gb1 file is downloaded whole for the surface anyway, so the upper air costs no extra transfer.
 UPPER_NAMES = {("t", 850): "temperature_850", ("t", 700): "temperature_700", ("r", 700): "relative_humidity_700",
-               ("gh", 500): "geopotential_height_500", ("u", 850): "wind_u_850", ("v", 850): "wind_v_850",
-               ("u", 250): "wind_u_250", ("v", 250): "wind_v_250"}
+               ("gh", 500): "geopotential_height_500", ("u", 850): "wind_u_850", ("v", 850): "wind_v_850"}
 # Pressure-level fields of the meteogram itself (user 12-19), read at every lead from the same file.
 METEOGRAM_UPPER = {("t", 925): "temperature_925", ("u", 925): "wind_u_925", ("v", 925): "wind_v_925",
                    ("t", 850): "temperature_850", ("u", 850): "wind_u_850", ("v", 850): "wind_v_850",
@@ -47,9 +46,13 @@ MAX_BYTES = 160 * 1024 * 1024
 NHEM_MAX_BYTES = 400 * 1024 * 1024   # the 0.25 deg hemisphere file is ~166 MB
 ATTEMPTS = 3
 STATIC_LOOKBACK_CYCLES = 5
-
-
 QUOTA_RESET_HOUR_UTC = 15  # 00:00 KST: the APIHUB daily quota (50 GB) resets (user, 12-19)
+
+
+def upper_names(cycle):
+    """``UPPER_NAMES`` and the top chart's wind of that season (12-26, user)."""
+    top = policy.top_level(cycle)
+    return {**UPPER_NAMES, ("u", top): f"wind_u_{top}", ("v", top): f"wind_v_{top}"}
 
 
 def next_quota_reset(now):
@@ -170,16 +173,16 @@ class KmaEcmwfFiles:
                 self.sleep(1 if isinstance(error, SlowTransfer) else 5 * (attempt + 1))
 
 
-def decode(path, lead, previous=None, *, upper=False, meteogram_upper=False):
-    """{source key: Decoded} for ``SHORT_NAMES`` with ascending axes; with ``upper`` also the
-    ``UPPER_NAMES`` pressure-level fields when the file has them (checked 12-18: gh, t, r, u, v, w on
+def decode(path, lead, previous=None, *, upper=None, meteogram_upper=False):
+    """{source key: Decoded} for ``SHORT_NAMES`` with ascending axes; with ``upper``
+    (``upper_names`` of the cycle) also those pressure-level fields when the file has them (checked 12-18: gh, t, r, u, v, w on
     25 levels, 1-1000 hPa); plus ``temperature_max_2m`` and ``temperature_min_2m`` (metadata
     ``startStep``) when the file has a max/min pair ending at ``lead``. With ``meteogram_upper`` also
     the ``METEOGRAM_UPPER`` fields that are there (the caller checks they are all present)."""
     import eccodes as ec
     from .sources import ECMWF_EXTREME, extreme_pair
     fields, extremes = {}, {}
-    levels = {**(METEOGRAM_UPPER if meteogram_upper else {}), **(UPPER_NAMES if upper else {})}
+    levels = {**(METEOGRAM_UPPER if meteogram_upper else {}), **(upper or {})}
     with open(path, "rb") as stream:
         while True:
             handle = ec.codes_grib_new_from_file(stream)
@@ -217,9 +220,9 @@ def decode(path, lead, previous=None, *, upper=False, meteogram_upper=False):
                 lat, values = lat[::-1], values[::-1]
             fields[key] = base.Decoded(values, np.round(lat, 4), np.round(lon, 4), {})
     missing = set(SHORT_NAMES.values()) - set(fields)
-    if upper and not set(UPPER_NAMES.values()) <= set(fields):
+    if upper and not set(upper.values()) <= set(fields):
         keep = set(METEOGRAM_UPPER.values()) if meteogram_upper else set()
-        for key in set(UPPER_NAMES.values()) - keep:
+        for key in set(upper.values()) - keep:
             fields.pop(key, None)
     if missing:
         raise KmaEcmwfError(f"KMA ECMWF file lacks {sorted(missing)}")
@@ -291,20 +294,22 @@ class KmaEcmwfSource:
             if (cycle, lead) not in self._boxed:
                 from .sources import previous_lead
                 fields = self.stage.fields("mg", cycle, lead) if self.stage is not None else None
+                names = upper_names(cycle)
                 if fields is None:
                     path = self.files.get(cycle, lead)
                     try:
                         fields = decode(path, lead, previous_lead("ecmwf", cycle, lead),
-                                        upper=lead in self.upper_leads, meteogram_upper=self.meteogram_upper)
+                                        upper=names if lead in self.upper_leads else None,
+                                        meteogram_upper=self.meteogram_upper)
                     finally:
                         os.unlink(path)
-                upper_fields = {key: fields[key] for key in UPPER_NAMES.values() if key in fields}
-                for key in set(UPPER_NAMES.values()) - set(METEOGRAM_UPPER.values()):
+                upper_fields = {key: fields[key] for key in names.values() if key in fields}
+                for key in set(names.values()) - set(METEOGRAM_UPPER.values()):
                     fields.pop(key, None)
-                if len(upper_fields) == len(UPPER_NAMES):
+                if len(upper_fields) == len(names):
                     from ..verify.upper import from_kma_ecmwf
                     try:
-                        self.upper[cycle, lead] = from_kma_ecmwf(upper_fields)
+                        self.upper[cycle, lead] = from_kma_ecmwf(upper_fields, cycle)
                     except ValueError:  # a file that does not cover the sonde box: surface only
                         pass
                 # Pick the static grid's rows/columns by value (0.01 deg): the two files' axes differ

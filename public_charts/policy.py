@@ -446,8 +446,13 @@ def isentropic_keys(model, cycle, hour):
     return {key(model, cycle, hour, product, "hkor") for product in isentropic_products(model, cycle)}
 
 
+def top_level(cycle):
+    """Pressure (hPa) of the top chart, and of the top wind that is verified (12-26, user)."""
+    return 300 if int(cycle[4:6]) in (11, 12, 1, 2, 3, 4) else 200
+
+
 def products(cycle):
-    upper = "gph300" if int(cycle[4:6]) in (11, 12, 1, 2, 3, 4) else "gph200"
+    upper = f"gph{top_level(cycle)}"
     return (upper, "gph500", "gph700", "ept850", "ept925", "wnd850", "wnd925")
 
 

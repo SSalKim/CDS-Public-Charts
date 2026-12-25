@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 import numpy as np
 import zstandard
 
-from public_charts import producer, sources, weathernext_cloud as cloud, weathernext_upper as upper
+from public_charts import policy, producer, sources, weathernext_cloud as cloud, weathernext_upper as upper
 from public_charts.meteogram.grid import BOX
 from public_charts.meteogram.sources import UPPER_KEYS
 from public_charts.r2 import R2Client
@@ -37,8 +37,11 @@ class UpperMeanTest(unittest.TestCase):
     def test_means_and_objects(self):
         source = FakeSource()
         totals, size, _ = upper.member_sums("project", ROOT, "2026120700", 12, [0, 2], source=source)
-        self.assertEqual(len(source.names), 2 * (sum(map(len, upper.FIELDS.values())) + 2))
-        self.assertEqual(set(upper.wanted("2026120700", 12)) - set(upper.wanted("2026120700", 18)), {("u_component_of_wind", 250), ("v_component_of_wind", 250)})
+        self.assertEqual(len(source.names), 2 * sum(map(len, upper.FIELDS.values())))
+        self.assertEqual(upper.wanted("2026120700", 12), upper.wanted("2026120700", 18))     # nothing extra for the verification
+        for cycle in ("2026120700", "2026070700"):
+            self.assertEqual(upper.top_level(cycle), policy.top_level(cycle))
+            self.assertIn(("u_component_of_wind", policy.top_level(cycle)), upper.wanted(cycle, 12))
         self.assertIn(ROOT + "geopotential/c/2/1/12/0/0", source.names)     # +12 h is index 1, 1000 hPa index 12
         self.assertGreater(size, 0)
         self.assertAlmostEqual(totals["temperature_850"].mean() / 2, 270.1, places=4)
@@ -72,7 +75,7 @@ class UpperMeanTest(unittest.TestCase):
             self.assertEqual(upper.top_level(cycle), producer.upper_level(cycle))
             wanted = {f"{upper.NAMES[name]}_{level}" for name, level in upper.wanted(cycle, 12)}
             self.assertLessEqual(sources.required_fields(upper_level=upper.top_level(cycle)) - {"pressure_msl"}, wanted)
-            self.assertEqual(len(wanted), 31)       # the same cost all year
+            self.assertEqual(len(wanted), 29)       # the same cost all year
         self.assertEqual(set(upper.FIELDS["specific_humidity"]), set(sources.PW_LEVELS))
 
     def test_theta_e_is_metpys(self):

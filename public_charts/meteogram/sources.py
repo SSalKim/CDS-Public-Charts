@@ -533,7 +533,7 @@ class MeteogramSource:
 
     def verify_upper(self, cycle, lead):
         """Cut the radiosonde verification box from the files just read (shared HTTP cache: only the
-        fields the meteogram does not use, 700 hPa humidity and 250 hPa wind, are new transfers)."""
+        fields the meteogram does not use, 700 hPa humidity and, unless the charts staged it, the top wind, are new transfers)."""
         from ..verify import upper as verify
         try:
             if self.model == "ukmo":
@@ -738,7 +738,7 @@ class MeteogramSource:
         read = lambda token, levels, unit: reader.field(lead, token, levels, unit=unit)[0]
         temperature = read("temperature_on_pressure_levels", (925, 850, 700), "K")
         heights = read("geopotential_height_on_pressure_levels", (500,), "m")
-        wind_levels = (925, 850, 250) if verify else (925, 850)
+        wind_levels = (925, 850, policy.top_level(cycle)) if verify else (925, 850)
         speed = read("wind_speed_on_pressure_levels", wind_levels, "m s-1")
         direction = read("wind_direction_on_pressure_levels", wind_levels, "degrees")
         lat, lon = np.asarray(heights["latitude"]), np.asarray(heights["longitude"])
@@ -766,8 +766,8 @@ class MeteogramSource:
         reference = fields["temperature_700"]
         fields["specific_humidity_700"] = base.Decoded(0.622 * e / (70000.0 - 0.378 * e), reference.latitude,
                                                        reference.longitude, {})
-        lat, lon, values = verify.boxed({key: fields[key] for key in verify.SOURCE_KEYS})
-        return lat, lon, verify.physical(values)
+        lat, lon, values = verify.boxed({key: fields[key] for key in verify.source_keys(cycle)})
+        return lat, lon, verify.physical(values, cycle)
 
     # --- shared --------------------------------------------------------------------------------
     def pgrb2(self, cycle, hour, wanted):

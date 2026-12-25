@@ -1,12 +1,14 @@
 """Upper-air forecast fields for radiosonde verification.
 
-The sonde drifts (often 50-150 km downwind by 250 hPa), so the model is read at each level's
+The sonde drifts (often 50-150 km downwind by 300 hPa), so the model is read at each level's
 reported position, which is known only after the launch. Each 00/12 UTC cycle is therefore cut once,
 soon after it is published (ICON and CMC files leave their servers within a day), to a native-grid
 box around the Korean sonde stations and kept until it is verified.
 
 Pack (gzip): b"CDSVUPR1", uint32 header length, JSON header, then int16 [field][lead][lat][lon].
-Fields: t850, t700, td700 (degC), z500 (gpm), u850, v850, u250, v250 (m/s).
+Fields: t850, t700, td700 (degC), z500 (gpm), u850, v850, u_top, v_top (m/s). The top wind is the top
+chart's: 300 hPa from November to April, 200 hPa otherwise (``policy.top_level`` of the cycle; 12-26, user). Packs cut
+before have 250 hPa wind instead, which is no longer read: their top wind is missing.
 
 Sources: the chart pipeline's providers (byte-range GRIB) for AIFS, GFS, AIGFS and CMC; ICON
 remapped to 0.125 deg over the box only; UKMO from its native NetCDF. ECMWF 00/12 UTC is cut by the
@@ -21,7 +23,7 @@ import struct
 
 import numpy as np
 
-from .. import apihub_aux, sources as base
+from .. import apihub_aux, policy, sources as base
 from ..meteogram.grid import box_slices, quantize, dequantize
 from .scores import MODEL_MAX_LEAD
 
@@ -31,10 +33,10 @@ FORMAT = 1
 BOX = {"south": 31.5, "north": 40.5, "west": 122.5, "east": 134.0}
 ICON_BOUNDS = (31.25, 40.75, 122.25, 134.25)
 FIELDS = (("t850", 0.01), ("t700", 0.01), ("td700", 0.01), ("z500", 1.0),
-          ("u850", 0.01), ("v850", 0.01), ("u250", 0.01), ("v250", 0.01))
+          ("u850", 0.01), ("v850", 0.01), ("u_top", 0.01), ("v_top", 0.01))
 FIELD_NAMES = tuple(name for name, _ in FIELDS)
-SOURCE_KEYS = ("temperature_850", "temperature_700", "specific_humidity_700", "geopotential_500",
-               "wind_u_850", "wind_v_850", "wind_u_250", "wind_v_250")
+COMMON_KEYS = ("temperature_850", "temperature_700", "specific_humidity_700", "geopotential_500",
+               "wind_u_850", "wind_v_850")
 MODELS = ("ecmwf", "aifs", "gfs", "aigfs", "cmc", "icon", "ukmo", "kim")
 MAX_LEAD = MODEL_MAX_LEAD
 # KIM pressure-group variable names: KMA "KIM 표준화 데이터 변수목록" (user 12-18) gives hgt (m), T (K),
@@ -51,6 +53,16 @@ def leads(model):
     return list(range(12, MAX_LEAD[model] + 1, 12))
 
 
+def top_keys(cycle):
+    top = policy.top_level(cycle)
+    return f"wind_u_{top}", f"wind_v_{top}"
+
+
+def source_keys(cycle):
+    """The chart-pipeline keys a pack of ``cycle`` is made of."""
+    return *COMMON_KEYS, *top_keys(cycle)
+
+
 def dewpoint_c(q, pressure_pa):
     q = np.clip(np.asarray(q, dtype=np.float64), 1e-8, None)
     vapour = q * pressure_pa / (0.622 + 0.378 * q)
@@ -58,25 +70,27 @@ def dewpoint_c(q, pressure_pa):
     return 243.5 * gamma / (17.67 - gamma)
 
 
-def physical(fields):
+def physical(fields, cycle):
     """Chart-pipeline keys (K, kg/kg, m2/s2, m/s) -> pack fields."""
+    u_top, v_top = top_keys(cycle)
     return {"t850": fields["temperature_850"] - 273.15, "t700": fields["temperature_700"] - 273.15,
             "td700": dewpoint_c(fields["specific_humidity_700"], 70000.0),
             "z500": fields["geopotential_500"] / G,
             "u850": fields["wind_u_850"], "v850": fields["wind_v_850"],
-            "u250": fields["wind_u_250"], "v250": fields["wind_v_250"]}
+            "u_top": fields[u_top], "v_top": fields[v_top]}
 
 
-def from_kma_ecmwf(fields):
+def from_kma_ecmwf(fields, cycle):
     """KMA APIHUB e010 pressure-level fields (t K, r %, gh gpm, u/v m/s) -> (lat, lon, pack fields)."""
     lat, lon, values = boxed(fields)
+    u_top, v_top = top_keys(cycle)
     t700 = values["temperature_700"] - 273.15
     rh = np.clip(values["relative_humidity_700"], 0.1, 100.0)
     gamma = np.log(rh / 100.0) + 17.67 * t700 / (t700 + 243.5)
     return lat, lon, {"t850": values["temperature_850"] - 273.15, "t700": t700,
                       "td700": 243.5 * gamma / (17.67 - gamma), "z500": values["geopotential_height_500"],
                       "u850": values["wind_u_850"], "v850": values["wind_v_850"],
-                      "u250": values["wind_u_250"], "v250": values["wind_v_250"]}
+                      "u_top": values[u_top], "v_top": values[v_top]}
 
 
 def merge_pack(blob, model, cycle, collected, meta=None):
@@ -133,11 +147,14 @@ class UpperPack:
             raise ValueError("Not an upper-air pack")
         length = struct.unpack("<I", raw[8:12])[0]
         header = json.loads(raw[12:12 + length])
-        if header.get("format") != FORMAT or [f["name"] for f in header["fields"]] != list(FIELD_NAMES):
+        names = [f["name"] for f in header["fields"]]
+        if header.get("format") != FORMAT or names not in (list(FIELD_NAMES), [*FIELD_NAMES[:-2], "u250", "v250"]):
             raise ValueError("Unsupported upper-air pack")
         shape = (len(FIELDS), len(header["leads"]), len(header["lat"]), len(header["lon"]))
         ints = np.frombuffer(raw, dtype="<i2", offset=12 + length).reshape(shape)
         data = np.stack([dequantize(ints[f], scale) for f, (_, scale) in enumerate(FIELDS)])
+        if names[-1] == "v250":
+            data[-2:] = np.nan
         meta = {key: value for key, value in header.items()
                 if key not in {"format", "model", "cycle", "lat", "lon", "leads", "fields"}}
         return cls(header["model"], header["cycle"], header["lat"], header["lon"], header["leads"], data, meta)
@@ -215,9 +232,9 @@ class UpperSource:
         else:
             if self.model != "icon":
                 self.client.context = {"model": self.model, "cycle": cycle, "hour": lead, "source_kind": "verify"}
-            fields = self.provider.fetch(cycle, lead, set(SOURCE_KEYS))
-        lat, lon, values = boxed({key: fields[key] for key in SOURCE_KEYS})
-        return lat, lon, physical(values)
+            fields = self.provider.fetch(cycle, lead, set(source_keys(cycle)))
+        lat, lon, values = boxed({key: fields[key] for key in source_keys(cycle)})
+        return lat, lon, physical(values, cycle)
 
     def ukmo(self, cycle, lead):
         from ..ukmo import NativeReader
@@ -228,8 +245,9 @@ class UpperSource:
         heights = read("geopotential_height_on_pressure_levels", (500,), "m")
         temperature = read("temperature_on_pressure_levels", (850, 700), "K")
         humidity = read("relative_humidity_on_pressure_levels", (700,), "1")
-        speed = read("wind_speed_on_pressure_levels", (850, 250), "m s-1")
-        direction = read("wind_direction_on_pressure_levels", (850, 250), "degrees")
+        winds = 850, policy.top_level(cycle)
+        speed = read("wind_speed_on_pressure_levels", winds, "m s-1")
+        direction = read("wind_direction_on_pressure_levels", winds, "degrees")
         lat, lon = heights["latitude"], heights["longitude"]
         decoded = lambda values: base.Decoded(np.asarray(values, dtype=np.float64), lat, lon, {})
         t700 = temperature["value_700"]
@@ -239,7 +257,7 @@ class UpperSource:
         q = 0.622 * e / (70000.0 - 0.378 * e)
         fields = {"temperature_850": decoded(temperature["value_850"]), "temperature_700": decoded(t700),
                   "specific_humidity_700": decoded(q), "geopotential_500": decoded(heights["value_500"] * G)}
-        for level in (850, 250):
+        for level in winds:
             rad = np.deg2rad(direction[f"value_{level}"])
             fields[f"wind_u_{level}"] = decoded(-speed[f"value_{level}"] * np.sin(rad))
             fields[f"wind_v_{level}"] = decoded(-speed[f"value_{level}"] * np.cos(rad))
@@ -288,14 +306,15 @@ class UpperSource:
         t = self.kim_field(cycle, lead, "t", (850, 700))
         rh = self.kim_field(cycle, lead, "rh", (700,))[700]
         gh = self.kim_field(cycle, lead, "gh", (500,))[500]
-        u = self.kim_field(cycle, lead, "u", (850, 250))
-        v = self.kim_field(cycle, lead, "v", (850, 250))
+        top = policy.top_level(cycle)
+        u = self.kim_field(cycle, lead, "u", (850, top))
+        v = self.kim_field(cycle, lead, "v", (850, top))
         return kim_pack({"t850": t[850], "t700": t[700], "rh700": rh, "gh500": gh, "u850": u[850], "v850": v[850],
-                         "u250": u[250], "v250": v[250]})
+                         "u_top": u[top], "v_top": v[top]})
 
 
 def kim_pack(fields):
-    """{t850, t700, rh700, gh500, u850, v850, u250, v250: Decoded} from the KIM pressure group -> (lat, lon, pack fields).
+    """{t850, t700, rh700, gh500, u850, v850, u_top, v_top: Decoded} from the KIM pressure group -> (lat, lon, pack fields).
     Shared with the meteogram collector, which cuts the same calls at the verification leads (12-21)."""
     fields = dict(fields)
     fields["z500"] = fields.pop("gh500")
@@ -307,7 +326,7 @@ def kim_pack(fields):
     z500 = values["z500"] / G if np.nanmean(values["z500"]) > 20000 else values["z500"]
     return lat, lon, {"t850": kelvin(values["t850"]), "t700": t700, "td700": 243.5 * gamma / (17.67 - gamma),
                       "z500": z500, "u850": values["u850"], "v850": values["v850"],
-                      "u250": values["u250"], "v250": values["v250"]}
+                      "u_top": values["u_top"], "v_top": values["v_top"]}
 
 
 def read_levels(body, name, levels):

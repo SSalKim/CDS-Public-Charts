@@ -116,6 +116,10 @@ VERIFY_STATIONS_WITH = Kind("verify/stations-{model}.json", model=MODEL)   # the
 VERIFY_OBS = Kind("verify/obs/{kind}/{day}.json.gz", kind=Field(r"asos|sonde|tastat"), day=DAY)
 VERIFY_FORECAST = Kind("verify/forecast/{day}.json.gz", day=DAY)
 VERIFY_DAILY = Kind("verify/daily/{day}.json.gz", day=DAY)
+# One station's scores for the verification page, and the daily parts they are built from: "rank" (Day 1-7 sums) is
+# kept, "lead" (sums per lead) only for the days of the lead-time curves.
+VERIFY_STATION = Kind("verify/station/{station}.json", station=Field(r"\d{5}"))
+VERIFY_STATION_DAILY = Kind("verify/station-daily/{part}/{day}.json.gz", part=Field(r"rank|lead"), day=DAY)
 VERIFY_UPPER = Kind("verify/upper/{model}/{cycle}.{rev}.bin.gz", model=MODEL, cycle=CYCLE, rev=REV)
 
 # Decoded source fields one job hands to the next (deleted after a day or two).

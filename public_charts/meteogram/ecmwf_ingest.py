@@ -292,7 +292,8 @@ class Ingest:
             # The charts first (user 12-21: the charts matter more than the Meteogram).
             chart = self.stage_chart(path, cycle, lead) if stage.chart_lead(lead) else None
             previous = mg.previous_lead("ecmwf", cycle, lead)
-            fields = ecmwf_kma.decode(path, lead, previous, upper=lead in self.upper_leads, meteogram_upper=True)
+            fields = ecmwf_kma.decode(path, lead, previous, meteogram_upper=True,
+                                      upper=ecmwf_kma.upper_names(cycle) if lead in self.upper_leads else None)
             blob = stage.pack(stage.crop(fields), cycle, lead)
             self.storage.put(stage.lead_key("mg", cycle, lead), blob, cache_control=stage.IMMUTABLE,
                              content_type="application/octet-stream", max_bytes=stage.MAX_BYTES)

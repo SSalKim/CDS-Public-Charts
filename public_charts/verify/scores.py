@@ -10,11 +10,14 @@ Rules (plan 12-17, user decisions 12-17/12-18; items marked * were proposed and 
   (the east coast and Jeju) out of the common sample; the largest difference of any model is 524 m.
 - * 00/12 UTC cycles only, 6-hourly (surface) and 12-hourly (upper air) leads to each model's
   last lead (at most 240 h); ranking pools Day 1-7 (6-168 h).
-- Upper air: the model is bilinearly interpolated at the sonde's reported position at each level.
+- Upper air: the model is bilinearly interpolated at the sonde's reported position at each level. 700 hPa moisture
+  is the specific humidity (12-26, user; before, the dewpoint depression, whose error is largest in dry air).
 - Gross check: an observation more than 15 K (temperature) away from the median of all models is dropped
   for every model.
 
-Sums per (cycle hour, model, variable, lead): [n, sum e, sum e^2, sum |e|] (vector winds: e = |dV|).
+Sums per (cycle hour, model, variable, lead): [n, sum e, sum e^2, sum |e|]. Winds are verified as vectors (12-26, user:
+one wind per level instead of speed and vector): e^2 and |e| are of the vector difference, the sum of e is that of the
+speed error, so RMSE says how wrong the wind is and BIAS whether it is too strong or too weak.
 Precipitation contingency per threshold: [hits, false alarms, misses, correct negatives].
 
 Models are compared on the same cases only (12-22, user): a case (cycle, lead, station, variable)
@@ -26,11 +29,15 @@ every case of every model; ``paired_sums`` and ``paired_contingency`` hold the c
 A guest (``GUESTS``, 12-22: WeatherNext 3) has only some of the days and variables, so it never decides what
 the others are compared on: their sums are the same with and without it. ``guests`` in the daily record holds,
 per guest, the common cases that it has too, for every model, so the page can compare all of them on those.
+
+Single stations (12-26, user: rankings per station): ``Sums.stations`` holds the same common cases of each station of
+the page's list, so a station's scores follow every rule above and the stations add up to the total.
 """
 from datetime import datetime, timedelta, timezone
 import math
 import statistics
 
+from .. import policy
 from . import openmeteo
 
 LAPSE_RATE = 0.0065
@@ -43,23 +50,23 @@ GUESTS = (openmeteo.MODEL,)
 SURFACE_LEADS = tuple(range(6, MAX_LEAD + 1, 6))
 UPPER_LEADS = tuple(range(12, MAX_LEAD + 1, 12))
 THRESHOLDS = (0.1, 1.0, 5.0, 10.0)
+STATION_THRESHOLDS = (1.0,)  # the one the page shows
 CYCLES = ("00", "12")
-SURFACE_VARS = ("t2m", "t2m_raw", "td2m", "mslp", "ws10", "wind10", "precip6", "precip24")
-UPPER_VARS = ("t850", "z500", "dd700", "wind850", "ws250")
+SURFACE_VARS = ("t2m", "t2m_raw", "td2m", "wind10", "mslp", "precip6")
+UPPER_VARS = ("z500", "q700", "t850", "wind850", "wind_top")
+TREND_VAR, TREND_LEADS = "z500", ("72", "120", "168")  # the page's month-by-month chart (12-26, user)
 VARIABLES = {
-    "t2m": {"name": "2 m 기온(고도 보정)", "unit": "°C", "group": "surface"},
-    "t2m_raw": {"name": "2 m 기온(보정 전)", "unit": "°C", "group": "surface"},
-    "td2m": {"name": "2 m 이슬점", "unit": "°C", "group": "surface"},
+    "t2m": {"name": "2m 기온(고도 보정)", "unit": "°C", "group": "surface"},
+    "t2m_raw": {"name": "2m 기온(보정 전)", "unit": "°C", "group": "surface"},
+    "td2m": {"name": "2m 이슬점", "unit": "°C", "group": "surface"},
     "mslp": {"name": "해면기압", "unit": "hPa", "group": "surface"},
-    "ws10": {"name": "10 m 풍속", "unit": "m/s", "group": "surface"},
-    "wind10": {"name": "10 m 바람 벡터 오차", "unit": "m/s", "group": "surface", "vector": True},
-    "precip6": {"name": "6시간 강수", "unit": "mm", "group": "surface", "precip": 6},
-    "precip24": {"name": "24시간 강수", "unit": "mm", "group": "surface", "precip": 24},
-    "t850": {"name": "850 hPa 기온", "unit": "°C", "group": "upper"},
-    "z500": {"name": "500 hPa 고도", "unit": "gpm", "group": "upper"},
-    "dd700": {"name": "700 hPa 습수(T−Td)", "unit": "°C", "group": "upper"},
-    "wind850": {"name": "850 hPa 바람 벡터 오차", "unit": "m/s", "group": "upper", "vector": True},
-    "ws250": {"name": "250 hPa 풍속", "unit": "m/s", "group": "upper"},
+    "wind10": {"name": "10m 바람", "unit": "m/s", "group": "surface", "vector": True},
+    "precip6": {"name": "6시간 누적강수량", "unit": "mm", "group": "surface", "precip": 6},
+    "t850": {"name": "850hPa 기온", "unit": "°C", "group": "upper"},
+    "z500": {"name": "500hPa 고도", "unit": "gpm", "group": "upper"},
+    "q700": {"name": "700hPa 비습", "unit": "g/kg", "group": "upper"},
+    "wind850": {"name": "850hPa 바람", "unit": "m/s", "group": "upper", "vector": True},
+    "wind_top": {"name": "200/300hPa 바람", "unit": "m/s", "group": "upper", "vector": True},
 }
 
 
@@ -74,38 +81,41 @@ def expected_models(lead, models=tuple(MODEL_MAX_LEAD)):
 
 class Sums:
     """Sums of every case, in ``paired`` of the cases all ``models`` share (None: no pairing), and in
-    ``guests`` of those that a guest has too."""
+    ``guests`` of those that a guest has too. ``stations``: {station id: Sums} with only ``paired`` and ``guests``."""
 
-    def __init__(self, models=tuple(MODEL_MAX_LEAD)):
+    def __init__(self, models=tuple(MODEL_MAX_LEAD), stations=(), thresholds=THRESHOLDS):
         self.sums, self.table = {}, {}
-        self.models = models
-        self.paired = None if models is None else Sums(None)
-        self.guests = {} if models is None else {guest: Sums(None) for guest in GUESTS}
+        self.models, self.thresholds = models, thresholds
+        self.paired = None if models is None else Sums(None, thresholds=thresholds)
+        self.guests = {} if models is None else {guest: Sums(None, thresholds=thresholds) for guest in GUESTS}
+        self.stations = {station: Sums(models, thresholds=STATION_THRESHOLDS) for station in stations}
 
-    def case(self, hour, var, lead, errors, pairs=None):
-        """One station and time: ``errors`` {model: error}, for precipitation also ``pairs`` {model:
+    def case(self, hour, var, lead, errors, pairs=None, station=None):
+        """One station and time: ``errors`` {model: error} (winds: (speed error, |dV|)), for precipitation also ``pairs`` {model:
         (forecast, observed)}."""
         regular = [model for model in errors if model not in GUESTS]
         targets = [(self, errors)]
         if self.paired is not None and regular and expected_models(lead, self.models) <= errors.keys():
-            targets.append((self.paired, regular))
-            targets += [(self.guests[guest], [*regular, guest]) for guest in GUESTS if guest in errors]
+            for common in (self, self.stations.get(station)):
+                if common is not None:
+                    targets.append((common.paired, regular))
+                    targets += [(common.guests[guest], [*regular, guest]) for guest in GUESTS if guest in errors]
         for target, models in targets:
             for model in models:
-                error = errors[model]
-                target.add(hour, model, var, lead, error)
+                target.add(hour, model, var, lead, errors[model])
                 if pairs:
                     target.contingency(hour, model, var, lead, *pairs[model])
 
     def add(self, hour, model, var, lead, error):
         cell = self.sums.setdefault(hour, {}).setdefault(model, {}).setdefault(var, {}).setdefault(str(lead), [0, 0.0, 0.0, 0.0])
+        signed, size = error if isinstance(error, tuple) else (error, abs(error))
         cell[0] += 1
-        cell[1] += error
-        cell[2] += error * error
-        cell[3] += abs(error)
+        cell[1] += signed
+        cell[2] += size * size
+        cell[3] += size
 
     def contingency(self, hour, model, var, lead, forecast, observed):
-        for threshold in THRESHOLDS:
+        for threshold in self.thresholds:
             key = f"{var}_{threshold:g}"
             cell = self.table.setdefault(hour, {}).setdefault(model, {}).setdefault(key, {}).setdefault(str(lead), [0, 0, 0, 0])
             f, o = forecast >= threshold, observed >= threshold
@@ -119,13 +129,22 @@ class Sums:
         return walk(self.sums)
 
 
+def humidity(dewpoint_c, pressure_hpa):
+    """Specific humidity (g/kg), Bolton: the same constants as ``upper.dewpoint_c``, which made the packs' dewpoint."""
+    vapour = 6.112 * math.exp(17.67 * dewpoint_c / (dewpoint_c + 243.5))
+    return 622.0 * vapour / (pressure_hpa - 0.378 * vapour)
+
+
 def _median(values):
     values = [value for value in values if value is not None]
     return statistics.median(values) if values else None
 
 
-def _speed(u, v):
-    return None if u is None or v is None else math.hypot(u, v)
+def wind_error(u, v, u_obs, v_obs):
+    """(speed error, size of the vector difference), or None if a component is missing."""
+    if None in (u, v, u_obs, v_obs):
+        return None
+    return math.hypot(u, v) - math.hypot(u_obs, v_obs), math.hypot(u - u_obs, v - v_obs)
 
 
 def _obs_uv(row):
@@ -219,21 +238,16 @@ def surface_scores(sums, packs, stations, asos, *, max_dz=MAX_DZ_M, now=None):
                     if mslp is not None and row.get("ps") is not None:
                         note(model, "mslp", mslp - row["ps"])
                     u, v = _value(series, "u10", k), _value(series, "v10", k)
-                    speed = _speed(u, v)
-                    if speed is not None and row.get("ws") is not None:
-                        note(model, "ws10", speed - row["ws"])
-                        if uo is not None:
-                            note(model, "wind10", math.hypot(u - uo, v - vo))
-                    for var, hours in (("precip6", 6), ("precip24", 24)):
-                        if lead % hours:
-                            continue
-                        forecast = _window_sum(series, pack["leads"], lead, hours)
-                        observed = _obs_window(asos, stn, valid, hours)
-                        if forecast is not None and observed is not None:
-                            note(model, var, forecast - observed)
-                            pairs.setdefault(var, {})[model] = forecast, observed
+                    wind = wind_error(u, v, uo, vo)
+                    if wind is not None:
+                        note(model, "wind10", wind)
+                    forecast = _window_sum(series, pack["leads"], lead, 6)
+                    observed = _obs_window(asos, stn, valid, 6)
+                    if forecast is not None and observed is not None:
+                        note(model, "precip6", forecast - observed)
+                        pairs.setdefault("precip6", {})[model] = forecast, observed
                 for var, by_model in errors.items():
-                    sums.case(hour, var, lead, by_model, pairs.get(var))
+                    sums.case(hour, var, lead, by_model, pairs.get(var), station_id)
 
 
 def upper_scores(sums, packs, sondes, positions, now=None):
@@ -246,6 +260,7 @@ def upper_scores(sums, packs, sondes, positions, now=None):
     for (model, cycle), pack in packs.items():
         hour = cycle[8:]
         start = parse_cycle(cycle)
+        top = policy.top_level(cycle)
         for lead in UPPER_LEADS:
             if lead not in pack.leads:
                 continue
@@ -264,7 +279,7 @@ def upper_scores(sums, packs, sondes, positions, now=None):
                             return None
                         lat, lon = home
                     return pack.at(name, lead, lat, lon)
-                obs850, obs700, obs500, obs250 = (levels.get(str(p)) or {} for p in (850, 700, 500, 250))
+                obs850, obs700, obs500 = (levels.get(str(p)) or {} for p in (850, 700, 500))
                 t850 = at(850, "t850")
                 if t850 is not None and obs850.get("t") is not None:
                     note(model, "t850", t850 - obs850["t"])
@@ -272,14 +287,13 @@ def upper_scores(sums, packs, sondes, positions, now=None):
                 if z500 is not None and obs500.get("z") is not None:
                     note(model, "z500", z500 - obs500["z"])
                 t700, td700 = at(700, "t700"), at(700, "td700")
-                if None not in (t700, td700, obs700.get("t"), obs700.get("td")):
-                    note(model, "dd700", (t700 - min(td700, t700)) - (obs700["t"] - obs700["td"]))
-                u850, v850 = at(850, "u850"), at(850, "v850")
-                if None not in (u850, v850, obs850.get("u"), obs850.get("v")):
-                    note(model, "wind850", math.hypot(u850 - obs850["u"], v850 - obs850["v"]))
-                u250, v250 = at(250, "u250"), at(250, "v250")
-                if None not in (u250, v250, obs250.get("u"), obs250.get("v")):
-                    note(model, "ws250", math.hypot(u250, v250) - math.hypot(obs250["u"], obs250["v"]))
+                if None not in (t700, td700, obs700.get("td")):
+                    note(model, "q700", humidity(min(td700, t700), 700.0) - humidity(obs700["td"], 700.0))
+                for var, level, u, v in (("wind850", 850, "u850", "v850"), ("wind_top", top, "u_top", "v_top")):
+                    found = levels.get(str(level)) or {}
+                    wind = wind_error(at(level, u), at(level, v), found.get("u"), found.get("v"))
+                    if wind is not None:
+                        note(model, var, wind)
     for (hour, var, lead, _), errors in cases.items():
         sums.case(hour, var, lead, errors)
 
@@ -295,6 +309,7 @@ def daily_record(day, sums, models, *, generated_at):
 
 # --- summary ---------------------------------------------------------------------------------
 RANK_LEADS = (6, 168)  # Day 1-7: every model reaches +168 h
+MIN_STATION_SHARE = 0.8  # of the cases a single station needs to be ranked on a day
 
 
 def pool(record, var, leads=RANK_LEADS, cycles=None, table=False):
@@ -317,31 +332,39 @@ def pool(record, var, leads=RANK_LEADS, cycles=None, table=False):
             for model, cell in result.items()}
 
 
-def complete_cycles(record, model, var):
-    """Cycles in which ``model`` has every Day 1-7 lead of ``var`` (upper air: 12-hourly)."""
+def rank_leads(var):
+    """The Day 1-7 leads of ``var`` (upper air: 12-hourly)."""
     leads = UPPER_LEADS if VARIABLES[var]["group"] == "upper" else SURFACE_LEADS
-    if var == "precip24":
-        leads = tuple(lead for lead in SURFACE_LEADS if lead % 24 == 0)
-    wanted = {str(lead) for lead in leads if lead <= RANK_LEADS[1]}
+    return [lead for lead in leads if lead <= RANK_LEADS[1]]
+
+
+def complete_cycles(record, model, var):
+    """Cycles in which ``model`` has every Day 1-7 lead of ``var``."""
+    wanted = {str(lead) for lead in rank_leads(var)}
     sums = record.get("paired_sums") or {}
     return [hour for hour in CYCLES if wanted <= set(((sums.get(hour) or {}).get(model) or {}).get(var, {}))]
 
 
-def summarize_day(record, models_by_group):
+def summarize_day(record, models_by_group, whole=None):
     """Day 1-7 pooled sums per variable over the cycles every ranked model completed; ``ranked``
-    lists the variables whose every model has those cycles (otherwise the day is not ranked)."""
+    lists the variables whose every model has those cycles (otherwise the day is not ranked).
+
+    ``whole``: the record of all stations when ``record`` is one station's. The cycles are then the ones ranked
+    there, and the station is ranked with ``MIN_STATION_SHARE`` of their cases: one missing observation must not
+    cost it the day, and every model has the same cases anyway."""
     out = {"date": record["date"], "sums": {}, "contingency": {}, "ranked": []}
     for var, info in VARIABLES.items():
         models = models_by_group[info["group"]]
         common = None
         for model in models:
-            done = set(complete_cycles(record, model, var))
+            done = set(complete_cycles(whole or record, model, var))
             common = done if common is None else common & done
         cycles = sorted(common or [])
         pooled = pool(record, var, cycles=cycles or None)
         if pooled:
             out["sums"][var] = pooled
-        if cycles and all(model in pooled for model in models):
+        if cycles and all(model in pooled for model in models) and (
+                whole is None or pooled[models[0]][0] >= MIN_STATION_SHARE * len(cycles) * len(rank_leads(var))):
             out["ranked"].append(var)
         if info.get("precip"):
             for threshold in THRESHOLDS:
@@ -369,3 +392,48 @@ def lead_sums(records, *, table=False):
             for lead, cell in leads.items():
                 leads[lead] = [round(value, 4) if isinstance(value, float) else value for value in cell]
     return result
+
+
+def month_sums(records):
+    """{month of the init date: {model: {lead: sums}}} of ``TREND_VAR``: how the models change over the years."""
+    months = {}
+    for record in records:
+        months.setdefault(record["date"][:6], []).append(record)
+    result = {}
+    for month, found in months.items():
+        sums = lead_sums(found).get(TREND_VAR)
+        if sums:
+            result[month] = {model: {lead: cells[lead] for lead in TREND_LEADS if lead in cells} for model, cells in sums.items()}
+    return result
+
+
+# --- single stations -------------------------------------------------------------------------
+def _by_lead(source):
+    """A record's {hour: {model: {var: {lead: sums}}}} with both cycles added, in the same nesting (for ``lead_sums``)."""
+    out = {}
+    for var, models in lead_sums([{"paired_sums": source}]).items():
+        for model, leads in models.items():
+            out.setdefault(model, {})[var] = leads
+    return {"all": out} if out else {}
+
+
+def station_parts(record, sums, models):
+    """({station: rank part}, {station: lead part}) of one init date. ``record``: the daily record of all stations,
+    ``models``: the surface models. A rank part is a ``summarize_day`` of the station, a lead part a record that
+    ``lead_sums`` reads; both hold the guests' own ones in ``guests``."""
+    ranks, leads = {}, {}
+    for station, own in sums.stations.items():
+        if not own.paired.sums:
+            continue
+        single = daily_record(record["date"], own, models, generated_at=None)
+        def rank(part, whole, names):
+            found = summarize_day(part, {"surface": names, "upper": []}, whole)
+            return {name: found[name] for name in ("sums", "contingency", "ranked")}
+        def lead(part):
+            return {name: _by_lead(part[name]) for name in ("paired_sums", "paired_contingency")}
+        ranks[station], leads[station] = rank(single, record, models), lead(single)
+        for guest, part in single.get("guests", {}).items():
+            whole = record["guests"][guest]
+            ranks[station].setdefault("guests", {})[guest] = rank(part, whole, [*models, guest])
+            leads[station].setdefault("guests", {})[guest] = lead(part)
+    return ranks, leads

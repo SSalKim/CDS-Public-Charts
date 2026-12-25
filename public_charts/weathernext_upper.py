@@ -38,7 +38,6 @@ FIELDS = {"geopotential": (1000, 925, 850, 700, 500, 300), "temperature": (925, 
 GUIDANCE_FIELDS = {"geopotential": (500,), "temperature": (925, 850, 700),
                    "u_component_of_wind": (925, 850), "v_component_of_wind": (925, 850)}
 GUIDANCE_AREA = (32, 39.5, 123.5, 133)          # south, north, west, east: around meteogram.grid.BOX
-SONDE_FIELDS = {"u_component_of_wind": (250,), "v_component_of_wind": (250,)}    # verification only, every 12 h
 NAMES = {"geopotential": "geopotential", "temperature": "temperature", "u_component_of_wind": "wind_u",
          "v_component_of_wind": "wind_v", "specific_humidity": "specific_humidity"}
 THETA_LEVELS = (925, 850, 700)
@@ -69,7 +68,8 @@ def theta_e(pressure_hpa, temperature, humidity):
 
 
 def top_level(cycle):
-    """producer.upper_level, which needs the chart stack."""
+    """policy.top_level, a module the job in the cloud does not have. The verification reads the same level (12-26, user:
+    no extra 250 hPa wind)."""
     return 200 if 5 <= int(cycle[4:6]) <= 10 else 300
 
 
@@ -84,7 +84,7 @@ def wanted(cycle, lead):
         return [(name, level) for name, levels in GUIDANCE_FIELDS.items() for level in levels]
     top = top_level(cycle)
     return [(name, top if level == 300 and name != "specific_humidity" else level) for name, levels in FIELDS.items()
-            for level in (*levels, *(SONDE_FIELDS.get(name, ()) if lead % 12 == 0 else ()))]
+            for level in levels]
 
 
 class Source:

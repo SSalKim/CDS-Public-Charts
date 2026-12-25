@@ -39,6 +39,10 @@ class StageTest(unittest.TestCase):
         self.assertTrue(grib_stage.wanted("temperature_850"))
         self.assertTrue(grib_stage.wanted("pressure_msl"))
         self.assertFalse(grib_stage.wanted("temperature_300"))
+        self.assertTrue(grib_stage.wanted("wind_u_300") and grib_stage.wanted("wind_v_200"))   # the verified top wind
+        self.assertFalse(grib_stage.wanted("wind_u_250"))
+        self.assertTrue(grib_stage.icon_wanted("U", 300))
+        self.assertFalse(grib_stage.icon_wanted("T", 300))
         self.assertFalse(grib_stage.wanted("precipitation_type"))
 
     def test_record_upload_merge_and_lookup(self):
