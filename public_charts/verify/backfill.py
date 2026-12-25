@@ -300,15 +300,17 @@ def score(verifier, folder, days):
     """Score ``days`` with the packs of ``folder`` and write the summary (``whole_cycles``).
 
     A day the daily job is still scoring gets its packs in R2 instead, where that job reads them until the day is
-    final. A final day with surface scores is left alone: its station packs have expired."""
+    final. Any other day keeps the surface scores it has."""
     sondes = load_sondes(folder)
 
     def load(index):
         verifier.add_sondes(index, sondes)
+        verifier.past_packs = lambda model, cycle: (
+            upper.UpperPack.decode(path.read_bytes()) if (path := pack_path(folder, model, cycle)).exists() else None)
         for day in days:
             paths = whole_cycles(verifier, day, upper.MODELS, lambda model, cycle: pack_path(folder, model, cycle))
             done = index["daily"].get(day)
-            if not paths or (done and done.get("final") and verifier.has_surface(day)):
+            if not paths:
                 verifier.emit({"event": "backfill_day_left_out", "day": day})
                 continue
             if done and not done.get("final"):

@@ -308,9 +308,11 @@ def daily_record(day, sums, models, *, generated_at):
 
 
 def with_group(record, other, group):
-    """``record`` with the scores of ``group`` taken from ``other``, a record of the same day without the other group's."""
+    """``record`` with the scores of ``group`` taken from ``other``, a record of the same day, instead of its own."""
     def joined(own, found):
-        result = {hour: {model: dict(cells) for model, cells in models.items()} for hour, models in (own or {}).items()}
+        result = {hour: {model: {name: value for name, value in cells.items()
+                                 if (VARIABLES.get(name) or {"group": "surface"})["group"] != group}
+                         for model, cells in models.items()} for hour, models in (own or {}).items()}
         for hour, models in (found or {}).items():
             for model, cells in models.items():
                 for name, value in cells.items():
