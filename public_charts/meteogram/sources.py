@@ -467,6 +467,10 @@ class MeteogramSource:
         lat, lon, boxed = _box(fields)
         return lat, lon, boxed["terrain_height"], boxed["land_mask"], source
 
+    def previous(self, cycle, lead):
+        """The lead at which the precipitation of ``lead`` starts, None at the first one."""
+        return previous_lead(self.model, cycle, lead)
+
     def lead(self, cycle, lead):
         wait_for_charts(self.model, cycle, lead)
         if self.model == "ukmo":
@@ -480,7 +484,7 @@ class MeteogramSource:
         else:
             fields = self.provider.fetch(cycle, lead, set(SURFACE))
         reference = _check_grid(fields)
-        previous = previous_lead(self.model, cycle, lead)
+        previous = self.previous(cycle, lead)
         if previous is None:
             rain = np.zeros_like(reference.values, dtype=np.float64)
             rain_reference = reference
@@ -692,7 +696,7 @@ class MeteogramSource:
         fields["wind_u_10m"] = base.Decoded(-speed.values * np.sin(direction), lat, lon, {})
         fields["wind_v_10m"] = base.Decoded(-speed.values * np.cos(direction), lat, lon, {})
         rain = np.zeros_like(speed.values, dtype=np.float64)
-        previous = previous_lead("ukmo", cycle, lead)
+        previous = self.previous(cycle, lead)
         if previous is not None:
             for hour in ukmo_rain_hours(lead, previous):
                 duration = native_interval(hour)

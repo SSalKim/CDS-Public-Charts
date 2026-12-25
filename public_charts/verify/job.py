@@ -185,23 +185,25 @@ class Verifier:
         self.emit({"event": "verify_failed", **record})
 
     # --- guests ------------------------------------------------------------------------------
-    def adopt_guests(self, index):
+    def adopt_guests(self, index, cycles=None):
         """Note the runs meteogram/weathernext.py stored from Google's own bucket since (12-23, user). They replace
-        an Open-Meteo pack of the same run; the days they belong to are scored again anyway."""
+        an Open-Meteo pack of the same run; the days they belong to are scored again anyway. ``cycles``: other
+        ones than the days the job scores (``backfill``)."""
         if self.private is None:
             return
         known = index.setdefault("guests", {}).setdefault(openmeteo.MODEL, {})
         today = self.now.replace(hour=0, minute=0, second=0, microsecond=0)
-        for back in range(SCORE_DAYS + 1):
-            for hour in openmeteo.CYCLES:
-                cycle = (today - timedelta(days=back)).strftime("%Y%m%d") + hour
-                if (known.get(cycle) or {}).get("source") == GUEST_SOURCE or self.now < datetime.strptime(
-                        cycle, "%Y%m%d%H").replace(tzinfo=timezone.utc) + GUEST_FIRST:
-                    continue
-                pack = get_gz(self.private, guest_key(openmeteo.MODEL, cycle))
-                if pack and pack.get("source") == GUEST_SOURCE:
-                    known[cycle] = {"stations": len(pack["stations"]), "source": GUEST_SOURCE,
-                                    "fetched_at": self.now.isoformat(timespec="seconds")}
+        if cycles is None:
+            cycles = [(today - timedelta(days=back)).strftime("%Y%m%d") + hour
+                      for back in range(SCORE_DAYS + 1) for hour in openmeteo.CYCLES]
+        for cycle in cycles:
+            if (known.get(cycle) or {}).get("source") == GUEST_SOURCE or self.now < datetime.strptime(
+                    cycle, "%Y%m%d%H").replace(tzinfo=timezone.utc) + GUEST_FIRST:
+                continue
+            pack = get_gz(self.private, guest_key(openmeteo.MODEL, cycle))
+            if pack and pack.get("source") == GUEST_SOURCE:
+                known[cycle] = {"stations": len(pack["stations"]), "source": GUEST_SOURCE,
+                                "fetched_at": self.now.isoformat(timespec="seconds")}
 
     def fetch_guests(self, index):
         """WeatherNext 3's newest 00/12 UTC run from Open-Meteo, once, unless Google's own bucket gave it earlier
@@ -412,15 +414,19 @@ class Verifier:
                 self.summary["obs_days"].append({"kind": kind, "day": day, "hours": count})
 
     def add_sondes(self, index, days):
-        """Store past radiosonde days ({day: value}, ``backfill``); a day stored with the same levels is kept."""
+        self.add_observations(index, "sonde", days)
+
+    def add_observations(self, index, kind, days):
+        """Store past days of observations ({day: value}, ``backfill``); a complete day of the same revision is kept."""
+        rev = {"asos": obs.ASOS_REV, "sonde": obs.SONDE_REV}[kind]
         for day, value in days.items():
-            record = index["obs"].setdefault("sonde", {}).get(day)
-            if record and record.get("rev") == obs.SONDE_REV:
+            record = index["obs"].setdefault(kind, {}).get(day)
+            if record and record.get("rev") == rev and (kind == "sonde" or record.get("complete")):
                 continue
-            put_gz(self.storage, day_key("sonde", day), value)
-            index["obs"]["sonde"][day] = {"key": day_key("sonde", day), "hours": len(value["hours"]), "complete": True,
-                                          "fetched_at": self.now.isoformat(timespec="seconds"), "rev": obs.SONDE_REV}
-            self._json_cache.pop(day_key("sonde", day), None)
+            put_gz(self.storage, day_key(kind, day), value)
+            index["obs"][kind][day] = {"key": day_key(kind, day), "hours": len(value["hours"]), "complete": True,
+                                       "fetched_at": self.now.isoformat(timespec="seconds"), "rev": rev}
+            self._json_cache.pop(day_key(kind, day), None)
 
     def add_upper(self, index, model, cycle, blob):
         """Store a past upper-air pack (``backfill``) unless this job has one of the cycle."""
@@ -534,8 +540,10 @@ class Verifier:
             # Final once the last 240 h lead and its obs are in and the packs are about to expire.
             self.score_day(index, day, final=back >= SCORE_DAYS)
 
-    def score_day(self, index, day, *, final, uppers=None):
-        """Score one init date from the stored packs. ``uppers``: upper-air packs to use instead (``backfill``)."""
+    def score_day(self, index, day, *, final, uppers=None, packs=None, lacking=None):
+        """Score one init date from the stored packs. ``uppers``: upper-air packs to use instead (``backfill``).
+        ``packs``: station packs to use instead; the day then keeps the upper-air scores it has.
+        ``lacking``: {variable: leads} no archive holds, which the day is ranked without."""
         stations = self.stations()
         positions = {station["stn"]: (station["lat"], station["lon"]) for station in stations.values()}
         listed = [name for name, station in stations.items() if station.get("panel") is not False]
@@ -543,11 +551,15 @@ class Verifier:
         done = index["daily"].get(day)
         obs_days = [(start + timedelta(days=n)).strftime("%Y%m%d") for n in range(0, SCORE_DAYS)]
         try:
-            packs = self.station_packs(day)
-            uppers = self.upper_packs(index, day) if uppers is None else uppers
-            if not packs and not uppers:
-                return
-            self.archive(index, day, packs, stations)
+            before = get_gz(self.storage, daily_key(day)) if packs is not None and done else None
+            if packs is not None:
+                uppers = {}
+            else:
+                packs = self.station_packs(day)
+                uppers = self.upper_packs(index, day) if uppers is None else uppers
+                if not packs and not uppers:
+                    return
+                self.archive(index, day, packs, stations)
             sums = scores.Sums(stations=listed)
             guests = self.guest_packs(index, day) if packs else {}
             scores.surface_scores(sums, {**packs, **guests}, stations,
@@ -559,6 +571,12 @@ class Verifier:
             return
         models = sorted({model for model, _ in packs} | {model for model, _ in uppers})
         record = scores.daily_record(day, sums, models, generated_at=self.now.isoformat(timespec="seconds"))
+        if lacking:
+            for part in (record, *record.get("guests", {}).values()):
+                part["lacking"] = lacking
+        if before:
+            record = scores.with_group(record, before, "upper")
+            models = record["models"]
         digest = hashlib.sha256(obs.dumps({**record, "generated_at": None}).encode()).hexdigest()[:12]
         if done and done.get("digest") == digest and done.get("station_days"):
             done["final"] = final

@@ -307,6 +307,25 @@ def daily_record(day, sums, models, *, generated_at):
     return {**record, "guests": guests} if guests else record
 
 
+def with_group(record, other, group):
+    """``record`` with the scores of ``group`` taken from ``other``, a record of the same day without the other group's."""
+    def joined(own, found):
+        result = {hour: {model: dict(cells) for model, cells in models.items()} for hour, models in (own or {}).items()}
+        for hour, models in (found or {}).items():
+            for model, cells in models.items():
+                for name, value in cells.items():
+                    if (VARIABLES.get(name) or {"group": "surface"})["group"] == group:   # precip6_0.1 is a table's name
+                        result.setdefault(hour, {}).setdefault(model, {})[name] = value
+        return result
+    parts = ("sums", "contingency", "paired_sums", "paired_contingency")
+    result = {**record, "models": sorted({*record["models"], *other.get("models", [])}),
+              **{part: joined(record.get(part), other.get(part)) for part in parts}}
+    guests = {name: {**((record.get("guests") or {}).get(name) or {"date": record["date"]}), **{part: joined(*(((source.get("guests") or {}).get(name) or {}).get(part)
+                                                              for source in (record, other))) for part in parts[2:]}}
+              for name in sorted({*(record.get("guests") or {}), *(other.get("guests") or {})})}
+    return {**result, "guests": guests} if guests else result
+
+
 # --- summary ---------------------------------------------------------------------------------
 RANK_LEADS = (6, 168)  # Day 1-7: every model reaches +168 h
 MIN_STATION_SHARE = 0.8  # of the cases a single station needs to be ranked on a day
@@ -339,8 +358,8 @@ def rank_leads(var):
 
 
 def complete_cycles(record, model, var):
-    """Cycles in which ``model`` has every Day 1-7 lead of ``var``."""
-    wanted = {str(lead) for lead in rank_leads(var)}
+    """Cycles in which ``model`` has every Day 1-7 lead of ``var`` but the record's ``lacking`` ones."""
+    wanted = {str(lead) for lead in rank_leads(var) if lead not in (record.get("lacking") or {}).get(var, ())}
     sums = record.get("paired_sums") or {}
     return [hour for hour in CYCLES if wanted <= set(((sums.get(hour) or {}).get(model) or {}).get(var, {}))]
 

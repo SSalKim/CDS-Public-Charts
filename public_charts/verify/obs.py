@@ -253,6 +253,20 @@ def asos_period(session, auth_key, day, *, emit=None, sleep=time.sleep):
             "source": "kma_sfctm3"}
 
 
+def asos_days(session, auth_key, first, last, *, emit=None, sleep=time.sleep):
+    """{day: record} of the UTC days ``first``..``last`` in one kma_sfctm3 call (12-26, user: do not ask day by day)."""
+    start, end = (datetime.strptime(day, "%Y%m%d").replace(tzinfo=timezone.utc) for day in (first, last))
+    params = {"tm1": kst_tm(start), "tm2": kst_tm(end + timedelta(hours=23)), "stn": "", "help": "0"}
+    text = fetch_text(session, ASOS_PERIOD_URL, params, auth_key, sleep=sleep, emit=emit, label="asos_period")
+    days = {}
+    for (when, stn), row in sorted(parse_asos(text or "").items()):
+        if start <= when < end + timedelta(days=1):
+            days.setdefault(when.strftime("%Y%m%d"), {}).setdefault(f"{when.hour:02}", {})[str(stn)] = [
+                row[name] for name in ASOS_FIELDS]
+    return {day: {"format": 1, "date": day, "columns": list(ASOS_FIELDS), "hours": hours, "failed_hours": [],
+                  "source": "kma_sfctm3"} for day, hours in days.items()}
+
+
 def asos_day(session, auth_key, day, *, emit=None, sleep=time.sleep):
     """One UTC day of hourly ASOS obs: {"format", "date", "columns", "hours": {"HH": {stn: [...]}}}.
     One period call (``asos_period``) first; hour by hour (kma_sfctm2) only when that fails.

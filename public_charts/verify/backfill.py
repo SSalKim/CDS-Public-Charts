@@ -34,6 +34,7 @@ OPEN_METEO_BATCH = 100      # locations of a request; the free limit is 600 a mi
 OPEN_METEO_PAUSE_S = 12
 ATTRIBUTION = "Weather data by Open-Meteo.com (CC BY 4.0)"
 ATTEMPTS = 4
+ASOS_CHUNK_DAYS = 7
 
 
 class BudgetSpent(RuntimeError):
@@ -68,12 +69,27 @@ def cycles_of(days, part=1, parts=1):
     return [day + hour for day in days[::-1][part - 1::parts] for hour in scores.CYCLES[::-1]]
 
 
-def obs_path(folder, day):
-    return Path(folder) / "sonde" / f"{day}.json"
+def obs_path(folder, day, kind="sonde"):
+    return Path(folder) / kind / f"{day}.json"
 
 
 def pack_path(folder, model, cycle):
     return Path(folder) / "packs" / model / f"{cycle}.bin.gz"
+
+
+# How many jobs share a model's days. Open-Meteo allows 5,000 locations an hour to one address: ICON's surface asks for
+# 338 a run, AIGFS's counts as about 120 because of its many variables.
+PARTS = {"upper": {"kim": 1, "ecmwf": 1, "cmc": 1, "aifs": 1, "gfs": 1, "icon": 1, "aigfs": 1, "ukmo": 3},
+         "surface": {"kim": 1, "weathernext": 1, "cmc": 1, "icon": 5, "ecmwf": 1, "aifs": 1, "gfs": 1, "aigfs": 2, "ukmo": 3}}
+
+
+def plan(group, only=()):
+    """The matrix of the workflow's cut job, the slowest first; ``only``: these models."""
+    unknown = set(only) - set(PARTS[group])
+    if unknown:
+        raise ValueError(f"No {group} archive for {sorted(unknown)}")
+    return [{"model": model, "part": f"{part}/{parts}"} for model, parts in PARTS[group].items()
+            if not only or model in only for part in range(1, parts + 1)]
 
 
 # --- observations ----------------------------------------------------------------------------
@@ -89,8 +105,31 @@ def fetch_sondes(session, auth_key, days, folder, *, emit=None, sleep=time.sleep
         path.write_text(obs.dumps(value), encoding="utf-8")
 
 
+def fetch_asos(session, auth_key, days, folder, *, emit=None, sleep=time.sleep):
+    """The hourly station observations of the same days, ``ASOS_CHUNK_DAYS`` a call; an incomplete day stops the work."""
+    last = datetime.strptime(days[-1], "%Y%m%d") + timedelta(hours=LAST_LEAD + 12)
+    wanted = days_between(days[0], last.strftime("%Y%m%d"))
+    for first in range(0, len(wanted), ASOS_CHUNK_DAYS):
+        chunk = wanted[first:first + ASOS_CHUNK_DAYS]
+        found = obs.asos_days(session, auth_key, chunk[0], chunk[-1], emit=emit, sleep=sleep)
+        for day in chunk:
+            if len((found.get(day) or {}).get("hours", {})) < 24:
+                raise obs.ObsError(f"hours of {day} are missing")
+            path = obs_path(folder, day, "asos")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(obs.dumps(found[day]), encoding="utf-8")
+
+
+def load_observations(folder, kind):
+    return {path.stem: json.loads(path.read_text(encoding="utf-8")) for path in sorted((Path(folder) / kind).glob("*.json"))}
+
+
 def load_sondes(folder):
-    return {path.stem: json.loads(path.read_text(encoding="utf-8")) for path in sorted((Path(folder) / "sonde").glob("*.json"))}
+    return load_observations(folder, "sonde")
+
+
+def load_stations(folder):
+    return json.loads((Path(folder) / "stations.json").read_text(encoding="utf-8"))["stations"]
 
 
 # --- Open-Meteo ------------------------------------------------------------------------------
@@ -144,9 +183,9 @@ def level_fields(level, hourly, k):
     return {"t850": values[0], "u850": wind[0], "v850": wind[1]} if level == 850 else {"u_top": wind[0], "v_top": wind[1]}
 
 
-def open_meteo_answers(session, model, cycle, places, sleep):
+def open_meteo_answers(session, model, cycle, places, sleep, names=None):
     """{(lat, lon): hourly} of one run, times as unix seconds."""
-    names = [name for level in (850, 700, 500, policy.top_level(cycle)) for name in variables(level, cycle)]
+    names = names or [name for level in (850, 700, 500, policy.top_level(cycle)) for name in variables(level, cycle)]
     result = {}
     for first in range(0, len(places), OPEN_METEO_BATCH):
         batch = places[first:first + OPEN_METEO_BATCH]

@@ -1,8 +1,8 @@
 """Model verification jobs (plan 12-17): upper-air packs, KMA observations, score sums, summary.
 
   python public_charts_verify.py run [--steps upper,obs,score,summary] [--models ...] [--dry-run --out DIR]
-  python public_charts_verify.py backfill-obs|backfill-cut|backfill-score --first DAY --last DAY --folder DIR
-                                                      (past upper-air scores, public_charts/verify/backfill.py)
+  python public_charts_verify.py backfill-plan|backfill-obs|backfill-cut|backfill-score --group upper|surface
+         --first DAY --last DAY --folder DIR          (past scores, public_charts/verify/backfill.py and backfill_surface.py)
   python public_charts_verify.py probe-kma-obs        (needs KMA_APIHUB_AUTH_KEY; prints only)
   python public_charts_verify.py probe-kma-kim-upper  (KIM box API pressure group names and levels; prints only)
 
@@ -20,7 +20,7 @@ import requests
 
 from public_charts import apihub_aux, r2
 from public_charts.meteogram import collector
-from public_charts.verify import backfill, job, probe, scores, upper
+from public_charts.verify import backfill, backfill_surface, job, probe, scores, upper
 
 
 def emit(event):
@@ -38,34 +38,67 @@ def private_storage(env=None):
     return collector.R2Storage(r2.state_client_from_env(env))
 
 
+def cut_guest(cycles, args):
+    """WeatherNext 3's packs of past runs, straight into the private bucket (nothing of them in an artifact)."""
+    from public_charts import gcs, sources as chart_sources
+    from public_charts.meteogram import weathernext
+    from public_charts.meteogram.sources import MeteogramSource
+    text, private = (os.environ.get("GCP_SA_KEY") or "").strip(), private_storage()
+    if not text or private is None:
+        raise SystemExit("GCP_SA_KEY and the private bucket are needed")
+    info = gcs.key_info(text)
+    bucket = gcs.Bucket(gcs.session(info, weathernext.WORKERS), weathernext.BUCKET, None, gcs.scrubber(info, ""))
+    static = MeteogramSource("ecmwf", chart_sources.HttpCache(os.path.join(args.work, "static")), "0p1").static
+    return backfill_surface.cut_guest(bucket, private, cycles, args.folder, static, dry_run=args.dry_run, emit=emit)
+
+
+def run_backfill_step(args):
+    surface = args.group == "surface"
+    only = [model for model in (part.strip() for part in args.only.split(",")) if model]
+    if args.command == "backfill-plan":
+        print(json.dumps({"include": backfill.plan(args.group, only)}))
+        return 0
+    days = backfill.days_between(args.first, args.last)
+    with requests.Session() as session:
+        if args.command == "backfill-obs":
+            if surface:
+                stations = collector.R2Storage(r2.client_from_env()).get(collector.STATIONS_KEY)
+                os.makedirs(args.folder, exist_ok=True)
+                with open(os.path.join(args.folder, "stations.json"), "wb") as output:
+                    output.write(stations)
+            fetch = backfill.fetch_asos if surface else backfill.fetch_sondes
+            fetch(session, apihub_aux.small_keys(), days, args.folder, emit=emit)
+            return 0
+        part, parts = (int(value) for value in args.part.split("/"))
+        cycles = backfill.cycles_of(days, part, parts)
+        cut, failed = (backfill_surface if surface else backfill).cut, 0
+        for model in only:
+            failed += cut_guest(cycles, args) if model == backfill_surface.weathernext.MODEL else len(cycles) - len(cut(
+                model, cycles, args.folder, work=args.work, session=session, kim_calls=args.kim_calls, emit=emit))
+    return 1 if failed else 0
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("command", choices=("run", "probe-kma-obs", "probe-kma-obs-v2", "probe-kma-kim-upper",
-                                            "backfill-obs", "backfill-cut", "backfill-score"))
+                                            "backfill-plan", "backfill-obs", "backfill-cut", "backfill-score"))
     parser.add_argument("--steps", default="guests,upper,obs,score,summary")
     parser.add_argument("--models", default=",".join(upper.MODELS), help="upper-air models to cut")
     parser.add_argument("--minutes", type=float, default=25.0)
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--out", default="verify-out")
     parser.add_argument("--work", default=os.environ.get("RUNNER_TEMP", "/tmp") + "/verify-work")
+    parser.add_argument("--group", choices=("upper", "surface"), default="upper", help="backfill: which scores")
+    parser.add_argument("--only", default="", help="backfill-plan and backfill-cut: these models, comma separated")
     parser.add_argument("--first", help="backfill: first init day, YYYYMMDD")
     parser.add_argument("--last", help="backfill: last init day, YYYYMMDD")
     parser.add_argument("--folder", default="verify-backfill", help="backfill: soundings and packs between its steps")
     parser.add_argument("--part", default="1/1", help="backfill-cut: n/m, every m-th day from the n-th")
     parser.add_argument("--kim-calls", type=int, default=0, help="backfill-cut: KMA calls KIM may use, answered or not")
     args = parser.parse_args(argv)
+    if args.command in ("backfill-plan", "backfill-obs", "backfill-cut"):
+        return run_backfill_step(args)
     key = apihub_aux.small_key()
-    if args.command in ("backfill-obs", "backfill-cut"):
-        days = backfill.days_between(args.first, args.last)
-        with requests.Session() as session:
-            if args.command == "backfill-obs":
-                backfill.fetch_sondes(session, key, days, args.folder, emit=emit)
-                return 0
-            part, parts = (int(value) for value in args.part.split("/"))
-            cycles = backfill.cycles_of(days, part, parts)
-            written = {model: backfill.cut(model, cycles, args.folder, work=args.work, session=session,
-                                           kim_calls=args.kim_calls, emit=emit) for model in args.models.split(",")}
-        return 0 if all(len(found) == len(cycles) for found in written.values()) else 1
     if args.command.startswith("probe-"):
         if not key:
             raise SystemExit("KMA_APIHUB_AUTH_KEY is not set")
@@ -100,7 +133,7 @@ def main(argv=None):
         verifier = job.Verifier(storage, session=session, auth_key=apihub_aux.small_keys(), work=args.work, emit=emit, max_dz=max_dz, private=private,
                                 deadline=time.monotonic() + args.minutes * 60)
         if args.command == "backfill-score":
-            backfill.score(verifier, args.folder, backfill.days_between(args.first, args.last))
+            (backfill_surface if args.group == "surface" else backfill).score(verifier, args.folder, backfill.days_between(args.first, args.last))
         else:
             verifier.run(steps, upper_models=models)
     if verifier.unreachable:
