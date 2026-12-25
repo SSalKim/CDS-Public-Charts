@@ -273,8 +273,24 @@ class PlanTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:   # the day that has not ended yet needs its hours to 12 UTC
             with mock.patch.object(obs, "asos_days", until(12)):
                 backfill.fetch_asos(None, "k", ["20261218"], folder)
-            with mock.patch.object(obs, "asos_days", until(11)), self.assertRaises(obs.ObsError):
-                backfill.fetch_asos(None, "k", ["20261218"], folder)
+            with mock.patch.object(obs, "asos_days", until(11)), tempfile.TemporaryDirectory() as other, self.assertRaises(obs.ObsError):
+                backfill.fetch_asos(None, "k", ["20261218"], other)
+
+    def test_a_silent_server_is_asked_again_and_days_at_hand_are_not_asked_for(self):
+        waits, answers = [], [obs.NoAnswer("x"), obs.NoAnswer("x")]
+        def fetch(session, key, first, last, **kwargs):
+            if answers:
+                raise answers.pop()
+            return asos_days(first, 7)
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(obs, "asos_days", side_effect=fetch) as asked:
+            backfill.fetch_asos(None, "k", ["20261118"], folder, sleep=waits.append)
+            self.assertEqual((waits, asked.call_count), ([45, 45], 4))
+            backfill.fetch_asos(None, "k", ["20261118"], folder)
+            self.assertEqual(asked.call_count, 4)
+            with mock.patch.object(obs, "sonde_day", side_effect=lambda s, k, day, **_: {"hours": {"00": {}}, "date": day}) as sonde:
+                backfill.fetch_sondes(None, "k", ["20261118"], folder)
+                backfill.fetch_sondes(None, "k", ["20261118"], folder)
+            self.assertEqual(sonde.call_count, 8)
 
     def test_a_range_of_days_in_one_call(self):
         line = "{} 108 18  2.0   -9   -9.0  -9  1010.0 1020.5 -9 -9.0   3.5  -5.0  50.0   4.0  -9.0  -9.0  -9.0  -9.0   1.2  -9.0   3.0 -9 -9 -"

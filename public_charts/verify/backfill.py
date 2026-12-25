@@ -29,6 +29,7 @@ from . import obs, om_archive, scores, upper
 LAST_LEAD = scores.RANK_LEADS[1]
 LEADS = [lead for lead in scores.UPPER_LEADS if lead <= LAST_LEAD]
 ATTEMPTS = 4
+PATIENCE = 8
 ASOS_CHUNK_DAYS = 7
 
 
@@ -87,11 +88,25 @@ def plan(group, only=()):
 
 
 # --- observations ----------------------------------------------------------------------------
+def patiently(fetch, sleep):
+    """``fetch()``, tried for some minutes more when the server does not answer: from GitHub that happens in spells."""
+    for attempt in range(PATIENCE):
+        try:
+            return fetch()
+        except obs.NoAnswer:
+            if attempt == PATIENCE - 1:
+                raise
+            sleep(45)
+
+
 def fetch_sondes(session, auth_key, days, folder, *, emit=None, sleep=time.sleep):
-    """The sonde days that the forecasts of ``days`` end on; a day without any ascent stops the work."""
+    """The sonde days that the forecasts of ``days`` end on; a day without any ascent stops the work. Days already
+    in ``folder`` (from an earlier run) stay. One day a call: it is 5 MB, and three pass ``obs.MAX_BYTES``."""
     last = datetime.strptime(days[-1], "%Y%m%d") + timedelta(hours=LAST_LEAD + 12)
     for day in days_between(days[0], last.strftime("%Y%m%d")):
-        value = obs.sonde_day(session, auth_key, day, emit=emit, sleep=sleep)
+        if obs_path(folder, day).exists():
+            continue
+        value = patiently(lambda: obs.sonde_day(session, auth_key, day, emit=emit, sleep=sleep), sleep)
         if not value["hours"]:
             raise obs.ObsError(f"no radiosonde on {day}")
         path = obs_path(folder, day)
@@ -100,12 +115,15 @@ def fetch_sondes(session, auth_key, days, folder, *, emit=None, sleep=time.sleep
 
 
 def fetch_asos(session, auth_key, days, folder, *, emit=None, sleep=time.sleep):
-    """The hourly station observations of the same days, ``ASOS_CHUNK_DAYS`` a call; a missing hour stops the work."""
+    """The hourly station observations of the same days, ``ASOS_CHUNK_DAYS`` a call; a missing hour stops the work. Days
+    already in ``folder`` stay."""
     last = datetime.strptime(days[-1], "%Y%m%d") + timedelta(hours=LAST_LEAD + 12)
     wanted = days_between(days[0], last.strftime("%Y%m%d"))
     for first in range(0, len(wanted), ASOS_CHUNK_DAYS):
         chunk = wanted[first:first + ASOS_CHUNK_DAYS]
-        found = obs.asos_days(session, auth_key, chunk[0], chunk[-1], emit=emit, sleep=sleep)
+        if all(obs_path(folder, day, "asos").exists() for day in chunk):
+            continue
+        found = patiently(lambda: obs.asos_days(session, auth_key, chunk[0], chunk[-1], emit=emit, sleep=sleep), sleep)
         for day in chunk:
             needed = {f"{hour:02}" for hour in range(24) if f"{day}{hour:02}" <= last.strftime("%Y%m%d%H")}
             if not needed <= set((found.get(day) or {}).get("hours", {})):

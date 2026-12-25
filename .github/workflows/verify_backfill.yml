@@ -28,7 +28,7 @@ on:
         type: string
         default: ''
       packs_run:
-        description: Number of an earlier run of the same days and scores whose packs the other models take
+        description: Number of an earlier run of the same days and scores whose observations and other packs are taken
         type: string
         default: ''
       dry_run:
@@ -52,6 +52,9 @@ jobs:
   obs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    permissions:
+      contents: read
+      actions: read  # observations of another run
     outputs:
       plan: ${{ steps.plan.outputs.plan }}
     steps:
@@ -71,6 +74,14 @@ jobs:
         env:
           ONLY: ${{ inputs.only }}
         run: echo "plan=$(python public_charts_verify.py backfill-plan --group "$GROUP" --only "$ONLY")" >> "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@v4
+        if: ${{ inputs.packs_run != '' }}
+        with:
+          pattern: "{backfill-obs-${{ inputs.group }},${{ inputs.group == 'upper' && 'backfill-sonde' || 'none' }}}"
+          path: verify-backfill
+          merge-multiple: true
+          run-id: ${{ inputs.packs_run }}
+          github-token: ${{ github.token }}
       - name: Observations
         env:
           PUBLIC_CHARTS_R2_ACCOUNT_ID: ${{ inputs.group == 'surface' && secrets.PUBLIC_CHARTS_R2_ACCOUNT_ID || '' }}
