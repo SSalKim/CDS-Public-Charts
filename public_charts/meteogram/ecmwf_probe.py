@@ -30,7 +30,7 @@ def head(session, key, tmfc, lead, emit, ext=False, label=None):
                                stream=True, headers={"Range": "bytes=0-1023"})
     except Exception as error:
         emit(json.dumps({"event": "kma_ecmwf_head", "tmfc": tmfc, "lead": lead, "error": type(error).__name__}))
-        return False
+        return None
     with response:
         chunk = next(response.iter_content(1024), b"")
     ok = chunk[:4] == b"GRIB"
@@ -46,15 +46,24 @@ def head(session, key, tmfc, lead, emit, ext=False, label=None):
     return ok
 
 
-def check_keys(session, keys, emit, now=None):
-    """Whether each key may read the ECMWF files: the first bytes of +0h of a cycle that is long out."""
+KEY_CHECK_TRIES = 6
+
+
+def check_keys(session, keys, emit, now=None, sleep=time.sleep):
+    """Whether each key may read the ECMWF files: the first bytes of +0h of a cycle that is long out. The hub
+    often takes no connection for a while, which says nothing about the key: ``ok`` is then null."""
     now = now or datetime.now(timezone.utc)
     cycle = now - timedelta(hours=14)
     tmfc = cycle.replace(hour=cycle.hour // 12 * 12).strftime("%Y%m%d%H")
     good = 0
     for number, key in enumerate(keys, 1):
-        ok = head(session, key, tmfc, 0, emit)
-        good += ok
+        for attempt in range(KEY_CHECK_TRIES):
+            if attempt:
+                sleep(5)
+            ok = head(session, key, tmfc, 0, emit)
+            if ok is not None:
+                break
+        good += bool(ok)
         emit(json.dumps({"event": "apihub_key_check", "key": number, "of": len(keys), "ok": ok}))
     return good == len(keys)
 

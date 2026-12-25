@@ -814,6 +814,16 @@ class IngestTest(unittest.TestCase):
         self.assertEqual([(line["key"], line["ok"]) for line in checks], [(1, True), (2, False)])
         self.assertNotIn("-KEY", "".join(lines))
         self.assertTrue(ecmwf_probe.check_keys(mock.Mock(get=get), ["MAIN-KEY"], lines.append, now))
+        lines.clear()                   # no connection is no verdict on the key: asked again, then null
+        answers = [base.requests.ConnectTimeout("no answer for MAIN-KEY")] * 2 + [Response(200)]
+        self.assertTrue(ecmwf_probe.check_keys(mock.Mock(get=mock.Mock(side_effect=answers)), ["MAIN-KEY"],
+                                               lines.append, now, sleep=lambda s: None))
+        silent = mock.Mock(side_effect=base.requests.ConnectTimeout("no answer for MAIN-KEY"))
+        self.assertFalse(ecmwf_probe.check_keys(mock.Mock(get=silent), ["MAIN-KEY"], lines.append, now,
+                                                sleep=lambda s: None))
+        self.assertEqual(silent.call_count, ecmwf_probe.KEY_CHECK_TRIES)
+        self.assertIsNone(json.loads(lines[-1])["ok"])
+        self.assertNotIn("-KEY", "".join(lines))
 
     def test_cleanup_removes_old_cycles_only(self):
         now = datetime(2026, 12, 15, 6, 0, tzinfo=timezone.utc)
