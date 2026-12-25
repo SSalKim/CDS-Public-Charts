@@ -12,7 +12,7 @@ have ourselves AIGFS is the same data, and ICON's nearest native cell gives the 
 0.02 K, 0.11 m/s and 0.3 gpm (12-26). AIGFS on the graphcastgfs bucket is another run and is not used.
 
 KIM costs one KMA call per variable and level, 8 a lead. ``CountedSession`` ends the work at the given number of
-calls, answered or not (12-26, user: at most 5,000 in total, the account is shared).
+calls, answered or not (12-26, user: this backfill in one go, 30 days are 6,720 calls). The workflow gives this step the main account's key only.
 """
 from datetime import datetime, timedelta, timezone
 import json

@@ -98,6 +98,12 @@ class BudgetTest(unittest.TestCase):
                                           source_factory=Source), [])
         session.get.assert_not_called()
 
+    def test_kim_uses_the_main_account_in_the_workflow(self):
+        text = (Path(__file__).parents[1] / ".github/workflows/verify_backfill.yml").read_text(encoding="utf-8")
+        cut = text[text.index("- name: Cut the packs"):text.index("backfill-cut")]
+        self.assertIn("secrets.KMA_APIHUB_AUTH_KEY }}", cut)
+        self.assertNotIn("KMA_APIHUB_AUTH_KEY_2", cut)
+
     def test_parts_cover_every_cycle_once(self):
         days = backfill.days_between("20261128", "20261217")
         self.assertEqual(len(days), 20)

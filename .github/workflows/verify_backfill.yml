@@ -100,8 +100,9 @@ jobs:
         run: echo "part=${PART%/*}" >> "$GITHUB_OUTPUT"
       - name: Cut the packs
         env:
+          # The main account (apihub-pub) only: the auxiliary one, which the daily KIM collection uses, is
+          # shared and near its daily number of calls (12-26, user).
           KMA_APIHUB_AUTH_KEY: ${{ secrets.KMA_APIHUB_AUTH_KEY }}
-          KMA_APIHUB_AUTH_KEY_2: ${{ secrets.KMA_APIHUB_AUTH_KEY_2 }}
           MODEL: ${{ matrix.model }}
           PART: ${{ matrix.part }}
           KIM_CALLS: ${{ inputs.kim_calls }}
