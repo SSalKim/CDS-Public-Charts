@@ -1,6 +1,8 @@
 """Model verification jobs (plan 12-17): upper-air packs, KMA observations, score sums, summary.
 
   python public_charts_verify.py run [--steps upper,obs,score,summary] [--models ...] [--dry-run --out DIR]
+  python public_charts_verify.py backfill-obs|backfill-cut|backfill-score --first DAY --last DAY --folder DIR
+                                                      (past upper-air scores, public_charts/verify/backfill.py)
   python public_charts_verify.py probe-kma-obs        (needs KMA_APIHUB_AUTH_KEY; prints only)
   python public_charts_verify.py probe-kma-kim-upper  (KIM box API pressure group names and levels; prints only)
 
@@ -18,7 +20,7 @@ import requests
 
 from public_charts import apihub_aux, r2
 from public_charts.meteogram import collector
-from public_charts.verify import job, probe, scores, upper
+from public_charts.verify import backfill, job, probe, scores, upper
 
 
 def emit(event):
@@ -38,15 +40,32 @@ def private_storage(env=None):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("command", choices=("run", "probe-kma-obs", "probe-kma-obs-v2", "probe-kma-kim-upper"))
+    parser.add_argument("command", choices=("run", "probe-kma-obs", "probe-kma-obs-v2", "probe-kma-kim-upper",
+                                            "backfill-obs", "backfill-cut", "backfill-score"))
     parser.add_argument("--steps", default="guests,upper,obs,score,summary")
     parser.add_argument("--models", default=",".join(upper.MODELS), help="upper-air models to cut")
     parser.add_argument("--minutes", type=float, default=25.0)
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--out", default="verify-out")
     parser.add_argument("--work", default=os.environ.get("RUNNER_TEMP", "/tmp") + "/verify-work")
+    parser.add_argument("--first", help="backfill: first init day, YYYYMMDD")
+    parser.add_argument("--last", help="backfill: last init day, YYYYMMDD")
+    parser.add_argument("--folder", default="verify-backfill", help="backfill: soundings and packs between its steps")
+    parser.add_argument("--part", default="1/1", help="backfill-cut: n/m, every m-th day from the n-th")
+    parser.add_argument("--kim-calls", type=int, default=0, help="backfill-cut: KMA calls KIM may use, answered or not")
     args = parser.parse_args(argv)
     key = apihub_aux.small_key()
+    if args.command in ("backfill-obs", "backfill-cut"):
+        days = backfill.days_between(args.first, args.last)
+        with requests.Session() as session:
+            if args.command == "backfill-obs":
+                backfill.fetch_sondes(session, key, days, args.folder, emit=emit)
+                return 0
+            part, parts = (int(value) for value in args.part.split("/"))
+            cycles = backfill.cycles_of(days, part, parts)
+            written = {model: backfill.cut(model, cycles, args.folder, work=args.work, session=session,
+                                           kim_calls=args.kim_calls, emit=emit) for model in args.models.split(",")}
+        return 0 if all(len(found) == len(cycles) for found in written.values()) else 1
     if args.command.startswith("probe-"):
         if not key:
             raise SystemExit("KMA_APIHUB_AUTH_KEY is not set")
@@ -80,7 +99,10 @@ def main(argv=None):
     with requests.Session() as session:
         verifier = job.Verifier(storage, session=session, auth_key=key, work=args.work, emit=emit, max_dz=max_dz, private=private,
                                 deadline=time.monotonic() + args.minutes * 60)
-        verifier.run(steps, upper_models=models)
+        if args.command == "backfill-score":
+            backfill.score(verifier, args.folder, backfill.days_between(args.first, args.last))
+        else:
+            verifier.run(steps, upper_models=models)
     if verifier.unreachable:
         print("::warning::No observations from KMA APIHUB; the stored ones are unchanged and a later run asks again")
     if verifier.no_answer and not args.dry_run and os.environ.get("GITHUB_OUTPUT"):
