@@ -121,9 +121,10 @@ class Verifier:
     def expired(self):
         return self.deadline is not None and self.clock() >= self.deadline
 
-    def run(self, steps=("upper", "obs", "score", "summary"), upper_models=upper.MODELS):
+    def run(self, steps=("upper", "obs", "score", "summary"), upper_models=upper.MODELS, before=None):
+        """``before(index)`` is called with the loaded index ahead of the steps (``backfill``)."""
         try:
-            return self._run(steps, upper_models)
+            return self._run(steps, upper_models, before)
         except R2Error:
             # The index below is not reached (12-21 13:14Z, tastat): still publish what was refused,
             # on the stored index, for the stall alert.
@@ -132,10 +133,12 @@ class Verifier:
                 mg.put_json(self.storage, INDEX_KEY, stored, FRESH)
             raise
 
-    def _run(self, steps, upper_models):
+    def _run(self, steps, upper_models, before=None):
         index = mg.load_json(self.storage, INDEX_KEY) or {"format": 1}
         for name in ("upper", "obs", "daily", "forecast"):
             index.setdefault(name, {})
+        if before is not None:
+            before(index)
         # Obs first (a few calls) and upper cutting with UPPER_RESERVE_S left for scoring: the first
         # dry run (12-18) spent the whole budget on upper packs and never scored.
         if "obs" in steps and not self.expired():
@@ -408,6 +411,32 @@ class Verifier:
                 self._json_cache.pop(day_key(kind, day), None)
                 self.summary["obs_days"].append({"kind": kind, "day": day, "hours": count})
 
+    def add_sondes(self, index, days):
+        """Store past radiosonde days ({day: value}, ``backfill``); a day stored with the same levels is kept."""
+        for day, value in days.items():
+            record = index["obs"].setdefault("sonde", {}).get(day)
+            if record and record.get("rev") == obs.SONDE_REV:
+                continue
+            put_gz(self.storage, day_key("sonde", day), value)
+            index["obs"]["sonde"][day] = {"key": day_key("sonde", day), "hours": len(value["hours"]), "complete": True,
+                                          "fetched_at": self.now.isoformat(timespec="seconds"), "rev": obs.SONDE_REV}
+            self._json_cache.pop(day_key("sonde", day), None)
+
+    def add_upper(self, index, model, cycle, blob):
+        """Store a past upper-air pack (``backfill``) unless this job has one of the cycle."""
+        cycles = index["upper"].setdefault(model, {})
+        if cycle in cycles:
+            return
+        pack = upper.UpperPack.decode(blob)
+        key = upper_key(model, cycle, hashlib.sha256(blob).hexdigest()[:12])
+        self.storage.put(key, blob, cache_control=IMMUTABLE, content_type="application/gzip")
+        cycles[cycle] = {"key": key, "filled": len(pack.filled()), "leads": len(pack.leads), "complete": True, "bytes": len(blob)}
+
+    def has_surface(self, day):
+        record = get_gz(self.storage, daily_key(day)) or {}
+        return any(scores.VARIABLES.get(name, {}).get("group") == "surface"
+                   for models in (record.get("sums") or {}).values() for found in models.values() for name in found)
+
     def fetch_ta_stats(self, index):
         """Observed morning minimum / daytime maximum (sts_ta, 12-21 user) for the weekly guidance: one call
         for every recent KST day not yet settled; a day is settled 6 h after it ended (KST)."""
@@ -495,50 +524,53 @@ class Verifier:
         self.emit({"event": "verify_forecast", "day": day, "cycles": len(packs)})
 
     def score(self, index):
-        stations = self.stations()
-        positions = {station["stn"]: (station["lat"], station["lon"]) for station in stations.values()}
-        listed = [name for name, station in stations.items() if station.get("panel") is not False]
         today = self.now.replace(hour=0, minute=0, second=0, microsecond=0)
         for back in range(SCORE_DAYS, 0, -1):
             if self.expired():
                 return
-            start = today - timedelta(days=back)
-            day = start.strftime("%Y%m%d")
-            done = index["daily"].get(day)
-            if done and done.get("final"):
+            day = (today - timedelta(days=back)).strftime("%Y%m%d")
+            if (index["daily"].get(day) or {}).get("final"):
                 continue
-            obs_days = [(start + timedelta(days=n)).strftime("%Y%m%d") for n in range(0, SCORE_DAYS)]
-            try:
-                packs = self.station_packs(day)
-                uppers = self.upper_packs(index, day)
-                if not packs and not uppers:
-                    continue
-                self.archive(index, day, packs, stations)
-                sums = scores.Sums(stations=listed)
-                guests = self.guest_packs(index, day) if packs else {}
-                scores.surface_scores(sums, {**packs, **guests}, stations,
-                                      obs.asos_lookup(self.obs_files(index, "asos", obs_days)), max_dz=self.max_dz, now=self.now)
-                scores.upper_scores(sums, {**uppers, **(self.guest_uppers(day) if uppers else {})},
-                                    obs.sonde_lookup(self.obs_files(index, "sonde", obs_days)), positions, now=self.now)
-            except Exception as error:
-                self.failed("score", error, day=day)
-                continue
-            models = sorted({model for model, _ in packs} | {model for model, _ in uppers})
-            record = scores.daily_record(day, sums, models, generated_at=self.now.isoformat(timespec="seconds"))
-            digest = hashlib.sha256(obs.dumps({**record, "generated_at": None}).encode()).hexdigest()[:12]
             # Final once the last 240 h lead and its obs are in and the packs are about to expire.
-            final = back >= SCORE_DAYS
-            if done and done.get("digest") == digest and done.get("station_days"):
-                done["final"] = final
-                continue
-            put_gz(self.storage, daily_key(day), record)
-            self._json_cache[daily_key(day)] = record
-            for part, values in zip(("rank", "lead"), scores.station_parts(record, sums, list(SURFACE_MODELS))):
-                put_gz(self.storage, station_daily_key(part, day), {"format": 1, "date": day, "stations": values})
-            index["daily"][day] = {"key": daily_key(day), "digest": digest, "final": final, "models": models,
-                                   "station_days": ["rank", "lead"]}
-            self.summary["scored"].append(day)
-            self.emit({"event": "verify_daily", "day": day, "models": models, "final": final})
+            self.score_day(index, day, final=back >= SCORE_DAYS)
+
+    def score_day(self, index, day, *, final, uppers=None):
+        """Score one init date from the stored packs. ``uppers``: upper-air packs to use instead (``backfill``)."""
+        stations = self.stations()
+        positions = {station["stn"]: (station["lat"], station["lon"]) for station in stations.values()}
+        listed = [name for name, station in stations.items() if station.get("panel") is not False]
+        start = datetime.strptime(day, "%Y%m%d").replace(tzinfo=timezone.utc)
+        done = index["daily"].get(day)
+        obs_days = [(start + timedelta(days=n)).strftime("%Y%m%d") for n in range(0, SCORE_DAYS)]
+        try:
+            packs = self.station_packs(day)
+            uppers = self.upper_packs(index, day) if uppers is None else uppers
+            if not packs and not uppers:
+                return
+            self.archive(index, day, packs, stations)
+            sums = scores.Sums(stations=listed)
+            guests = self.guest_packs(index, day) if packs else {}
+            scores.surface_scores(sums, {**packs, **guests}, stations,
+                                  obs.asos_lookup(self.obs_files(index, "asos", obs_days)), max_dz=self.max_dz, now=self.now)
+            scores.upper_scores(sums, {**uppers, **(self.guest_uppers(day) if uppers else {})},
+                                obs.sonde_lookup(self.obs_files(index, "sonde", obs_days)), positions, now=self.now)
+        except Exception as error:
+            self.failed("score", error, day=day)
+            return
+        models = sorted({model for model, _ in packs} | {model for model, _ in uppers})
+        record = scores.daily_record(day, sums, models, generated_at=self.now.isoformat(timespec="seconds"))
+        digest = hashlib.sha256(obs.dumps({**record, "generated_at": None}).encode()).hexdigest()[:12]
+        if done and done.get("digest") == digest and done.get("station_days"):
+            done["final"] = final
+            return
+        put_gz(self.storage, daily_key(day), record)
+        self._json_cache[daily_key(day)] = record
+        for part, values in zip(("rank", "lead"), scores.station_parts(record, sums, list(SURFACE_MODELS))):
+            put_gz(self.storage, station_daily_key(part, day), {"format": 1, "date": day, "stations": values})
+        index["daily"][day] = {"key": daily_key(day), "digest": digest, "final": final, "models": models,
+                               "station_days": ["rank", "lead"]}
+        self.summary["scored"].append(day)
+        self.emit({"event": "verify_daily", "day": day, "models": models, "final": final})
 
     # --- summary -----------------------------------------------------------------------------
     def write_summary(self, index):
