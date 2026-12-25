@@ -114,6 +114,40 @@ class ApihubEcmwfTest(unittest.TestCase):
         with mock.patch.dict(os.environ, {"KMA_APIHUB_AUTH_KEY": ""}):
             self.assertFalse(apihub.use("ecmwf", CYCLE))
 
+    def test_backup_key_takes_a_file_the_main_key_is_refused(self):
+        from public_charts import apihub_aux
+        asked, main_status = [], [403]
+
+        class Closable(Response):
+            def close(self):
+                pass
+
+        class KeySession:
+            def get(self, url, params=None, **_):
+                asked.append(params["authKey"])
+                return Closable(200, nhem_file()) if params["authKey"] == "BACKUP" else Closable(main_status[0], b"")
+
+        with mock.patch.dict(os.environ, {"KMA_APIHUB_AUTH_KEY_BACKUP": "BACKUP"}):
+            self.assertEqual(apihub_aux.pub_keys(), [KEY, "BACKUP"])
+            self.assertTrue(apihub.probe(KeySession(), CYCLE, 252))
+            self.assertEqual(asked, [KEY, "BACKUP"])
+            out = io.StringIO()
+            with redirect_stdout(out):
+                fields = apihub.fetch(Client(self.root, KeySession()), CYCLE, 252, {"pressure_msl"}, "nhem")
+            self.assertEqual(asked, [KEY, "BACKUP"] * 2)
+            self.assertIn("pressure_msl", fields)
+            self.assertIn("apihub_key_refused", out.getvalue())
+            self.assertNotIn(KEY, out.getvalue())
+            self.assertNotIn("BACKUP", out.getvalue())
+            asked.clear()
+            main_status[0] = 503            # a server error is no refusal: the key stays
+            self.assertIsNone(apihub.probe(KeySession(), CYCLE, 252))
+            self.assertEqual(asked, [KEY])
+        with mock.patch.dict(os.environ, {"KMA_APIHUB_AUTH_KEY_BACKUP": KEY}):
+            self.assertEqual(apihub_aux.pub_keys(), [KEY])          # the same key twice is one key
+        with mock.patch.dict(os.environ, {"KMA_APIHUB_AUTH_KEY": "", "KMA_APIHUB_AUTH_KEY_BACKUP": "BACKUP"}):
+            self.assertTrue(apihub.use("ecmwf", CYCLE))
+
     def test_file_path(self):
         self.assertEqual(apihub.file_path("nhem", "2026121712", 252),
                          "/ARCV/GRIB/MODL/ECMW/T127/202612/1712/e025_v025_hfp_nhem_h252.202612171200.gb1")

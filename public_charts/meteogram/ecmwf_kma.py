@@ -29,7 +29,7 @@ import time
 import numpy as np
 import requests
 
-from .. import policy, sources as base
+from .. import apihub_aux, policy, sources as base
 
 BASE = "https://apihub-pub.kma.go.kr/api/typ06/url/nwp_file_down.php"
 SHORT_NAMES = {"2t": "temperature_2m", "2d": "dewpoint_2m", "10u": "wind_u_10m", "10v": "wind_v_10m",
@@ -71,11 +71,15 @@ def file_path(cycle, lead):
 
 
 class KmaEcmwfFiles:
-    """Downloads one gb1 file per lead to a temporary file and returns its path."""
+    """Downloads one gb1 file per lead to a temporary file and returns its path. ``auth_key``: one key, or
+    several in the order they are used (``apihub_aux.pub_keys``)."""
 
     def __init__(self, session, auth_key, work, *, sleep=None, emit=None):
         import time
-        self.session, self.auth_key, self.work = session, auth_key, work
+        self.session, self.work = session, work
+        self.all_keys = [key for key in ([auth_key] if isinstance(auth_key, str) else auth_key) if key]
+        self.keys = list(self.all_keys)     # those APIHUB has not refused since the last reset
+        self.keys_reset = None              # when the refused ones are asked again
         self.emit = emit or (lambda event: print(json.dumps(event), flush=True))
         # True: the last attempt runs on however slow it is (the Meteogram, which has nobody else to ask). The
         # ingest cuts that one too and takes other files first (``Ingest.download``).
@@ -87,7 +91,8 @@ class KmaEcmwfFiles:
         self._one = threading.Lock()
         self.sleep = sleep or time.sleep
         self.bytes = self.requests = 0
-        # After an HTTP 403 (daily quota spent) no request is sent until the reset instead of one a minute.
+        # After an HTTP 403 (daily quota spent) for every key no request is sent until the reset instead of one
+        # a minute.
         self.blocked_until = None
         self.now = lambda: datetime.now(timezone.utc)
 
@@ -95,7 +100,7 @@ class KmaEcmwfFiles:
         """``grid``: "asia" (0.1 deg, the default) or "nhem" (0.25 deg, the charts' hemisphere file).
         One file at a time: the collector's parallel workers queue here (three transfers at once fell to
         0.1-0.5 MB/s, 12-18)."""
-        if not self.auth_key:
+        if not self.all_keys:
             raise KmaEcmwfError("KMA_APIHUB_AUTH_KEY is not set")
         with self._one:
             return self._get(cycle, lead, grid)
@@ -105,43 +110,55 @@ class KmaEcmwfFiles:
             if self.now() < self.blocked_until:
                 raise base.SourceDeferred("kma_ecmwf_quota_wait")
             self.blocked_until = None
+        if self.keys_reset is not None and self.now() >= self.keys_reset:
+            self.keys, self.keys_reset = list(self.all_keys), None
         if grid == "nhem":
             from ..apihub_ecmwf import file_path as chart_path
             path, limit = chart_path("nhem", cycle, lead), NHEM_MAX_BYTES
         else:
             path, limit = file_path(cycle, lead), MAX_BYTES
-        params = {"file": path, "authKey": self.auth_key}
         handle, target = tempfile.mkstemp(suffix=".gb1", dir=self.work)
         os.close(handle)
         try:
-            size, head = self._download(params, target, limit, grid, {"cycle": cycle, "lead": lead})
+            size, head = self._download(path, target, limit, grid, {"cycle": cycle, "lead": lead})
         except BaseException:
             os.unlink(target)
             raise
         if head[:4] != b"GRIB":
             os.unlink(target)
-            text = head[:200].decode("euc-kr", errors="replace").replace(self.auth_key, "***")
+            text = apihub_aux.hide(head[:200].decode("euc-kr", errors="replace"), self.all_keys)
             if "not exist" in text:
                 raise base.NotReady(f"KMA ECMWF {cycle} +{lead}h not published")
             raise KmaEcmwfError(f"KMA ECMWF answered text: {text.strip()[:120]}")
         self.bytes += size
         return target
 
-    def _download(self, params, target, limit=MAX_BYTES, grid="asia", context=None):
+    def _ask(self, path, timeout):
+        """The answer to the first key that is not refused; a refused one rests until the reset."""
+        usable = len(self.keys)
+        try:
+            return apihub_aux.ask(lambda key: self.session.get(BASE, params={"file": path, "authKey": key},
+                                                               timeout=timeout, stream=True), self.keys, self.emit)
+        finally:
+            if len(self.keys) < usable:
+                self.keys_reset = next_quota_reset(self.now())
+
+    def _download(self, path, target, limit=MAX_BYTES, grid="asia", context=None):
         from ..apihub_ecmwf import CHUNK_BYTES, FILE_BYTES, READ_TIMEOUT, SlowTransfer, check_rate, note_rate
         for attempt in range(ATTEMPTS):
             if self.tick is not None:
                 self.tick()
             started, size, marks = time.monotonic(), 0, []
             try:
-                response = self.session.get(BASE, params=params, timeout=(10, READ_TIMEOUT), stream=True)
+                response = self._ask(path, (10, READ_TIMEOUT))
                 with response:
                     status = response.status_code
                     if status in (429, 500, 502, 503, 504):
                         raise base.SourceDeferred(f"kma_ecmwf_http_{status}")
-                    if status == 403:
+                    if status == 403 or status in apihub_aux.REFUSED and len(self.all_keys) > 1:
                         # The daily APIHUB quota (50 GB, 12-19) answers 403 until it resets: not a
-                        # lead failure, so callers wait instead of giving the lead up.
+                        # lead failure, so callers wait instead of giving the lead up. Nor is a backup
+                        # key that does not work.
                         self.blocked_until = next_quota_reset(self.now())
                         raise base.SourceDeferred("kma_ecmwf_http_403")
                     if status != 200:
