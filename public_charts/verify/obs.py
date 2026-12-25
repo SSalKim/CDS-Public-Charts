@@ -21,6 +21,7 @@ import zlib
 import requests
 
 from .. import apihub_aux
+from . import sonde_check
 
 ASOS_URL = "https://apihub-pub.kma.go.kr/api/typ01/url/kma_sfctm2.php"
 # Period query (12-21, user): tm1..tm2 with stn empty returns every station for every hour at once.
@@ -617,7 +618,7 @@ def sonde_temp_day(session, auth_key, day, *, emit=None, sleep=time.sleep):
 
 
 def sonde_lookup(day_files):
-    """{(utc datetime, stn): {level: {t, td, z, u, v, lat, lon}}}."""
+    """{(utc datetime, stn): {level: {t, td, z, u, v, lat, lon}}} of the regular stations (``sonde_check``)."""
     result = {}
     for record in day_files:
         if not record:
@@ -625,7 +626,8 @@ def sonde_lookup(day_files):
         start = datetime.strptime(record["date"], "%Y%m%d").replace(tzinfo=timezone.utc)
         for hour, rows in record["hours"].items():
             for stn, levels in rows.items():
-                result[start + timedelta(hours=int(hour)), int(stn)] = levels
+                if int(stn) in sonde_check.STATIONS:
+                    result[start + timedelta(hours=int(hour)), int(stn)] = levels
     return result
 
 

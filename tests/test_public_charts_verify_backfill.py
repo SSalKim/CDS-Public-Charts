@@ -203,15 +203,19 @@ class ScoreTest(unittest.TestCase):
             again.run(("score", "summary"))
             self.assertIn("wind_top", json.loads(storage.get(job.SUMMARY_KEY))["days"][0]["ranked"])
 
-    def test_a_final_day_with_surface_scores_is_left_alone(self):
+    def test_a_final_day_keeps_its_surface_scores_and_station_files(self):
         with tempfile.TemporaryDirectory() as folder:
             storage = collector.LocalStorage(Path(folder) / "r2")
-            record = {"format": 1, "date": "20261201", "models": ["gfs"], "sums": {"00": {"gfs": {"t2m": {"24": [1, 1, 1, 1]}}}}}
+            old = {"t2m": {"24": [1, 1.0, 1.0, 1.0]}, "z500": {"24": [9, 9.0, 9.0, 9.0], "240": [9, 9.0, 9.0, 9.0]}}
+            record = {"format": 1, "date": "20261201", "models": ["gfs"], "lacking": {"precip6": [6]}, "sums": {"00": {"gfs": old}},
+                      "contingency": {}, "paired_sums": {"00": {"gfs": old}}, "paired_contingency": {},
+                      "guests": {"weathernext": {"date": "20261201", "lacking": {"precip6": [6]}, "paired_contingency": {},
+                                                 "paired_sums": {"00": {"gfs": {"t2m": old["t2m"]}, "weathernext": {"t2m": old["t2m"]}}}}}}
             job.put_gz(storage, job.daily_key("20261201"), record)
+            job.put_gz(storage, job.station_daily_key("rank", "20261201"), {"stations": "kept"})
             collector.put_json(storage, job.INDEX_KEY, {"format": 1, "daily": {"20261201": {
-                "key": job.daily_key("20261201"), "digest": "x", "final": True, "models": ["gfs"]}}}, job.FRESH)
+                "key": job.daily_key("20261201"), "digest": "x", "final": True, "models": ["gfs"], "station_days": ["rank", "lead"]}}}, job.FRESH)
             verifier = job.Verifier(storage, now=NOW, emit=QUIET)
-            self.assertTrue(verifier.has_surface("20261201"))
             for model in upper.MODELS:
                 for hour in scores.CYCLES:
                     path = backfill.pack_path(folder, model, "20261201" + hour)
@@ -220,7 +224,14 @@ class ScoreTest(unittest.TestCase):
             write_sondes(folder, sonde_days("20261201", 9))
             with mock.patch.object(verifier, "run", side_effect=lambda steps, before: before(json.loads(storage.get(job.INDEX_KEY)) | {"obs": {}, "upper": {}, "forecast": {}})):
                 backfill.score(verifier, folder, ["20261201"])
-            self.assertEqual(job.get_gz(storage, job.daily_key("20261201")), record)
+            self.assertEqual(verifier.summary["errors"], [])
+            found = job.get_gz(storage, job.daily_key("20261201"))
+            self.assertEqual((found["models"], found["lacking"]), (sorted(upper.MODELS), record["lacking"]))
+            self.assertEqual(found["sums"]["00"]["gfs"]["t2m"], old["t2m"])
+            self.assertEqual(found["guests"], record["guests"])
+            self.assertNotIn("240", found["sums"]["00"]["gfs"]["z500"])   # the old upper-air scores are gone
+            self.assertIn("z500", found["paired_sums"]["12"]["kim"])
+            self.assertEqual(job.get_gz(storage, job.station_daily_key("rank", "20261201")), {"stations": "kept"})
 
 
 if __name__ == "__main__":
