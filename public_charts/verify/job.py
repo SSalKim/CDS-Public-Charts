@@ -425,7 +425,8 @@ class Verifier:
                 continue
             put_gz(self.storage, day_key(kind, day), value)
             index["obs"][kind][day] = {"key": day_key(kind, day), "hours": len(value["hours"]),
-                                       "complete": kind == "sonde" or len(value["hours"]) == 24, self.now.isoformat(timespec="seconds"), "rev": rev}
+                                       "complete": kind == "sonde" or len(value["hours"]) == 24,
+                                       "fetched_at": self.now.isoformat(timespec="seconds"), "rev": rev}
             self._json_cache.pop(day_key(kind, day), None)
 
     def add_upper(self, index, model, cycle, blob):
