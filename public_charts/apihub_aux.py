@@ -6,18 +6,17 @@ tiny APIs: the KIM box API (Meteogram and verification upper air) and the ASOS/r
 Without the second key everything uses the main key and host as before. Keys never reach a log.
 
 A second apihub-pub key (``KMA_APIHUB_AUTH_KEY_BACKUP``) takes over the ECMWF files when the main one is
-refused: on 12-26 the hub showed 39 of 50 GB used before 00Z, which needs 11.7 GB. The tiny APIs try it too
-when the general account is refused (12-26, user); the main key stays with the ECMWF files. The backup key has
-no right to KIM and ``sts_ta`` and cannot apply for them (user), so each small request asks the general account
-first: one odd refusal must not leave the rest of a run with a key that is refused anyway.
+refused: on 12-26 the hub showed 39 of 50 GB used before 00Z, which needs 11.7 GB. It has no right to KIM and
+``sts_ta`` and cannot apply for them, so when the general account's daily limit is spent the small APIs go to
+the main key instead (12-26, user).
 """
 import json
 import os
 
 MAIN_HOST = "apihub-pub.kma.go.kr"
 DEFAULT_AUX_HOST = "apihub.kma.go.kr"
-BACKUP = "KMA_APIHUB_AUTH_KEY_BACKUP"
-PUB_KEYS = ("KMA_APIHUB_AUTH_KEY", BACKUP)
+PUB_KEYS = ("KMA_APIHUB_AUTH_KEY", "KMA_APIHUB_AUTH_KEY_BACKUP")
+NOT_QUOTA = ("신청", "도메인")   # words of a 403 that is not about the daily limit
 REFUSED = (401, 403)    # key unknown or expired; daily quota spent, or a product the key has not applied for
 
 
@@ -40,12 +39,12 @@ def pub_keys():
 
 
 def small_keys():
-    """The keys for the small APIs, in the order they are used."""
-    return _different([small_key(), (os.environ.get(BACKUP) or "").strip()])
+    """The keys for the small APIs, in the order they are used: the general account, then the main key."""
+    return _different([aux_key(), (os.environ.get(PUB_KEYS[0]) or "").strip()])
 
 
 def key_list(keys):
-    """A new list of one key or several, for ``ask``."""
+    """A list of one key or several."""
     return [key for key in ([keys] if isinstance(keys, str) else keys or []) if key]
 
 
@@ -60,6 +59,37 @@ def ask(get, keys, emit=None):
         del keys[0]
         event = {"event": "apihub_key_refused", "status": response.status_code, "keys_left": len(keys)}
         emit(event) if emit else print(json.dumps(event), flush=True)
+
+
+def refusal(response, keys):
+    """What an HTTP 403 says, e.g. ``일반사용자용 도메인입니다.``; "" for any other answer."""
+    if response.status_code != 403:
+        return ""
+    try:
+        text = response.content[:1000].decode("utf-8")
+    except UnicodeDecodeError:
+        text = response.content[:1000].decode("euc-kr", errors="replace")
+    try:
+        text = str(json.loads(text)["result"]["message"])
+    except (ValueError, KeyError, TypeError):
+        pass
+    return hide(" ".join(text.split()), keys)[:160]
+
+
+def ask_small(get, keys, emit=None):
+    """``get(key)`` with the first key, and with the next one only when the daily limit is spent (user): not after
+    a timeout, a server error or an unknown key, nor when a 403 is about the product or the host. Every request
+    starts with the first key again."""
+    for number, key in enumerate(keys, 1):
+        response = get(key)
+        if number == len(keys) or response.status_code != 403:
+            return response
+        text = refusal(response, keys)
+        if any(word in text for word in NOT_QUOTA):
+            return response
+        response.close()
+        event = {"event": "apihub_quota_spent", "message": text}
+        emit(event) if emit else print(json.dumps(event, ensure_ascii=False), flush=True)
 
 
 def hide(text, keys):

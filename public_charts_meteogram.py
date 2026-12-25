@@ -70,11 +70,11 @@ def run_collect(args, storage):
 
 def run_stations(args, storage):
     """Station list from APIHUB stn_total.php (inf=SFC); side-panel stations it does not list are left out."""
-    keys = apihub_aux.pub_keys()
-    if not keys:
+    key = (os.environ.get("KMA_APIHUB_AUTH_KEY") or "").strip()
+    if not key:
         raise SystemExit("KMA_APIHUB_AUTH_KEY is not set")
     with requests.Session() as session:
-        info = stations.fetch_stn_total(session, keys, emit=lambda line: print(line, flush=True))
+        info = stations.fetch_stn_total(session, key, emit=lambda line: print(line, flush=True))
     built = stations.build_stations(info, datetime.now(timezone.utc).isoformat(timespec="seconds"),
                                     source="KMA APIHUB stn_total SFC")
     emit({"event": "meteogram_stations", "stations": len(built["stations"]), "missing": built["missing"]})
@@ -88,8 +88,8 @@ def run_key_check():
     from public_charts.verify import probe
     keys, small = apihub_aux.pub_keys(), apihub_aux.small_keys()
     emit({"event": "apihub_keys", "ecmwf": [name for name in apihub_aux.PUB_KEYS if os.environ.get(name)],
-          "different": len(keys), "small": ["KMA_APIHUB_AUTH_KEY_2" if apihub_aux.aux_key() else apihub_aux.PUB_KEYS[0],
-                                             apihub_aux.BACKUP][:len(small)]})
+          "different": len(keys), "small": (["KMA_APIHUB_AUTH_KEY_2"] if apihub_aux.aux_key() else [])
+          + [apihub_aux.PUB_KEYS[0]]})
     with requests.Session() as session:
         good = [ecmwf_probe.check_keys(session, keys, lambda line: print(line, flush=True)),
                 probe.check_small_keys(session, small, emit)]

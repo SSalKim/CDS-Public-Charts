@@ -94,7 +94,7 @@ jobs:
           PUBLIC_CHARTS_R2_STATE_SECRET_ACCESS_KEY: ${{ contains(fromJSON('["weathernext","weathernext-upper","weathernext-charts","weathernext-daily"]'), inputs.command) && secrets.PUBLIC_CHARTS_R2_STATE_SECRET_ACCESS_KEY || '' }}
           PUBLIC_CHARTS_R2_STATE_BUCKET: ${{ contains(fromJSON('["weathernext","weathernext-upper","weathernext-charts","weathernext-daily"]'), inputs.command) && secrets.PUBLIC_CHARTS_R2_STATE_BUCKET || '' }}
           KMA_APIHUB_AUTH_KEY: ${{ (inputs.command == 'stations' || inputs.command == 'isentropic-sample' || startsWith(inputs.command, 'probe-kma-') || inputs.command == 'watch-kma-ecmwf' || (inputs.command == 'collect' && (contains(inputs.models, 'kim') || contains(inputs.models, 'ecmwf')))) && secrets.KMA_APIHUB_AUTH_KEY || '' }}
-          KMA_APIHUB_AUTH_KEY_BACKUP: ${{ (inputs.command == 'probe-kma-keys' || inputs.command == 'stations' || (inputs.command == 'collect' && (contains(inputs.models, 'kim') || contains(inputs.models, 'ecmwf')))) && secrets.KMA_APIHUB_AUTH_KEY_BACKUP || '' }}
+          KMA_APIHUB_AUTH_KEY_BACKUP: ${{ (inputs.command == 'probe-kma-keys' || (inputs.command == 'collect' && contains(inputs.models, 'ecmwf'))) && secrets.KMA_APIHUB_AUTH_KEY_BACKUP || '' }}
           KMA_APIHUB_AUTH_KEY_2: ${{ secrets.KMA_APIHUB_AUTH_KEY_2 }}
           GCP_SA_KEY: ${{ contains(inputs.command, 'weathernext') && secrets.GCP_SA_KEY || '' }}
           GCP_PROJECT_ID: ${{ contains(inputs.command, 'weathernext') && secrets.GCP_PROJECT_ID || '' }}

@@ -123,8 +123,6 @@ jobs:
           KMA_APIHUB_AUTH_KEY: ${{ secrets.KMA_APIHUB_AUTH_KEY }}
           # Small calls (KIM box API, ASOS, radiosonde) use the auxiliary account when this secret exists.
           KMA_APIHUB_AUTH_KEY_2: ${{ secrets.KMA_APIHUB_AUTH_KEY_2 }}
-          # Takes over when that account is refused (daily limit).
-          KMA_APIHUB_AUTH_KEY_BACKUP: ${{ secrets.KMA_APIHUB_AUTH_KEY_BACKUP }}
           # `obs` is the hourly run: the CLI's run command with only the obs and guests steps and a short
           # budget. A WeatherNext 3 run can be read for 6 h only, so the four full runs are too few.
           COMMAND: ${{ steps.plan.outputs.command == 'obs' && 'run' || steps.plan.outputs.command }}

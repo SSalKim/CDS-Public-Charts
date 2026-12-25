@@ -81,7 +81,7 @@ class KimApi:
         for attempt in range(ATTEMPTS):
             last = attempt == ATTEMPTS - 1
             try:
-                response = apihub_aux.ask(ask, list(self.keys))
+                response = apihub_aux.ask_small(ask, self.keys)
             except requests.RequestException as error:
                 if last:
                     raise base.SourceDeferred(f"kim_api_{type(error).__name__}") from None
@@ -98,7 +98,7 @@ class KimApi:
                 self.sleep(2 * (attempt + 1))
                 continue
             if status != 200:
-                raise KimApiError(f"KIM API HTTP {status}")
+                raise KimApiError(f"KIM API HTTP {status} {apihub_aux.refusal(response, self.keys)}".strip())
             if len(body) > MAX_BYTES:
                 raise KimApiError("KIM API answer larger than expected")
             if body.startswith(b"\x89HDF"):

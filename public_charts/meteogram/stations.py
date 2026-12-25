@@ -9,8 +9,6 @@ import json
 import re
 import time
 
-from .. import apihub_aux
-
 # (WMO id, side-panel label). A label starting with "- " is a station under the regional centre above it.
 SIDE_PANEL = (
     ("47108", "108 서울"),
@@ -211,12 +209,10 @@ def parse_stn_total(text, now_kst=None):
 
 def fetch_stn_total(session, auth_key, *, kind="SFC", emit=print):
     """{stn: {lat, lon, elevation_m, kma_name, source}} from stn_total.php, or {} when it failed."""
-    keys = apihub_aux.key_list(auth_key)
-    ask = lambda key: session.get(STN_TOTAL_URL, params={"inf": kind, "stn": "", "tm": "", "help": "1",
-                                                         "authKey": key}, timeout=(10, 60))
     for attempt in range(3):
         try:
-            response = apihub_aux.ask(ask, keys, lambda event: emit(json.dumps(event)))
+            response = session.get(STN_TOTAL_URL, params={"inf": kind, "stn": "", "tm": "", "help": "1",
+                                                          "authKey": auth_key}, timeout=(10, 60))
         except Exception as error:  # never let the URL (with authKey) reach a log
             emit(json.dumps({"event": "meteogram_stn_total", "error": type(error).__name__}))
             time.sleep(2 ** attempt)

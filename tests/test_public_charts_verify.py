@@ -649,8 +649,8 @@ class DueTest(unittest.TestCase):
         self.assertIn(f"- cron: '{due.MINUTE} {','.join(map(str, due.HOURS))} * * *'", text)
 
 
-class BackupKeyTest(unittest.TestCase):
-    """12-26, user: the surface observations go on with the backup key when their own is refused."""
+class SpentLimitTest(unittest.TestCase):
+    """12-26, user: the surface observations go to the main key when the general account's limit is spent."""
 
     def session(self, asked, status):
         def get(url, params, timeout):
@@ -659,7 +659,7 @@ class BackupKeyTest(unittest.TestCase):
             return mock.Mock(status_code=code, content=ASOS_TEXT.encode() if code == 200 else b"limit of KEY-1")
         return mock.Mock(get=get)
 
-    def test_each_observation_request_tries_the_backup_key_when_refused(self):
+    def test_each_observation_request_goes_to_the_main_key_when_the_limit_is_spent(self):
         asked, events = [], []
         with tempfile.TemporaryDirectory() as root, mock.patch.dict(os.environ, {
                 "KMA_APIHUB_AUTH_KEY_2": "KEY-1", "KMA_APIHUB_HOST_2": ""}), mock.patch.object(job, "OBS_RECENT_DAYS", 0):
@@ -669,12 +669,13 @@ class BackupKeyTest(unittest.TestCase):
         self.assertEqual(asked[:2], [("apihub.kma.go.kr", "kma_sfctm3.php", "KEY-1"),
                                      ("apihub-pub.kma.go.kr", "kma_sfctm3.php", "KEY-2")])
         self.assertGreater(len(asked), 2)               # soundings and daily extremes follow
+        self.assertIn({"event": "apihub_quota_spent", "message": "limit of ***"}, events)
         self.assertEqual([key for _, _, key in asked], ["KEY-1", "KEY-2"] * (len(asked) // 2))
         self.assertNotIn("KEY-", json.dumps(events))
 
     def test_both_refused_or_one_key_alone_fails_as_before(self):
         for keys in ("KEY-1", ["KEY-1", "KEY-2"]):
-            with self.assertRaisesRegex(obs.ObsError, "^asos HTTP 403$"):
+            with self.assertRaisesRegex(obs.ObsError, "^asos HTTP 403 limit of [*]{3}$"):
                 obs.fetch_text(self.session([], lambda key, url: 403), obs.ASOS_URL, {}, keys, emit=lambda event: None,
                                label="asos")
         for keys in ("", []):
