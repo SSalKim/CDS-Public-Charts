@@ -46,6 +46,19 @@ def head(session, key, tmfc, lead, emit, ext=False, label=None):
     return ok
 
 
+def check_keys(session, keys, emit, now=None):
+    """Whether each key may read the ECMWF files: the first bytes of +0h of a cycle that is long out."""
+    now = now or datetime.now(timezone.utc)
+    cycle = now - timedelta(hours=14)
+    tmfc = cycle.replace(hour=cycle.hour // 12 * 12).strftime("%Y%m%d%H")
+    good = 0
+    for number, key in enumerate(keys, 1):
+        ok = head(session, key, tmfc, 0, emit)
+        good += ok
+        emit(json.dumps({"event": "apihub_key_check", "key": number, "of": len(keys), "ok": ok}))
+    return good == len(keys)
+
+
 def inventory(session, key, tmfc, lead, emit, work, ext=False):
     import eccodes as ec
     import numpy as np

@@ -5,6 +5,7 @@
   python public_charts_meteogram.py dem      [--dry-run --out DIR]
   python public_charts_meteogram.py ecmwf-ingest [--minutes 55]    (needs KMA_APIHUB_AUTH_KEY; stages APIHUB ECMWF files on R2)
   python public_charts_meteogram.py probe-kma-ecmwf                 (needs KMA_APIHUB_AUTH_KEY; prints only)
+  python public_charts_meteogram.py probe-kma-keys                  (whether each apihub-pub key may read the ECMWF files; prints only)
   python public_charts_meteogram.py probe-kma-kim                   (needs KMA_APIHUB_AUTH_KEY; prints only)
   python public_charts_meteogram.py probe-weathernext               (needs GCP_SA_KEY, GCP_PROJECT_ID; prints only)
   python public_charts_meteogram.py weathernext [--minutes 50] [--dry-run]    (needs GCP_SA_KEY and both R2 buckets; private bucket only)
@@ -25,7 +26,7 @@ import time
 
 import requests
 
-from public_charts import r2, r2_keys
+from public_charts import apihub_aux, r2, r2_keys
 from public_charts.meteogram import collector, dem, ecmwf_probe, grid, kim_api_probe, kma_probe, stations
 from public_charts.meteogram.sources import MODELS
 
@@ -81,6 +82,14 @@ def run_stations(args, storage):
         return 1
     collector.put_json(storage, collector.STATIONS_KEY, built, collector.FRESH)
     return 0
+
+
+def run_key_check():
+    keys = apihub_aux.pub_keys()
+    emit({"event": "apihub_keys", "set": [name for name in apihub_aux.PUB_KEYS if os.environ.get(name)],
+          "different": len(keys)})
+    with requests.Session() as session:
+        return 0 if keys and ecmwf_probe.check_keys(session, keys, lambda line: print(line, flush=True)) else 1
 
 
 def run_probe(args, storage):
@@ -155,12 +164,12 @@ def run_ecmwf_ingest(args, storage):
     """Download each 00/12Z APIHUB ECMWF file once as it appears and stage it on R2 (ecmwf_ingest)."""
     from public_charts.meteogram import ecmwf_ingest, ecmwf_kma
     from public_charts.verify.upper import leads as upper_leads
-    key = (os.environ.get("KMA_APIHUB_AUTH_KEY") or "").strip()
-    if not key:
+    keys = apihub_aux.pub_keys()
+    if not keys:
         raise SystemExit("KMA_APIHUB_AUTH_KEY is not set")
     os.makedirs(args.work, exist_ok=True)
     with requests.Session() as session:
-        files = ecmwf_kma.KmaEcmwfFiles(session, key, args.work)
+        files = ecmwf_kma.KmaEcmwfFiles(session, keys, args.work)
         job = ecmwf_ingest.Ingest(storage, files, emit=emit, upper_leads=upper_leads("ecmwf"))
         summary = job.run(time.monotonic() + args.minutes * 60)
     return 1 if summary["failed"] and not summary["staged"] else 0
@@ -187,7 +196,7 @@ def run_dem(args, storage):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("command", choices=("collect", "stations", "dem", "probe-kma-ecmwf", "probe-kma-kim", "watch-kma-ecmwf", "ecmwf-ingest", "probe-weathernext", "weathernext",
+    parser.add_argument("command", choices=("collect", "stations", "dem", "probe-kma-ecmwf", "probe-kma-keys", "probe-kma-kim", "watch-kma-ecmwf", "ecmwf-ingest", "probe-weathernext", "weathernext",
                                             "weathernext-cloud-check", "weathernext-upper", "weathernext-charts", "weathernext-daily",
                                             "isentropic-sample"))
     parser.add_argument("--dry-run", action="store_true")
@@ -205,6 +214,8 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.command == "isentropic-sample":
         return run_isentropic_sample(args)
+    if args.command == "probe-kma-keys":
+        return run_key_check()
     if args.command.startswith("probe-kma-"):
         return run_probe(args, None)
     if args.command == "probe-weathernext":

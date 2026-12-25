@@ -718,6 +718,103 @@ class IngestTest(unittest.TestCase):
             files.get(CYCLE, 3)
         self.assertEqual(Session.calls, 2)
 
+    def key_run(self, *requests_at, answers):
+        """(results, keys asked, events) of one download per time in ``requests_at``; ``answers``: key -> status,
+        or an exception, for a request at that time."""
+        from public_charts.meteogram.ecmwf_kma import KmaEcmwfError, KmaEcmwfFiles
+        now, asked, events, results = [None], [], [], []
+
+        class Response:
+            def __init__(self, status):
+                self.status_code = status
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def close(self):
+                pass
+
+            def iter_content(self, size):
+                yield b"GRIB"
+
+        def get(url, params, **_):
+            asked.append(params["authKey"])
+            answer = answers(params["authKey"], now[0])
+            if isinstance(answer, Exception):
+                raise answer
+            return Response(answer)
+
+        with tempfile.TemporaryDirectory() as work:
+            files = KmaEcmwfFiles(mock.Mock(get=get), ["MAIN-KEY", "BACKUP-KEY"], work, sleep=lambda s: None,
+                                  emit=events.append)
+            files.now = lambda: now[0]
+            for at in requests_at:
+                now[0] = at
+                try:
+                    results.append(bool(files.get(CYCLE, 3)))
+                except (base.SourceDeferred, KmaEcmwfError) as error:
+                    results.append(str(getattr(error, "reason", error)))
+        self.assertNotIn("-KEY", json.dumps(events) + "".join(map(str, results)))
+        return results, asked, events
+
+    def test_the_backup_key_takes_over_until_the_quota_reset(self):
+        day = datetime(2026, 12, 26, 6, 0, tzinfo=timezone.utc)
+        reset = datetime(2026, 12, 26, 15, 1, tzinfo=timezone.utc)
+        results, asked, events = self.key_run(
+            day, day, reset, answers=lambda key, at: 403 if key == "MAIN-KEY" and at < reset else 200)
+        self.assertEqual(results, [True] * 3)
+        self.assertEqual(asked, ["MAIN-KEY", "BACKUP-KEY", "BACKUP-KEY", "MAIN-KEY"])
+        self.assertEqual(events, [{"event": "apihub_key_refused", "status": 403, "keys_left": 1}])
+
+    def test_a_refused_key_is_asked_again_after_the_reset_though_the_backup_did_not_answer(self):
+        day = datetime(2026, 12, 26, 6, 0, tzinfo=timezone.utc)
+        reset = datetime(2026, 12, 26, 15, 1, tzinfo=timezone.utc)
+        results, asked, _ = self.key_run(day, reset, answers=lambda key, at: 200 if at >= reset else (
+            403 if key == "MAIN-KEY" else base.requests.ConnectTimeout("no answer")))
+        self.assertEqual(results, ["kma_ecmwf_ConnectTimeout", True])
+        self.assertEqual(asked, ["MAIN-KEY"] + ["BACKUP-KEY"] * 3 + ["MAIN-KEY"])
+
+    def test_two_refused_keys_wait_for_the_reset_and_fail_no_lead(self):
+        day = datetime(2026, 12, 26, 6, 0, tzinfo=timezone.utc)
+        for status in (403, 401):       # the backup's quota is spent, or the key does not work
+            results, asked, _ = self.key_run(day, day, answers=lambda key, at: 403 if key == "MAIN-KEY" else status)
+            self.assertEqual(results, ["kma_ecmwf_http_403", "kma_ecmwf_quota_wait"])
+            self.assertEqual(asked, ["MAIN-KEY", "BACKUP-KEY"])
+
+    def test_key_check_reads_one_old_file_with_each_key(self):
+        from public_charts.meteogram import ecmwf_probe
+        seen, lines = [], []
+
+        class Response:
+            headers = {}
+
+            def __init__(self, status):
+                self.status_code = status
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def iter_content(self, size):
+                yield b"GRIB" if self.status_code == 200 else b"no permission for BACKUP-KEY"
+
+        def get(url, params, **_):
+            seen.append((params["file"].rsplit(".", 2)[1], params["authKey"]))
+            return Response(200 if params["authKey"] == "MAIN-KEY" else 403)
+
+        now = datetime(2026, 12, 26, 1, 0, tzinfo=timezone.utc)
+        self.assertFalse(ecmwf_probe.check_keys(mock.Mock(get=get), ["MAIN-KEY", "BACKUP-KEY"], lines.append, now))
+        self.assertEqual(seen, [("202612250000", "MAIN-KEY"), ("202612250000", "BACKUP-KEY")])
+        checks = [line for line in map(json.loads, lines) if line["event"] == "apihub_key_check"]
+        self.assertEqual([(line["key"], line["ok"]) for line in checks], [(1, True), (2, False)])
+        self.assertNotIn("-KEY", "".join(lines))
+        self.assertTrue(ecmwf_probe.check_keys(mock.Mock(get=get), ["MAIN-KEY"], lines.append, now))
+
     def test_cleanup_removes_old_cycles_only(self):
         now = datetime(2026, 12, 15, 6, 0, tzinfo=timezone.utc)
         with tempfile.TemporaryDirectory() as out, tempfile.TemporaryDirectory() as work:
@@ -809,8 +906,8 @@ class IngestTest(unittest.TestCase):
                 files.get(CYCLE, 252, "nhem")
                 files.get(CYCLE, 252)
             (nhem, _, large), (asia, _, small) = (call.args[:3] for call in download.call_args_list)
-        self.assertEqual(nhem["file"], apihub_ecmwf.file_path("nhem", CYCLE, 252))
-        self.assertEqual(asia["file"], apihub_ecmwf.file_path("asia", CYCLE, 252))
+        self.assertEqual(nhem, apihub_ecmwf.file_path("nhem", CYCLE, 252))
+        self.assertEqual(asia, apihub_ecmwf.file_path("asia", CYCLE, 252))
         self.assertEqual((large, small), (NHEM_MAX_BYTES, MAX_BYTES))
 
     def test_cleanup_removes_the_hemisphere_files(self):
@@ -967,5 +1064,6 @@ class AuxAccountTest(unittest.TestCase):
             self.assertEqual(apihub_aux.rehost(url, "main"), url)
         with mock.patch.dict(os.environ, {"KMA_APIHUB_AUTH_KEY": "main", "KMA_APIHUB_AUTH_KEY_2": "aux"}):
             self.assertEqual(apihub_aux.small_key(), "aux")
+            self.assertEqual(apihub_aux.pub_keys(), ["main"])       # never the general account
             self.assertEqual(apihub_aux.rehost(url, "aux"), url.replace("apihub-pub", "apihub"))
             self.assertEqual(apihub_aux.rehost(url, "main"), url)  # the ECMWF key keeps its host

@@ -55,6 +55,7 @@ jobs:
           PUBLIC_CHARTS_R2_SECRET_ACCESS_KEY: ${{ secrets.PUBLIC_CHARTS_R2_SECRET_ACCESS_KEY }}
           PUBLIC_CHARTS_R2_BUCKET: ${{ secrets.PUBLIC_CHARTS_R2_BUCKET }}
           KMA_APIHUB_AUTH_KEY: ${{ secrets.KMA_APIHUB_AUTH_KEY }}
+          KMA_APIHUB_AUTH_KEY_BACKUP: ${{ secrets.KMA_APIHUB_AUTH_KEY_BACKUP }}
           GITHUB_TOKEN: ${{ github.token }}
           MINUTES: ${{ inputs.minutes }}
           DRY_RUN: ${{ inputs.dry_run }}

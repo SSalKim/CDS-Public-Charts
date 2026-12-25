@@ -49,6 +49,8 @@ import time
 import numpy as np
 import requests
 
+from . import apihub_aux
+
 BASE = "https://apihub-pub.kma.go.kr/api/typ06/url/nwp_file_down.php"
 STEMS = {"nhem": ("e025_v025_hfp_nhem", "e025_v025_hfp_ext_nhem"),
          "asia": ("e010_v025_hfp_asia", "e010_v025_hfp_ext_asia")}
@@ -149,7 +151,8 @@ def check_rate(size, started, *, guard=True, total=None, after=None, marks=None)
 
 
 def auth_key():
-    return (os.environ.get("KMA_APIHUB_AUTH_KEY") or "").strip()
+    """The key to use first, or None."""
+    return next(iter(apihub_aux.pub_keys()), None)
 
 
 def enabled():
@@ -451,9 +454,11 @@ class Files:
 
     def _download(self, grid, cycle, hour, ext):
         from .sources import NotReady, SourceDeferred
-        key = auth_key()
-        if not key:
+        keys = apihub_aux.pub_keys()
+        if not keys:
             raise ApihubError("KMA_APIHUB_AUTH_KEY is not set")
+        get = lambda key: self.client.session.get(BASE, params={"file": path, "authKey": key}, stream=True,
+                                                  timeout=(10, READ_TIMEOUT))
         down = self.directory / f"down-{cycle}"
         if down.exists():
             raise SourceDeferred("apihub_down")   # another lead of this run waited for it in vain
@@ -468,8 +473,7 @@ class Files:
                 self._leave_if_staged(grid, cycle, hour, ext)
                 try:
                     attempt_started, marks = time.monotonic(), []
-                    with self.client.session.get(BASE, params={"file": path, "authKey": key}, stream=True,
-                                                 timeout=(10, READ_TIMEOUT)) as response:
+                    with apihub_aux.ask(get, keys) as response:
                         self.client.requests += 1
                         status = response.status_code
                         if status in (429, 500, 502, 503, 504):
@@ -499,7 +503,7 @@ class Files:
                         raise SourceDeferred(f"apihub_{type(error).__name__}") from None
                     self.sleep(5 * (attempt + 1))
             if head[:4] != b"GRIB":
-                text = head.decode("euc-kr", errors="replace").replace(key, "***")
+                text = apihub_aux.hide(head.decode("euc-kr", errors="replace"), apihub_aux.pub_keys())
                 if "not exist" in text:
                     if grid == "nhem" and age(cycle, self.now()) > FALLBACK_AFTER:
                         fallback(self.client.root, cycle, f"{grid} +{hour}h not published after {FALLBACK_AFTER}")
@@ -702,10 +706,10 @@ def file_fields(client, cycle, hour, wanted, grid):
 
 def probe(session, cycle, hour, *, timeout=(3, 8)):
     """True when the nhem file of this lead is served (reads the first bytes only); None on errors."""
-    key = auth_key()
+    get = lambda key: session.get(BASE, params={"file": file_path("nhem", cycle, hour), "authKey": key},
+                                  stream=True, timeout=timeout)
     try:
-        with session.get(BASE, params={"file": file_path("nhem", cycle, hour), "authKey": key}, stream=True,
-                         timeout=timeout) as response:
+        with apihub_aux.ask(get, apihub_aux.pub_keys() or [None]) as response:
             if response.status_code != 200:
                 return None
             return next(response.iter_content(64), b"")[:4] == b"GRIB"

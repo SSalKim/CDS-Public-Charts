@@ -612,7 +612,7 @@ def http_source_factory(work, storage=None):
             root.mkdir(parents=True, exist_ok=True)
             session = requests.Session()
             from ..verify.upper import leads as upper_leads
-            files = KmaEcmwfFiles(session, (os.environ.get("KMA_APIHUB_AUTH_KEY") or "").strip(), str(root))
+            files = KmaEcmwfFiles(session, apihub_aux.pub_keys(), str(root))
             stage = None
             if storage is not None and os.environ.get("ECMWF_STAGE") != "off":
                 from ..ecmwf_stage import StageReader
