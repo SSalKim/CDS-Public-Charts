@@ -9,7 +9,7 @@ from pathlib import Path
 
 import numpy as np
 
-from public_charts import r2, r2_keys
+from public_charts import apihub_aux, r2, r2_keys
 from public_charts import sources as base
 from public_charts.meteogram import collector, stations
 from public_charts.verify import archive, due, job, obs, openmeteo, probe, scores, station_scores, upper
@@ -659,6 +659,25 @@ class SpentLimitTest(unittest.TestCase):
             return mock.Mock(status_code=code, content=ASOS_TEXT.encode() if code == 200 else b"limit of KEY-1")
         return mock.Mock(get=get)
 
+    def setUp(self):
+        patch = mock.patch.dict(apihub_aux._spent, clear=True)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def test_the_last_key_answers_when_the_limits_of_the_others_are_spent(self):
+        """12-27: the hub did not reset the counters at midnight; the backup key is the third one."""
+        asked, events, keys = [], [], ["KEY-1", "KEY-2", "KEY-3"]
+        session = self.session(asked, lambda key, url: 200 if key == "KEY-3" else 403)
+        for _ in range(3):
+            self.assertIn("108", obs.fetch_text(session, obs.ASOS_URL, {}, keys, emit=events.append))
+        self.assertEqual([key for _, _, key in asked], ["KEY-1", "KEY-2", "KEY-3", "KEY-3", "KEY-3"])
+        self.assertEqual([event["event"] for event in events].count("apihub_quota_spent"), 2)
+        self.assertNotIn("KEY-", json.dumps(events))
+        asked.clear()                                   # all spent: the last key still gives the answer
+        with self.assertRaisesRegex(obs.ObsError, "HTTP 403 limit of"):
+            obs.fetch_text(self.session(asked, lambda key, url: 403), obs.ASOS_URL, {}, keys, emit=events.append)
+        self.assertEqual([key for _, _, key in asked], ["KEY-3"])
+
     def test_each_observation_request_goes_to_the_main_key_when_the_limit_is_spent(self):
         asked, events = [], []
         with tempfile.TemporaryDirectory() as root, mock.patch.dict(os.environ, {
@@ -670,7 +689,7 @@ class SpentLimitTest(unittest.TestCase):
                                      ("apihub-pub.kma.go.kr", "kma_sfctm3.php", "KEY-2")])
         self.assertGreater(len(asked), 2)               # soundings and daily extremes follow
         self.assertIn({"event": "apihub_quota_spent", "message": "limit of ***"}, events)
-        self.assertEqual([key for _, _, key in asked], ["KEY-1", "KEY-2"] * (len(asked) // 2))
+        self.assertEqual([key for _, _, key in asked], ["KEY-1"] + ["KEY-2"] * (len(asked) - 1))
         self.assertNotIn("KEY-", json.dumps(events))
 
     def test_both_refused_or_one_key_alone_fails_as_before(self):

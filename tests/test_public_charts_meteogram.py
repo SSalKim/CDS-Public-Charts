@@ -10,7 +10,7 @@ from datetime import datetime, timedelta, timezone
 
 import numpy as np
 
-from public_charts import r2
+from public_charts import apihub_aux, r2
 from public_charts import sources as base
 from public_charts.meteogram import collector, dem, ecmwf_kma, grid, kim, kim_api, kim_probe, kma_probe, stations
 from public_charts.meteogram import sources as mg
@@ -1296,12 +1296,15 @@ class KimApiTest(unittest.TestCase):
             factory = collector.http_source_factory("unused")
             with mock.patch("requests.Session", return_value=mock.Mock()):
                 self.assertEqual(factory("kim").api.keys, ["KEY-1", "KEY-0"])
-            out = io.StringIO()
-            with contextlib.redirect_stdout(out):
+            out, clock = io.StringIO(), [1000.0]
+            with contextlib.redirect_stdout(out), mock.patch.dict(apihub_aux._spent, clear=True), \
+                    mock.patch.object(apihub_aux.time, "monotonic", lambda: clock[0]):
                 api = kim_api.KimApi(Session(refused("한도 KEY-1")), ["KEY-1", "KEY-0"], sleep=lambda _: None)
-                for lead in (3, 4):
+                for lead in (3, 4, 5):
+                    clock[0] += apihub_aux.SPENT_SECONDS if lead == 5 else 0
                     self.assertEqual(float(api.get("2026121712", lead, "t2m")[2][0, 0]), 280.0)
-                self.assertEqual(asked, [general, main, general])       # the next request starts over
+                # A spent key is left alone for ten minutes, then the limit may have been reset.
+                self.assertEqual(asked, [general, main, main, general])
                 self.assertEqual(json.loads(out.getvalue()), {"event": "apihub_quota_spent", "message": "한도 ***"})
                 asked.clear()                                           # a server error is no spent limit
                 api = kim_api.KimApi(Session((504, b"")), ["KEY-1", "KEY-0"], sleep=lambda _: None)

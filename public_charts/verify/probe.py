@@ -55,6 +55,24 @@ def probe(session, auth_key, *, emit=print, now=None):
                                for (stn, launch), levels in list(ascents.items())[:2]}}, ensure_ascii=False))
 
 
+def kim_file_opens(session, key, cycle):
+    """Whether the key may read KIM's whole files (``nwp_file_down``, the API of the ECMWF files): the first bytes
+    of one 30 MB file, or the refusal as an error."""
+    from .. import apihub_aux, sources as base
+    from ..meteogram import kim
+    try:
+        with session.get(kim.BASE, params={"nwp": kim.NWP, "sub": kim.SUB, "tmfc": cycle, "ef": "003", "authKey": key},
+                         timeout=(10, 60), stream=True) as response:
+            if response.status_code != 200:
+                raise obs.ObsError(f"KIM file HTTP {response.status_code} {apihub_aux.message(response, [key])}".strip())
+            head = next(response.iter_content(200), b"")
+    except base.requests.RequestException as error:
+        raise obs.NoAnswer(f"KIM file request failed: {type(error).__name__}") from None
+    if head.startswith(b"\x89HDF"):
+        return True
+    raise obs.ObsError(f"KIM file answered: {apihub_aux.hide(' '.join(head.decode('euc-kr', 'replace').split()), [key])[:120]}")
+
+
 def check_small_keys(session, keys, emit, now=None):
     """Whether each key may read what the small calls ask for: surface observations, daily extremes, soundings and
     KIM (each is a product of its own to apply for). True, false (refused or useless) or null (no answer)."""
@@ -71,7 +89,8 @@ def check_small_keys(session, keys, emit, now=None):
         "sonde": lambda key: obs.parse_sonde_raw(obs.fetch_text(session, obs.SONDE_URL, {
             "YY": date[:4], "MM": date[4:6], "DD1": date[6:], "DD2": date[6:], "help": "0"}, key, emit=emit,
             label="sonde")),
-        "kim": lambda key: KimApi(session, key).get(date + "00", 3, "t2m")}
+        "kim": lambda key: KimApi(session, key).get(date + "00", 3, "t2m"),
+        "kim_file": lambda key: kim_file_opens(session, key, date + "00")}
     good = True
     for number, key in enumerate(keys, 1):
         found = {}
