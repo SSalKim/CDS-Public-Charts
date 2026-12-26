@@ -87,7 +87,8 @@ def run_stations(args, storage):
 
 def run_key_check():
     from public_charts.verify import probe
-    keys, small = apihub_aux.pub_keys(), apihub_aux.small_keys()
+    keys = apihub_aux.pub_keys()
+    small = apihub_aux.small_keys() + [key for key in keys if key not in apihub_aux.small_keys()]
     emit({"event": "apihub_keys", "ecmwf": [name for name in apihub_aux.PUB_KEYS if os.environ.get(name)],
           "different": len(keys), "small": (["KMA_APIHUB_AUTH_KEY_2"] if apihub_aux.aux_key() else [])
           + [apihub_aux.PUB_KEYS[0]]})
