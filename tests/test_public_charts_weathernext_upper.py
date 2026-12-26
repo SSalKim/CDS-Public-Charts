@@ -8,10 +8,11 @@ from datetime import datetime, timezone
 import numpy as np
 import zstandard
 
-from public_charts import policy, producer, sources, weathernext_cloud as cloud, weathernext_upper as upper
+from public_charts import policy, producer, r2_keys, sources, weathernext_cloud as cloud, weathernext_upper as upper
 from public_charts.meteogram.grid import BOX
 from public_charts.meteogram.sources import UPPER_KEYS
 from public_charts.r2 import R2Client
+from public_charts.verify import upper as verify_upper
 
 ROOT = "run/predictions.zarr/"
 
@@ -62,6 +63,22 @@ class UpperMeanTest(unittest.TestCase):
         self.assertTrue(longitude[0] < BOX["west"] and longitude[-1] > BOX["east"])
         self.assertAlmostEqual(totals["temperature_850"].mean() / 2, 270.1, places=4)
         self.assertEqual([lead for lead in range(6, 361, 6) if upper.charted(lead)], cloud.chart_leads())
+
+    def test_the_verification_reads_its_fields_only_and_gets_the_same_means(self):
+        for cycle in ("2026112000", "2026070700"):
+            self.assertEqual({f"{upper.NAMES[name]}_{level}" for name, level in upper.wanted(cycle, 102, verify=True)}, set(verify_upper.source_keys(cycle)))
+        source = FakeSource()
+        own, _, _ = upper.member_sums("project", ROOT, "2026112000", 12, [0, 2], source=source, verify=True)
+        self.assertEqual((set(own), len(source.names)), (set(verify_upper.source_keys("2026112000")), 2 * 8))
+        charts, _, _ = upper.member_sums("project", ROOT, "2026112000", 12, [0, 2], source=FakeSource())
+        cut = {}
+        for kind, verify in (("own", True), ("charts", False)):
+            _, _, latitude, longitude = upper.area(12, verify)
+            cut[kind] = (latitude, longitude, verify_upper.box_slices(latitude, longitude, verify_upper.BOX))
+        for part in (0, 1):
+            np.testing.assert_array_equal(cut["own"][part][cut["own"][2][part]], cut["charts"][part][cut["charts"][2][part]])
+        for name, value in own.items():
+            np.testing.assert_array_equal(value[cut["own"][2]], charts[name][cut["charts"][2]], err_msg=name)
 
     def test_area_covers_the_map(self):
         rows, columns, latitude, longitude = upper.area()
@@ -182,6 +199,15 @@ class CloudRunTest(unittest.TestCase):
         self.assertEqual(len(json.loads(env["REPORTS"])), 2)
         self.assertNotIn("secret", json.dumps(body))
         self.assertNotIn("X-Amz", json.dumps(self.events))
+
+    def test_the_verification_runs_in_a_prepared_job_under_its_own_keys(self):
+        http = FakeCloud()
+        cloud.run(self.cloud(http), self.storage, "2026112000", "abc", [12, 24], self.events.append, name="jobs/ready",
+                  key=r2_keys.STATE_GUEST_FIELDS, verify=True)
+        self.assertEqual(sorted(self.stored), [f"state/verify/upper/weathernext/2026112000/f{lead:03}.npz" for lead in (12, 24)])
+        self.assertFalse([path for _, path, _ in http.calls if path.endswith("/jobs")])
+        body = next(options["json"] for _, path, options in http.calls if path == "jobs/ready:run")
+        self.assertIn({"name": "FIELDS_OF", "value": "verify"}, body["overrides"]["containerOverrides"][0]["env"])
 
     def test_all_leads_fit_one_variable(self):
         targets = [[lead, self.storage.signed_put(f"state/charts/weathernext/2026120712/f{lead:03}.npz", 3600)]

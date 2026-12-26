@@ -107,9 +107,9 @@ class CloudRun:
             raise SystemExit(f"Cloud Run is not ready: {status} {error}")
         return name
 
-    def start(self, name, cycle, commit, targets, reports, tasks):
+    def start(self, name, cycle, commit, targets, reports, tasks, verify=False):
         variables = {"BILLING_PROJECT": self.project, "CYCLE": cycle, "COMMIT": commit,
-                     "TARGETS": json.dumps(targets), "REPORTS": json.dumps(reports)}
+                     "TARGETS": json.dumps(targets), "REPORTS": json.dumps(reports), **({"FIELDS_OF": "verify"} if verify else {})}
         body = {"overrides": {"taskCount": tasks, "containerOverrides": [
             {"env": [{"name": key, "value": value} for key, value in variables.items()]}]}}
         return self.need("POST", f"{name}:run", json=body)["metadata"]["name"]
@@ -161,18 +161,19 @@ def check(cloud, emit):
     return status == 200
 
 
-def run(cloud, storage, cycle, commit, leads, emit, *, minutes=30, tasks=TASKS):
-    """One cycle's averages, stored privately. Returns the cost record. No value is printed."""
+def run(cloud, storage, cycle, commit, leads, emit, *, minutes=30, tasks=TASKS, name=None, key=r2_keys.STATE_CHART_FIELDS, verify=False):
+    """One cycle's averages, stored privately under ``key``. Returns the cost record. No value is printed. ``name``: the job
+    when it is prepared already; ``verify``: the verification's fields only (weathernext_past.py)."""
     from . import weathernext_upper
     started = time.monotonic()
-    keys = {lead: r2_keys.STATE_CHART_FIELDS(MODEL, cycle, lead) for lead in leads}
-    targets = [[lead, storage.signed_put(key, minutes * 60 + 600)] for lead, key in keys.items()]
-    name = cloud.prepare()
+    keys = {lead: key(MODEL, cycle, lead) for lead in leads}
+    targets = [[lead, storage.signed_put(address, minutes * 60 + 600)] for lead, address in keys.items()]
+    name = name or cloud.prepare()
     count = min(tasks, len(leads))
     errors = [r2_keys.STATE_CHART_ERROR(MODEL, cycle, f"{task:02}") for task in range(count)]
     for key in errors:
         storage.delete(key)
-    execution = cloud.start(name, cycle, commit, targets, [storage.signed_put(key, minutes * 60 + 600) for key in errors], count)
+    execution = cloud.start(name, cycle, commit, targets, [storage.signed_put(key, minutes * 60 + 600) for key in errors], count, verify)
     state = cloud.finish(execution, emit, minutes * 60)
     ran = cloud.tasks(execution)
     for task in ran:

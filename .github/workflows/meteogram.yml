@@ -6,7 +6,7 @@ on:
       command:
         description: collect = new model leads; stations = side-panel station list; dem = elevation file; probe-kma-ecmwf / probe-kma-kim = log APIHUB answers only; probe-kma-keys = what each APIHUB key may read; probe-weathernext = log the WeatherNext 3 buckets only; weathernext = store its new cycles in the private bucket (dry_run checks the newest ones and writes nothing); weathernext-cloud-check = log whether Cloud Run is ready; weathernext-upper = average one cycle's members in Google's us-east1 (costs money; private bucket); weathernext-charts = sample charts of a past run from those averages (artifact); weathernext-daily = averages and charts of the newest 00/12Z runs, private bucket (costs money; refuses dry_run); isentropic-sample = isentropic charts of ECMWF 0.1 deg for cycle and leads (artifact only); watch-kma-ecmwf = time arrivals of the current 00/12Z run (minutes = how long)
         type: choice
-        options: [collect, stations, dem, probe-kma-ecmwf, probe-kma-keys, probe-kma-kim, watch-kma-ecmwf, probe-weathernext, weathernext, weathernext-cloud-check, weathernext-upper, weathernext-charts, weathernext-daily, isentropic-sample]
+        options: [collect, stations, dem, probe-kma-ecmwf, probe-kma-keys, probe-kma-kim, watch-kma-ecmwf, probe-weathernext, weathernext, weathernext-cloud-check, weathernext-upper, weathernext-charts, weathernext-daily, weathernext-past, isentropic-sample]
         default: collect
       dry_run:
         description: Write to a run artifact instead of R2
@@ -21,7 +21,7 @@ on:
         type: string
         default: '20'
       cycle:
-        description: weathernext-upper / -charts / -daily and isentropic-sample only, the run (YYYYMMDDHH)
+        description: weathernext-upper / -charts / -daily and isentropic-sample only, the run (YYYYMMDDHH); weathernext-past, FIRST-LAST
         type: string
         default: ''
       leads:
@@ -33,12 +33,12 @@ permissions:
 concurrency:
   # One writer of meteogram/index.json at a time; a queued dispatch waits instead of cancelling.
   # The WeatherNext commands write only their own private objects, so they do not wait in that queue.
-  group: ${{ inputs.command == 'probe-kma-keys' && 'cds-apihub-keys' || inputs.command == 'isentropic-sample' && 'cds-isentropic' || inputs.command == 'weathernext-daily' && 'cds-weathernext-charts' || contains(inputs.command, 'weathernext') && 'cds-weathernext' || 'cds-meteogram' }}
+  group: ${{ inputs.command == 'probe-kma-keys' && 'cds-apihub-keys' || inputs.command == 'isentropic-sample' && 'cds-isentropic' || contains(fromJSON('["weathernext-daily","weathernext-past"]'), inputs.command) && 'cds-weathernext-charts' || contains(inputs.command, 'weathernext') && 'cds-weathernext' || 'cds-meteogram' }}
   cancel-in-progress: false
 jobs:
   meteogram:
     runs-on: ubuntu-24.04
-    timeout-minutes: ${{ inputs.command == 'watch-kma-ecmwf' && 300 || inputs.command == 'weathernext' && 90 || inputs.command == 'weathernext-daily' && 60 || 35 }}
+    timeout-minutes: ${{ inputs.command == 'watch-kma-ecmwf' && 300 || inputs.command == 'weathernext' && 90 || contains(fromJSON('["weathernext-daily","weathernext-past"]'), inputs.command) && 60 || 35 }}
     env:
       PYTHONUTF8: '1'
       OPENBLAS_NUM_THREADS: '1'
@@ -70,7 +70,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if [[ '${{ inputs.command }}' == collect || '${{ inputs.command }}' == weathernext-charts || '${{ inputs.command }}' == weathernext-daily || '${{ inputs.command }}' == isentropic-sample ]]; then
+          if [[ '${{ inputs.command }}' == collect || '${{ inputs.command }}' == weathernext-charts || '${{ inputs.command }}' == weathernext-daily || '${{ inputs.command }}' == weathernext-past || '${{ inputs.command }}' == isentropic-sample ]]; then
             # ICON remapping, UKMO NetCDF and the AIGFS humidity estimate use the chart stack.
             python -m pip install -r requirements-icon-charts.txt
           else
@@ -90,9 +90,9 @@ jobs:
           PUBLIC_CHARTS_R2_SECRET_ACCESS_KEY: ${{ secrets.PUBLIC_CHARTS_R2_SECRET_ACCESS_KEY }}
           PUBLIC_CHARTS_R2_BUCKET: ${{ secrets.PUBLIC_CHARTS_R2_BUCKET }}
           # Private bucket (WeatherNext forecasts only).
-          PUBLIC_CHARTS_R2_STATE_ACCESS_KEY_ID: ${{ contains(fromJSON('["weathernext","weathernext-upper","weathernext-charts","weathernext-daily"]'), inputs.command) && secrets.PUBLIC_CHARTS_R2_STATE_ACCESS_KEY_ID || '' }}
-          PUBLIC_CHARTS_R2_STATE_SECRET_ACCESS_KEY: ${{ contains(fromJSON('["weathernext","weathernext-upper","weathernext-charts","weathernext-daily"]'), inputs.command) && secrets.PUBLIC_CHARTS_R2_STATE_SECRET_ACCESS_KEY || '' }}
-          PUBLIC_CHARTS_R2_STATE_BUCKET: ${{ contains(fromJSON('["weathernext","weathernext-upper","weathernext-charts","weathernext-daily"]'), inputs.command) && secrets.PUBLIC_CHARTS_R2_STATE_BUCKET || '' }}
+          PUBLIC_CHARTS_R2_STATE_ACCESS_KEY_ID: ${{ contains(fromJSON('["weathernext","weathernext-upper","weathernext-charts","weathernext-daily","weathernext-past"]'), inputs.command) && secrets.PUBLIC_CHARTS_R2_STATE_ACCESS_KEY_ID || '' }}
+          PUBLIC_CHARTS_R2_STATE_SECRET_ACCESS_KEY: ${{ contains(fromJSON('["weathernext","weathernext-upper","weathernext-charts","weathernext-daily","weathernext-past"]'), inputs.command) && secrets.PUBLIC_CHARTS_R2_STATE_SECRET_ACCESS_KEY || '' }}
+          PUBLIC_CHARTS_R2_STATE_BUCKET: ${{ contains(fromJSON('["weathernext","weathernext-upper","weathernext-charts","weathernext-daily","weathernext-past"]'), inputs.command) && secrets.PUBLIC_CHARTS_R2_STATE_BUCKET || '' }}
           KMA_APIHUB_AUTH_KEY: ${{ (inputs.command == 'stations' || inputs.command == 'isentropic-sample' || startsWith(inputs.command, 'probe-kma-') || inputs.command == 'watch-kma-ecmwf' || (inputs.command == 'collect' && (contains(inputs.models, 'kim') || contains(inputs.models, 'ecmwf')))) && secrets.KMA_APIHUB_AUTH_KEY || '' }}
           KMA_APIHUB_AUTH_KEY_BACKUP: ${{ (inputs.command == 'probe-kma-keys' || (inputs.command == 'collect' && contains(inputs.models, 'ecmwf'))) && secrets.KMA_APIHUB_AUTH_KEY_BACKUP || '' }}
           KMA_APIHUB_AUTH_KEY_2: ${{ secrets.KMA_APIHUB_AUTH_KEY_2 }}

@@ -280,7 +280,7 @@ class DailyTest(unittest.TestCase):
         self.assertEqual(list(self.storage.json(INDEX)["cycles"]), ["2026123100"])
         self.assertFalse([key for key in self.storage.objects if "2026122312/" in key])
         self.assertIn("state/verify/upper/weathernext/2026122312.bin.gz", self.storage.objects)     # still being scored
-        self.run_daily(now=datetime(2027, 1, 7, 8, tzinfo=timezone.utc), cycles=["2027010700"])
+        self.run_daily(now=datetime(2027, 2, 8, 8, tzinfo=timezone.utc), cycles=["2027020800"])
         self.assertNotIn("state/verify/upper/weathernext/2026122312.bin.gz", self.storage.objects)
 
 

@@ -38,6 +38,11 @@ FIELDS = {"geopotential": (1000, 925, 850, 700, 500, 300), "temperature": (925, 
 GUIDANCE_FIELDS = {"geopotential": (500,), "temperature": (925, 850, 700),
                    "u_component_of_wind": (925, 850), "v_component_of_wind": (925, 850)}
 GUIDANCE_AREA = (32, 39.5, 123.5, 133)          # south, north, west, east: around meteogram.grid.BOX
+# What the upper-air verification scores (verify.upper), for past runs without charts (weathernext_past.py), at 300 hPa where
+# another month has 200; the area holds verify.upper.BOX.
+VERIFY_FIELDS = {"geopotential": (500,), "temperature": (850, 700), "specific_humidity": (700,),
+                 "u_component_of_wind": (850, 300), "v_component_of_wind": (850, 300)}
+VERIFY_AREA = (31, 41, 122, 134.5)
 NAMES = {"geopotential": "geopotential", "temperature": "temperature", "u_component_of_wind": "wind_u",
          "v_component_of_wind": "wind_v", "specific_humidity": "specific_humidity"}
 THETA_LEVELS = (925, 850, 700)
@@ -78,13 +83,13 @@ def charted(lead):
     return lead <= 96 or lead % 12 == 0
 
 
-def wanted(cycle, lead):
+def wanted(cycle, lead, verify=False):
     """[(field, level)] read for a lead."""
-    if not charted(lead):
+    if not verify and not charted(lead):
         return [(name, level) for name, levels in GUIDANCE_FIELDS.items() for level in levels]
     top = top_level(cycle)
-    return [(name, top if level == 300 and name != "specific_humidity" else level) for name, levels in FIELDS.items()
-            for level in levels]
+    return [(name, top if level == 300 and name != "specific_humidity" else level) for name, levels in
+            (VERIFY_FIELDS if verify else FIELDS).items() for level in levels]
 
 
 class Source:
@@ -138,21 +143,21 @@ def check_layout(meta):
             raise ValueError(f"unexpected layout of {name}")
 
 
-def area(lead=0):
+def area(lead=0, verify=False):
     """(rows, columns, latitude, longitude) of what leaves Google on the 0.25 deg grid; rows run south to north."""
-    south, north, west, east = (SOUTH, NORTH, WEST, EAST) if charted(lead) else GUIDANCE_AREA
+    south, north, west, east = VERIFY_AREA if verify else (SOUTH, NORTH, WEST, EAST) if charted(lead) else GUIDANCE_AREA
     latitude, longitude = np.arange(721) * .25 - 90, np.arange(1440) * .25
     rows = slice(int((south + 90) * 4), int((north + 90) * 4) + 1)
     columns = slice(int(west * 4), int(east * 4) + 1)
     return rows, columns, latitude[rows], longitude[columns]
 
 
-def member_sums(project, root, cycle, lead, members, threads=THREADS, source=None):
+def member_sums(project, root, cycle, lead, members, threads=THREADS, source=None, verify=False):
     """({name: sum over the members}, bytes read, CPU seconds). One process works through its share of the members."""
     before = time.process_time()
     source = source or Source(project)
-    rows, columns, *_ = area(lead)
-    keys = wanted(cycle, lead)
+    rows, columns, *_ = area(lead, verify)
+    keys, charts = wanted(cycle, lead, verify), charted(lead) and not verify
     totals, size = {}, 0
 
     def fetch(item):
@@ -175,9 +180,9 @@ def member_sums(project, root, cycle, lead, members, threads=THREADS, source=Non
             for (name, level), (count, value) in zip(keys, pool.map(fetch, [(*key, member) for key in keys])):
                 fields[f"{NAMES[name]}_{level}"] = value
                 size += count
-            for level in THETA_LEVELS if charted(lead) else ():
+            for level in THETA_LEVELS if charts else ():
                 add(f"theta_e_{level}", theta_e(level, fields[f"temperature_{level}"], fields[f"specific_humidity_{level}"]))
-            for level in (*SPEED_LEVELS, top_level(cycle)) if charted(lead) else ():
+            for level in (*SPEED_LEVELS, top_level(cycle)) if charts else ():
                 add(f"wind_speed_{level}", np.hypot(fields[f"wind_u_{level}"], fields[f"wind_v_{level}"]))
             for name, value in fields.items():
                 add(name, value)
@@ -218,19 +223,19 @@ def unpack(body):
     return fields, info
 
 
-def average(project, root, cycle, lead, pool, processes):
+def average(project, root, cycle, lead, pool, processes, verify=False):
     started, busy = time.monotonic(), 0.
-    jobs = [pool.submit(member_sums, project, root, cycle, lead, range(first, MEMBERS, processes)) for first in range(processes)]
+    jobs = [pool.submit(member_sums, project, root, cycle, lead, range(first, MEMBERS, processes), verify=verify) for first in range(processes)]
     totals, size = {}, 0
     for job in jobs:
         part, count, used = job.result()
         size, busy = size + count, busy + used
         for name, value in part.items():
             totals[name] = totals[name] + value if name in totals else value
-    _, _, latitude, longitude = area(lead)
+    _, _, latitude, longitude = area(lead, verify)
     info = {"lead": lead, "members": MEMBERS, "seconds": round(time.monotonic() - started, 2),
             "cpu_seconds": round(busy, 1), "cpus": processes, "gigabytes": round(size / 1e9, 3),
-            "objects": MEMBERS * len(wanted(cycle, lead))}
+            "objects": MEMBERS * len(wanted(cycle, lead, verify))}
     return pack({name: value / MEMBERS for name, value in totals.items()}, latitude, longitude, info), info
 
 
@@ -244,7 +249,7 @@ def main(env=os.environ):
     check_layout(json.loads(Source(project).read(root + "zarr.json"))["consolidated_metadata"]["metadata"])
     with ProcessPoolExecutor(PROCESSES) as pool:
         for lead, address in targets[index::count]:
-            body, info = average(project, root, cycle, lead, pool, PROCESSES)
+            body, info = average(project, root, cycle, lead, pool, PROCESSES, env.get("FIELDS_OF") == "verify")
             for attempt in range(TRIES):
                 try:
                     status = requests.put(address, data=body, timeout=(10, 120)).status_code

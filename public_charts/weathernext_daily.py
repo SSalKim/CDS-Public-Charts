@@ -32,7 +32,9 @@ MODEL = weathernext_cloud.MODEL
 LAST_LEAD = 240
 RECENT_HOURS = 20               # the newest run, or the one before it until its data are there; never older ones (user)
 KEEP_DAYS = 7
-KEEP_UPPER_DAYS = 14            # verification scores a run for 12 days
+# Verification scores a run for 12 days, but weathernext_past.py stores runs up to a month old: with 14 days here, the
+# job of 12-26 deleted eight of them before they were scored. A pack is 0.2 MB and costs money to make again.
+KEEP_UPPER_DAYS = 45
 TRIES = 3                       # paid starts per run (user, 12-24; 2 before)
 TASKS = 14                      # two leads each: half the start-up time of one each, five minutes in all
 MONTH_LIMIT_USD = 5.             # user, 12-23
