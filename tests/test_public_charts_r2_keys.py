@@ -285,6 +285,7 @@ class RegistryTests(unittest.TestCase):
         "verify/stations-weathernext.json": r2_keys.VERIFY_STATIONS_WITH("weathernext"),
         "state/verify/weathernext/2026122200.json.gz": r2_keys.STATE_GUEST_FORECAST("weathernext", "2026122200"),
         "state/verify/upper/weathernext/2026122200.bin.gz": r2_keys.STATE_GUEST_UPPER("weathernext", "2026122200"),
+        "state/verify/upper/weathernext/2026111800/f012.npz": r2_keys.STATE_GUEST_FIELDS("weathernext", "2026111800", 12),
         "state/meteogram/weathernext/2026122200.bin": r2_keys.STATE_GUEST_GRID("weathernext", "2026122200"),
         "state/charts/weathernext/2026122212/006_gph500_asia.webp": r2_keys.STATE_CHART_IMAGE("weathernext", "2026122212", "006_gph500_asia"),
         "state/charts/weathernext/2026122412/wn3_asia_gph500_s006_2026122412_0123456789abcdef.webp":

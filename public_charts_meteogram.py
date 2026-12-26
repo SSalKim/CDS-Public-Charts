@@ -10,6 +10,7 @@
   python public_charts_meteogram.py probe-weathernext               (needs GCP_SA_KEY, GCP_PROJECT_ID; prints only)
   python public_charts_meteogram.py weathernext [--minutes 50] [--dry-run]    (needs GCP_SA_KEY and both R2 buckets; private bucket only)
   python public_charts_meteogram.py weathernext-daily [--cycle YYYYMMDDHH]    (needs GCP_SA_KEY, GCP_PROJECT_ID, GITHUB_SHA and the private bucket; costs money)
+  python public_charts_meteogram.py weathernext-past --cycle FIRST-LAST [--dry-run]    (the same; verification packs of past runs, costs money)
   python public_charts_meteogram.py watch-kma-ecmwf --minutes 200   (needs KMA_APIHUB_AUTH_KEY; times arrivals of today's 00/12Z run)
   python public_charts_meteogram.py isentropic-sample --cycle YYYYMMDDHH --leads 72,75 --thetas 285,280,275 --out DIR    (needs KMA_APIHUB_AUTH_KEY; PNG files only)
 
@@ -202,7 +203,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("command", choices=("collect", "stations", "dem", "probe-kma-ecmwf", "probe-kma-keys", "probe-kma-kim", "watch-kma-ecmwf", "ecmwf-ingest", "probe-weathernext", "weathernext",
                                             "weathernext-cloud-check", "weathernext-upper", "weathernext-charts", "weathernext-daily",
-                                            "isentropic-sample"))
+                                            "weathernext-past", "isentropic-sample"))
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--out", default="meteogram-out")
     parser.add_argument("--work", default=os.environ.get("RUNNER_TEMP", "/tmp") + "/meteogram-work")
@@ -237,6 +238,9 @@ def main(argv=None):
             raise SystemExit("weathernext-daily has no dry run: it pays Google and stores its charts")
         from public_charts import weathernext_daily
         return weathernext_daily.main(os.environ, emit, work=args.work, cycle=args.cycle)
+    if args.command == "weathernext-past":
+        from public_charts import weathernext_past
+        return weathernext_past.main(os.environ, emit, cycles=args.cycle, dry_run=args.dry_run)
     if args.command == "weathernext":
         return run_weathernext(args)
     if args.command == "watch-kma-ecmwf":
