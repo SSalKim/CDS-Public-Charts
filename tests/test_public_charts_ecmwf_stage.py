@@ -692,7 +692,7 @@ class IngestTest(unittest.TestCase):
                          datetime(2026, 12, 20, 15, 1, tzinfo=timezone.utc))
 
         class Response:
-            status_code = 403
+            status_code, content = 403, b""
 
             def __enter__(self):
                 return self
@@ -718,21 +718,27 @@ class IngestTest(unittest.TestCase):
             files.get(CYCLE, 3)
         self.assertEqual(Session.calls, 2)
 
-    def key_run(self, *requests_at, answers):
+    def key_run(self, *requests_at, answers, cut=False):
         """(results, keys asked, events) of one download per time in ``requests_at``; ``answers``: key -> status,
-        or an exception, for a request at that time."""
+        or an exception, for a request at that time; ``cut``: the text of a refusal does not arrive."""
         from public_charts.meteogram.ecmwf_kma import KmaEcmwfError, KmaEcmwfFiles
         now, asked, events, results = [None], [], [], []
 
         class Response:
-            def __init__(self, status):
-                self.status_code = status
+            def __init__(self, status, key):
+                self.status_code, self.key = status, key
 
             def __enter__(self):
                 return self
 
             def __exit__(self, *args):
                 return False
+
+            @property
+            def content(self):
+                if cut:
+                    raise base.requests.ConnectionError(f"cut at authKey={self.key}")
+                return f"한도 초과: {self.key}".encode("euc-kr")
 
             def close(self):
                 pass
@@ -745,7 +751,7 @@ class IngestTest(unittest.TestCase):
             answer = answers(params["authKey"], now[0])
             if isinstance(answer, Exception):
                 raise answer
-            return Response(answer)
+            return Response(answer, params["authKey"])
 
         with tempfile.TemporaryDirectory() as work:
             files = KmaEcmwfFiles(mock.Mock(get=get), ["MAIN-KEY", "BACKUP-KEY"], work, sleep=lambda s: None,
@@ -767,7 +773,14 @@ class IngestTest(unittest.TestCase):
             day, day, reset, answers=lambda key, at: 403 if key == "MAIN-KEY" and at < reset else 200)
         self.assertEqual(results, [True] * 3)
         self.assertEqual(asked, ["MAIN-KEY", "BACKUP-KEY", "BACKUP-KEY", "MAIN-KEY"])
-        self.assertEqual(events, [{"event": "apihub_key_refused", "status": 403, "keys_left": 1}])
+        self.assertEqual(events, [{"event": "apihub_key_refused", "status": 403, "keys_left": 1,
+                                   "message": "한도 초과: ***"}])
+
+    def test_the_backup_key_takes_over_when_the_text_of_the_refusal_does_not_arrive(self):
+        day = datetime(2026, 12, 26, 6, 0, tzinfo=timezone.utc)
+        results, asked, events = self.key_run(day, answers=lambda key, at: 403 if key == "MAIN-KEY" else 200, cut=True)
+        self.assertEqual((results, asked), ([True], ["MAIN-KEY", "BACKUP-KEY"]))
+        self.assertEqual([event["message"] for event in events], [""])
 
     def test_a_refused_key_is_asked_again_after_the_reset_though_the_backup_did_not_answer(self):
         day = datetime(2026, 12, 26, 6, 0, tzinfo=timezone.utc)
@@ -780,9 +793,12 @@ class IngestTest(unittest.TestCase):
     def test_two_refused_keys_wait_for_the_reset_and_fail_no_lead(self):
         day = datetime(2026, 12, 26, 6, 0, tzinfo=timezone.utc)
         for status in (403, 401):       # the backup's quota is spent, or the key does not work
-            results, asked, _ = self.key_run(day, day, answers=lambda key, at: 403 if key == "MAIN-KEY" else status)
+            results, asked, events = self.key_run(day, day,
+                                                  answers=lambda key, at: 403 if key == "MAIN-KEY" else status)
             self.assertEqual(results, ["kma_ecmwf_http_403", "kma_ecmwf_quota_wait"])
             self.assertEqual(asked, ["MAIN-KEY", "BACKUP-KEY"])
+            self.assertEqual([(event["status"], event["keys_left"], event["message"]) for event in events],
+                             [(403, 1, "한도 초과: ***"), (status, 0, "한도 초과: ***")])
 
     def test_key_check_reads_one_old_file_with_each_key(self):
         from public_charts.meteogram import ecmwf_probe

@@ -63,6 +63,10 @@ class Response:
         for start in range(0, len(self.body), size):
             yield self.body[start:start + size]
 
+    @property
+    def content(self):
+        return b"".join(self.iter_content(1000))
+
 
 class SlowResponse(Response):
     """Sends ``body`` in 1 kB chunks while a fake clock runs 70 s per chunk."""
@@ -117,6 +121,7 @@ class ApihubEcmwfTest(unittest.TestCase):
     def test_backup_key_takes_a_file_the_main_key_is_refused(self):
         from public_charts import apihub_aux
         asked, main_status = [], [403]
+        said = json.dumps({"result": {"status": 403, "message": f"한도를 초과하였습니다. {KEY}"}}).encode()
 
         class Closable(Response):
             def close(self):
@@ -125,7 +130,7 @@ class ApihubEcmwfTest(unittest.TestCase):
         class KeySession:
             def get(self, url, params=None, **_):
                 asked.append(params["authKey"])
-                return Closable(200, nhem_file()) if params["authKey"] == "BACKUP" else Closable(main_status[0], b"")
+                return Closable(200, nhem_file()) if params["authKey"] == "BACKUP" else Closable(main_status[0], said)
 
         with mock.patch.dict(os.environ, {"KMA_APIHUB_AUTH_KEY_BACKUP": "BACKUP"}):
             self.assertEqual(apihub_aux.pub_keys(), [KEY, "BACKUP"])
@@ -136,7 +141,8 @@ class ApihubEcmwfTest(unittest.TestCase):
                 fields = apihub.fetch(Client(self.root, KeySession()), CYCLE, 252, {"pressure_msl"}, "nhem")
             self.assertEqual(asked, [KEY, "BACKUP"] * 2)
             self.assertIn("pressure_msl", fields)
-            self.assertIn("apihub_key_refused", out.getvalue())
+            self.assertIn('{"event": "apihub_key_refused", "status": 403, "keys_left": 1, '
+                          '"message": "한도를 초과하였습니다. ***"}', out.getvalue())
             self.assertNotIn(KEY, out.getvalue())
             self.assertNotIn("BACKUP", out.getvalue())
             asked.clear()

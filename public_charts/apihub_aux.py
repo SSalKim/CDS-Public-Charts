@@ -13,6 +13,8 @@ the main key instead (12-26, user).
 import json
 import os
 
+import requests
+
 MAIN_HOST = "apihub-pub.kma.go.kr"
 DEFAULT_AUX_HOST = "apihub.kma.go.kr"
 PUB_KEYS = ("KMA_APIHUB_AUTH_KEY", "KMA_APIHUB_AUTH_KEY_BACKUP")
@@ -50,25 +52,36 @@ def key_list(keys):
 
 def ask(get, keys, emit=None):
     """``get(key)`` with the first of ``keys`` that APIHUB does not refuse. A refused key leaves the list; the
-    last one stays, and its answer is the caller's."""
+    last one stays, and its answer is the caller's. The event holds what the hub said, as a 403 is a spent
+    limit as well as a product without a right to it."""
     while True:
         response = get(keys[0])
-        if response.status_code not in REFUSED or len(keys) < 2:
+        if response.status_code not in REFUSED:
+            return response
+        event = {"event": "apihub_key_refused", "status": response.status_code, "keys_left": len(keys) - 1,
+                 "message": message(response, keys)}
+        emit(event) if emit else print(json.dumps(event, ensure_ascii=False), flush=True)
+        if len(keys) < 2:
             return response
         response.close()
         del keys[0]
-        event = {"event": "apihub_key_refused", "status": response.status_code, "keys_left": len(keys)}
-        emit(event) if emit else print(json.dumps(event), flush=True)
 
 
 def refusal(response, keys):
     """What an HTTP 403 says, e.g. ``일반사용자용 도메인입니다.``; "" for any other answer."""
-    if response.status_code != 403:
+    return message(response, keys) if response.status_code == 403 else ""
+
+
+def message(response, keys):
+    """The hub's words in an answer without data, with the keys hidden; "" when they do not arrive."""
+    try:
+        body = response.content
+    except requests.RequestException:   # its text can hold the request URL
         return ""
     try:
-        text = response.content[:1000].decode("utf-8")
+        text = body.decode("utf-8")
     except UnicodeDecodeError:
-        text = response.content[:1000].decode("euc-kr", errors="replace")
+        text = body.decode("euc-kr", errors="replace")
     try:
         text = str(json.loads(text)["result"]["message"])
     except (ValueError, KeyError, TypeError):
@@ -93,7 +106,7 @@ def ask_small(get, keys, emit=None):
 
 
 def hide(text, keys):
-    for key in keys:
+    for key in filter(None, keys):
         text = text.replace(key, "***")
     return text
 
