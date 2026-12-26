@@ -1095,5 +1095,9 @@ class AuxAccountTest(unittest.TestCase):
                 self.assertEqual(apihub_aux.small_keys(), ["aux", "main"])      # the backup may read ECMWF only
                 with mock.patch.dict(os.environ, {"KMA_APIHUB_AUTH_KEY_2": ""}):
                     self.assertEqual(apihub_aux.small_keys(), ["main"])
+                with mock.patch.dict(os.environ, {"KMA_APIHUB_SMALL_BACKUP": "on"}):     # 12-27, user
+                    self.assertEqual(apihub_aux.small_keys(), ["aux", "main", "backup"])
+            with mock.patch.dict(os.environ, {"KMA_APIHUB_SMALL_BACKUP": "on"}):
+                self.assertEqual(apihub_aux.small_keys(), ["aux", "main"])
             self.assertEqual(apihub_aux.rehost(url, "aux"), url.replace("apihub-pub", "apihub"))
             self.assertEqual(apihub_aux.rehost(url, "main"), url)  # the ECMWF key keeps its host

@@ -9,9 +9,14 @@ A second apihub-pub key (``KMA_APIHUB_AUTH_KEY_BACKUP``) takes over the ECMWF fi
 refused: on 12-26 the hub showed 39 of 50 GB used before 00Z, which needs 11.7 GB. It has no right to KIM and
 ``sts_ta`` and cannot apply for them, so when the general account's daily limit is spent the small APIs go to
 the main key instead (12-26, user).
+
+On 12-27 the hub did not reset its counters at midnight and both of those keys stayed refused. With
+``KMA_APIHUB_SMALL_BACKUP=on`` (user, for the time being) the small APIs may use the backup key as the last one;
+it reads ASOS and the soundings, not ``sts_ta``, and KIM only once its account has applied for the box API.
 """
 import json
 import os
+import time
 
 import requests
 
@@ -20,6 +25,8 @@ DEFAULT_AUX_HOST = "apihub.kma.go.kr"
 PUB_KEYS = ("KMA_APIHUB_AUTH_KEY", "KMA_APIHUB_AUTH_KEY_BACKUP")
 NOT_QUOTA = ("신청", "도메인")   # words of a 403 that is not about the daily limit
 REFUSED = (401, 403)    # key unknown or expired; daily quota spent, or a product the key has not applied for
+SPENT_SECONDS = 600     # a small-API key whose daily limit is spent is left alone this long
+_spent = {}             # {key: time.monotonic() when it is asked again}
 
 
 def aux_key():
@@ -41,8 +48,10 @@ def pub_keys():
 
 
 def small_keys():
-    """The keys for the small APIs, in the order they are used: the general account, then the main key."""
-    return _different([aux_key(), (os.environ.get(PUB_KEYS[0]) or "").strip()])
+    """The keys for the small APIs, in the order they are used: the general account, then the main key, then the
+    backup key while ``KMA_APIHUB_SMALL_BACKUP`` is on."""
+    names = PUB_KEYS if os.environ.get("KMA_APIHUB_SMALL_BACKUP") == "on" else PUB_KEYS[:1]
+    return _different([aux_key(), *((os.environ.get(name) or "").strip() for name in names)])
 
 
 def key_list(keys):
@@ -91,16 +100,18 @@ def message(response, keys):
 
 def ask_small(get, keys, emit=None):
     """``get(key)`` with the first key, and with the next one only when the daily limit is spent (user): not after
-    a timeout, a server error or an unknown key, nor when a 403 is about the product or the host. Every request
-    starts with the first key again."""
-    for number, key in enumerate(keys, 1):
+    a timeout, a server error or an unknown key, nor when a 403 is about the product or the host. A spent key is
+    asked again after ``SPENT_SECONDS``, so a reset limit is noticed; the last key is always asked."""
+    now = time.monotonic()
+    for key in [key for key in keys[:-1] if _spent.get(key, now) <= now] + keys[-1:]:
         response = get(key)
-        if number == len(keys) or response.status_code != 403:
+        if key == keys[-1] or response.status_code != 403:
             return response
         text = refusal(response, keys)
         if any(word in text for word in NOT_QUOTA):
             return response
         response.close()
+        _spent[key] = time.monotonic() + SPENT_SECONDS
         event = {"event": "apihub_quota_spent", "message": text}
         emit(event) if emit else print(json.dumps(event, ensure_ascii=False), flush=True)
 
