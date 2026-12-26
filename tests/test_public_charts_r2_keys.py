@@ -307,6 +307,8 @@ class RegistryTests(unittest.TestCase):
         "verify/summary.json": r2_keys.VERIFY_SUMMARY,
         "verify/stations.json": r2_keys.VERIFY_STATIONS,
         "verify/station/47108.json": r2_keys.VERIFY_STATION("47108"),
+        "verify/sonde/47102.json": r2_keys.VERIFY_SONDE("47102"),
+        "verify/station-daily/sonde-rank/20261218.json.gz": r2_keys.VERIFY_STATION_DAILY("sonde-rank", "20261218"),
         "verify/station-daily/rank/20261218.json.gz": r2_keys.VERIFY_STATION_DAILY("rank", "20261218"),
         "verify/obs/asos/20261221.json.gz": r2_keys.VERIFY_OBS("asos", "20261221"),
         "verify/obs/sonde/20261221.json.gz": r2_keys.VERIFY_OBS("sonde", "20261221"),
