@@ -65,7 +65,7 @@ import tempfile
 import time
 
 from .. import ecmwf_stage as stage
-from .. import sources as base
+from .. import policy, sources as base
 from . import ecmwf_kma, sources as mg
 
 START_HOURS = 5.0          # begin polling this long after the cycle (first file ~5.8 h)
@@ -95,12 +95,14 @@ LOOKBACK_HOURS = 20
 
 
 def cycles(now):
-    """00/12 UTC cycles whose files may be out, newest first, within ``LOOKBACK_HOURS``."""
+    """00/12 UTC cycles whose files may be out, newest first, within ``LOOKBACK_HOURS``, without those left to
+    the open data (``policy.ECMWF_OPEN_CYCLES``)."""
     latest = (now - timedelta(hours=START_HOURS)).replace(minute=0, second=0, microsecond=0)
     result, current = [], latest
     while current >= now - timedelta(hours=LOOKBACK_HOURS):
-        if current.hour in (0, 12):
-            result.append(current.strftime("%Y%m%d%H"))
+        cycle = current.strftime("%Y%m%d%H")
+        if current.hour in (0, 12) and cycle not in policy.ECMWF_OPEN_CYCLES:
+            result.append(cycle)
         current -= timedelta(hours=1)
     return result
 

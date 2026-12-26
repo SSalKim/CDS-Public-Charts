@@ -17,6 +17,11 @@ ECMWF_EXTENSION_HOURS = tuple(range(252, 361, 12))
 # Korea images are 0.25 deg; the viewer lets the reader choose. No Asia charts: KMA's stay in use.
 # None makes none.
 ECMWF_KOREA_CUTOVER = "2026122212"
+# 00/12Z cycles read from ECMWF's open data instead of the KMA APIHUB (12-27, user): the hub had stopped
+# resetting its daily limits, so until KMA is back at work (12-28 09 KST) the backup key's 50 GB is kept for
+# the daytime 00Z. A cycle costs about 11.5 GB there. The same charts and guidance come later: 0.25 deg about
+# 7.5 h and 0.1 deg about 9.5 h after the cycle, the guidance 3-hourly to 144 h.
+ECMWF_OPEN_CYCLES = frozenset({"2026122612", "2026122712"})
 ECMWF_KOREA_HOURS = tuple(range(0, 85, 3)) + (90, 96) + tuple(range(108, 241, 12))
 # ECMWF 06/18Z Korea charts at 0.1 deg (12-22, user). KMA APIHUB has no 06/18Z file; ECMWF's open data
 # publishes its 0.1 deg files exactly 2 h after the 0.25 deg ones, all leads at once (0-144 h). They are a

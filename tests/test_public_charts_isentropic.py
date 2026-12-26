@@ -10,9 +10,9 @@ from unittest import mock
 import numpy as np
 from PIL import Image
 
-from public_charts import ecmwf_stage as stage, isentropic, kma_gate, policy, producer
+from public_charts import apihub_ecmwf, ecmwf_stage as stage, isentropic, kma_gate, policy, producer
 from public_charts.meteogram import collector, ecmwf_ingest
-from public_charts.sources import Decoded, NotReady
+from public_charts.sources import Decoded, NotReady, Provider
 
 CYCLE = "2026122412"
 
@@ -53,6 +53,30 @@ class IsentropicTest(unittest.TestCase):
         flat = {"sp": self.surface, **{f"{name}{level}": value for name, levels in self.fields.items()
                                        for level, value in levels.items()}}
         return {key: Decoded(value.astype(np.float32), self.latitude, self.longitude, {}) for key, value in flat.items()}
+
+    def test_a_cycle_without_an_ingest_reads_the_open_data(self):
+        latitude, longitude = apihub_ecmwf.axes("asia")
+        asked = []
+
+        def fine(provider, cycle, hour, wanted):
+            asked.append(set(wanted))
+            return {key: Decoded(np.full((len(latitude), len(longitude)), 1e5 if key == "surface_pressure" else 280.),
+                                 latitude[::-1], longitude, {}) for key in wanted}
+
+        with tempfile.TemporaryDirectory() as root, mock.patch.object(Provider, "ecmwf_fine", fine), \
+                mock.patch.object(policy, "ECMWF_OPEN_CYCLES", frozenset({CYCLE})), \
+                mock.patch.object(stage, "public_get", side_effect=AssertionError("No stage")):
+            with mock.patch.object(apihub_ecmwf, "age", return_value=apihub_ecmwf.FINE_AFTER / 2), \
+                    self.assertRaises(NotReady):
+                isentropic.staged_inputs(CYCLE, 48, root)
+            self.assertEqual(asked, [])
+            with mock.patch.object(apihub_ecmwf, "age", return_value=apihub_ecmwf.FINE_AFTER):
+                isentropic.staged_inputs(CYCLE, 48, root)
+                got = isentropic.staged_inputs(CYCLE, 48, root)     # kept in the workspace
+        self.assertEqual(len(asked), 1)
+        np.testing.assert_array_equal(got[0], latitude)
+        self.assertEqual(sorted(got[2]["t"], reverse=True), list(isentropic.OPEN_LEVELS))
+        self.assertEqual(float(got[3].mean()), 1e5)
 
     def test_staged_fields_come_back_the_same_and_a_missing_object_waits(self):
         blob = stage.pack(self.staged(), CYCLE, 48)

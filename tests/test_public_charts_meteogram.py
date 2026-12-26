@@ -224,6 +224,14 @@ class PlanTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             mg.MeteogramSource("gfs", None, "0p1")
 
+    def test_ecmwf_cycles_left_to_the_open_data_have_its_leads(self):
+        for cycle in mg.policy.ECMWF_OPEN_CYCLES:
+            self.assertEqual(cycle[8:], "12")
+            plan = mg.leads("ecmwf", cycle)
+            self.assertEqual((mg.base_variant("ecmwf", cycle), len(plan), plan[48:51], plan[-1]), ("0p1", 85, [144, 150, 156], 360))
+        self.assertEqual((mg.base_variant("ecmwf", "2026122700"), len(mg.leads("ecmwf", "2026122700"))), ("kma0p1", 145))
+        self.assertEqual(mg.base_variant("ecmwf", "2026122812"), "kma0p1")
+
     def test_physical_units(self):
         boxed = {"temperature_2m": np.array([273.15]), "dewpoint_2m": np.array([263.15]),
                  "wind_u_10m": np.array([1.0]), "wind_v_10m": np.array([-2.0]),
