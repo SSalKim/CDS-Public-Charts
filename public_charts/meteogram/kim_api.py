@@ -50,6 +50,10 @@ class KimApiError(RuntimeError):
     """A KIM API request failed; the message never holds the request URL."""
 
 
+class KimRefused(KimApiError):
+    """HTTP 403 with every key: daily limits spent, or no right to the box API."""
+
+
 class KimUnknownVariable(KimApiError):
     """The API answered "변수 없음" (no such variable)."""
 
@@ -98,7 +102,8 @@ class KimApi:
                 self.sleep(2 * (attempt + 1))
                 continue
             if status != 200:
-                raise KimApiError(f"KIM API HTTP {status} {apihub_aux.refusal(response, self.keys)}".strip())
+                raise (KimRefused if status == 403 else KimApiError)(
+                    f"KIM API HTTP {status} {apihub_aux.refusal(response, self.keys)}".strip())
             if len(body) > MAX_BYTES:
                 raise KimApiError("KIM API answer larger than expected")
             if body.startswith(b"\x89HDF"):

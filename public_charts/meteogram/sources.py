@@ -64,6 +64,7 @@ CYCLE_HOURS = {"ecmwf": FOUR, "aifs": FOUR, "gfs": FOUR, "cmc": (0, 12), "icon":
 FIRST_FILE_DELAY_HOURS = {"ecmwf": 5.5, "aifs": 5.0, "gfs": 3.5, "cmc": 3.5, "icon": 2.5, "ukmo": 5.25, "aigfs": 3.33, "kim": 3.5}
 # ECMWF variants: 00/12 UTC "kma0p1" (APIHUB); 06/18 UTC "0p25", later replaced by "0p1".
 VARIANTS = {"ecmwf": ("0p25", "0p1", "kma0p1")}
+KIM_FILES = "file3h"    # KIM's 3-hourly whole files, when the box API refuses every key (kim.py)
 GRID_NOTE = {"ecmwf": "open data 0.25 deg", ("ecmwf", "0p1"): "open data 0.1 deg",
              ("ecmwf", "kma0p1"): "0.1 deg (KMA APIHUB e010 Asia)",
              "aifs": "open data 0.25 deg",
@@ -72,7 +73,8 @@ GRID_NOTE = {"ecmwf": "open data 0.25 deg", ("ecmwf", "0p1"): "open data 0.1 deg
              "icon": "R03B07 icosahedral remapped to 0.125 deg (four-neighbour inverse distance, as the charts)",
              "ukmo": "UM N1280 native 0.140625 x 0.09375 deg",
              "aigfs": "0.25 deg; 2 m dewpoint estimated from 1000/925/850 hPa humidity",
-             "kim": "KIM ne576 global 1/12 deg, box cut by the KMA APIHUB nwp_nc_vars_down API"}
+             "kim": "KIM ne576 global 1/12 deg, box cut by the KMA APIHUB nwp_nc_vars_down API",
+             ("kim", KIM_FILES): "KIM ne576 East Asia 1/12 deg, 3-hourly KMA APIHUB files"}
 # Fields that are a model estimate, not a model output (the viewer marks them).
 ESTIMATED = {"aigfs": ("td2m",)}
 # 2 m max/min temperature (user 12-18). AIFS and AIGFS publish none.
@@ -221,11 +223,19 @@ def upgrade_variant(model, cycle=None):
     return None
 
 
+def fallback_variant(model, cycle):
+    """The variant of a new cycle that ``base_variant``'s source refuses, or None. A switch of its own and
+    00/12 UTC only: the backup key's 50 GB are for ECMWF first (user, 12-27)."""
+    if model == "kim" and int(cycle[8:]) in (0, 12) and os.environ.get("KMA_KIM_FILES") == "on":
+        return KIM_FILES
+    return None
+
+
 def grid_note(model, variant=None):
     return GRID_NOTE.get((model, variant), GRID_NOTE[model])
 
 
-def leads(model, cycle):
+def leads(model, cycle, variant=None):
     """Every lead the source publishes, at its finest time step (user 12-17: each model's maximum
     native time resolution), up to 360 h."""
     hour = int(cycle[8:])
@@ -253,8 +263,8 @@ def leads(model, cycle):
         return list(range(0, 55)) + list(range(57, 70, 3))
     if model == "kim":
         # APIHUB box API on the global 1 h files (user 12-18): hourly to 135 h (87 h at 06/18).
-        from .kim_api import leads as kim_leads
-        return kim_leads(cycle)
+        from . import kim, kim_api
+        return (kim if variant == KIM_FILES else kim_api).leads(cycle)
     raise ValueError(f"Meteogram has no source for {model}")
 
 
