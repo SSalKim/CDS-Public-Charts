@@ -9,7 +9,7 @@ import numpy as np
 import requests
 
 from public_charts.meteogram import collector
-from public_charts.verify import backfill, job, scores, upper
+from public_charts.verify import backfill, job, scores, sonde_check, upper
 from tests.test_public_charts_verify_om_archive import FakeArchive
 
 QUIET = lambda event: None
@@ -232,6 +232,18 @@ class ScoreTest(unittest.TestCase):
             self.assertNotIn("240", found["sums"]["00"]["gfs"]["z500"])   # the old upper-air scores are gone
             self.assertIn("z500", found["paired_sums"]["12"]["kim"])
             self.assertEqual(job.get_gz(storage, job.station_daily_key("rank", "20261201")), {"stations": "kept"})
+            ranks = job.get_gz(storage, job.station_daily_key("sonde-rank", "20261201"))["stations"]
+            whole = scores.summarize_day(found, {"surface": [], "upper": list(upper.MODELS)})
+            self.assertTrue(ranks and set(ranks) <= set(sonde_check.STATION_IDS.values()))
+            for model in upper.MODELS:
+                np.testing.assert_allclose(np.sum([one["sums"]["z500"][model] for one in ranks.values()], axis=0),
+                                           whole["sums"]["z500"][model], atol=0.01)
+            self.assertTrue(all("z500" in one["ranked"] and "t2m" not in one["sums"] for one in ranks.values()))
+            index = {"daily": {"20261201": {"station_days": ["rank", "lead"], "sonde_days": ["rank", "lead"], "models": found["models"]}}}
+            verifier._station_summaries(index, sonde=True)
+            page = json.loads(storage.get(job.sonde_key("47102")))
+            self.assertEqual((set(index["sonde_files"]), page["days"][0]["missing"]), (set(ranks), []))
+            self.assertEqual(page["leads"]["sums"]["z500"]["kim"]["24"][0], 2)   # both cycles
 
 
 if __name__ == "__main__":

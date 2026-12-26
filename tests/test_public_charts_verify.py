@@ -360,7 +360,7 @@ class StationSummaryTest(unittest.TestCase):
         sums = scores.Sums(stations=listed)
         scores.surface_scores(sums, self.packs, self.stations, self.asos)
         record = scores.daily_record("20261218", sums, self.models, generated_at="x")
-        return record, *scores.station_parts(record, sums, self.models)
+        return record, *scores.station_parts(record, sums.stations, self.models)
 
     def test_the_stations_add_up_to_the_total(self):
         record, ranks, leads = self.parts()

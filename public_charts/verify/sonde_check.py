@@ -15,6 +15,7 @@ import math
 import numpy as np
 
 STATIONS = frozenset((102, 104, 135, 138, 155, 169, 186, 230, 269))   # number modulo 1000, as ``obs`` keeps them
+STATION_IDS = {stn: f"47{stn}" for stn in sorted(STATIONS)}   # as the page names them (WMO number)
 REVISION = 1
 LEADS = (12, 24)
 MIN_FORECASTS = 5

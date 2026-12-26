@@ -24,6 +24,7 @@ SUMMARY_KEY = r2_keys.VERIFY_SUMMARY
 STATIONS_KEY = r2_keys.VERIFY_STATIONS
 stations_with_key = r2_keys.VERIFY_STATIONS_WITH   # (guest)
 station_key = r2_keys.VERIFY_STATION               # (station)
+sonde_key = r2_keys.VERIFY_SONDE                   # (station)
 station_daily_key = r2_keys.VERIFY_STATION_DAILY   # (part, day)
 day_key = r2_keys.VERIFY_OBS       # (kind, day)
 daily_key = r2_keys.VERIFY_DAILY   # (day)
@@ -596,7 +597,7 @@ class Verifier:
                 if not packs and not uppers:
                     return
                 self.archive(index, day, packs, stations)
-            sums = scores.Sums(stations=listed)
+            sums = scores.Sums(stations=listed, sondes=sonde_check.STATION_IDS.values())
             guests = self.guest_packs(index, day) if packs else {}
             scores.surface_scores(sums, {**packs, **guests}, stations,
                                   obs.asos_lookup(self.obs_files(index, "asos", obs_days)), max_dz=self.max_dz, now=self.now)
@@ -615,16 +616,20 @@ class Verifier:
                 **scores.with_group(before, record, "upper"), "generated_at": record["generated_at"]}
             models = record["models"]
         digest = hashlib.sha256(obs.dumps({**record, "generated_at": None}).encode()).hexdigest()[:12]
-        if done and done.get("digest") == digest and done.get("station_days"):
+        held = bool(done) and (not packs or bool(done.get("station_days"))) and (not uppers or bool(done.get("sonde_days")))
+        if held and done.get("digest") == digest:
             done["final"] = final
             return
         put_gz(self.storage, daily_key(day), record)
         self._json_cache[daily_key(day)] = record
-        if not (before and kept == "surface" and done.get("station_days")):   # else the stations' own files stay as they are
-            for part, values in zip(("rank", "lead"), scores.station_parts(record, sums, list(SURFACE_MODELS))):
-                put_gz(self.storage, station_daily_key(part, day), {"format": 1, "date": day, "stations": values})
-        index["daily"][day] = {"key": daily_key(day), "digest": digest, "final": final, "models": models,
-                               "station_days": ["rank", "lead"]}
+        parts = {name: done[name] for name in ("station_days", "sonde_days") if before and done.get(name)}   # of the kept group
+        for given, name, prefix, own, group, of in ((packs, "station_days", "", sums.stations, "surface", SURFACE_MODELS),
+                                                    (uppers, "sonde_days", "sonde-", sums.sondes, "upper", upper.MODELS)):
+            if given:
+                for part, values in zip(("rank", "lead"), scores.station_parts(record, own, list(of), group)):
+                    put_gz(self.storage, station_daily_key(prefix + part, day), {"format": 1, "date": day, "stations": values})
+                parts[name] = ["rank", "lead"]
+        index["daily"][day] = {"key": daily_key(day), "digest": digest, "final": final, "models": models, **parts}
         self.summary["scored"].append(day)
         self.emit({"event": "verify_daily", "day": day, "models": models, "final": final})
 
@@ -714,27 +719,33 @@ class Verifier:
                 joined, observed, stations, generated_at=self.now.isoformat(timespec="seconds"), guest=guest), FRESH)
 
     def write_station_summaries(self, index):
-        """``verify/station/{id}.json`` for the page (12-26, user: rankings per station): the ``days``, ``leads`` and
-        ``guests`` of the summary for one station. A file is written only when its scores changed. The lead parts
-        are deleted once their day has left the lead-time curves."""
+        """``verify/station/{id}.json`` (surface) and ``verify/sonde/{id}.json`` (upper air) for the page (12-26, user:
+        rankings per station): the ``days``, ``leads`` and ``guests`` of the summary for one station. A file is
+        written only when its scores changed. The lead parts are deleted once their day has left the lead-time curves."""
+        self._station_summaries(index, sonde=False)
+        self._station_summaries(index, sonde=True)
+
+    def _station_summaries(self, index, *, sonde):
+        name, prefix, files, models = (("sonde_days", "sonde-", "sonde_files", upper.MODELS) if sonde else
+                                       ("station_days", "", "station_files", SURFACE_MODELS))
         today = self.now.replace(hour=0, minute=0, second=0, microsecond=0)
         days, leads = {}, {}
         for day in sorted(index["daily"]):
             entry = index["daily"][day]
-            parts = entry.get("station_days") or []
+            parts = entry.get(name) or []
             age = (today - datetime.strptime(day, "%Y%m%d").replace(tzinfo=timezone.utc)).days
             if "lead" in parts and age > LEAD_WINDOW_DAYS:
-                self.drop(station_daily_key("lead", day))
-                parts = entry["station_days"] = [part for part in parts if part != "lead"]
+                self.drop(station_daily_key(prefix + "lead", day))
+                parts = entry[name] = [part for part in parts if part != "lead"]
             if age > SUMMARY_DAYS:
                 continue
-            missing = sorted(set(SURFACE_MODELS) - set(entry.get("models", [])))
+            missing = sorted(set(models) - set(entry.get("models", [])))
             for part, target in (("rank", days), ("lead", leads)):
-                record = get_gz(self.storage, station_daily_key(part, day)) if part in parts else None
+                record = get_gz(self.storage, station_daily_key(prefix + part, day)) if part in parts else None
                 for station, values in (record or {}).get("stations", {}).items():
                     target.setdefault(station, []).append(
                         {"date": day, "missing": missing, **values} if part == "rank" else values)
-        written = index.setdefault("station_files", {})
+        written = index.setdefault(files, {})
         for station, found in days.items():
             def curves(records):
                 return {"sums": scores.lead_sums(records), "contingency": scores.lead_sums(records, table=True)}
@@ -746,5 +757,6 @@ class Verifier:
                                    for guest in sorted(guests)}
             digest = hashlib.sha256(obs.dumps(value).encode()).hexdigest()[:12]
             if written.get(station) != digest:
-                mg.put_json(self.storage, station_key(station), {**value, "updated_at": self.now.isoformat(timespec="seconds")}, FRESH)
+                mg.put_json(self.storage, sonde_key(station) if sonde else station_key(station),
+                            {**value, "updated_at": self.now.isoformat(timespec="seconds")}, FRESH)
                 written[station] = digest

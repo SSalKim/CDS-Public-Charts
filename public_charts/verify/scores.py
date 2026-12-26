@@ -38,7 +38,7 @@ import math
 import statistics
 
 from .. import policy
-from . import openmeteo
+from . import openmeteo, sonde_check
 
 LAPSE_RATE = 0.0065
 MAX_DZ_M = 600.0
@@ -81,22 +81,24 @@ def expected_models(lead, models=tuple(MODEL_MAX_LEAD)):
 
 class Sums:
     """Sums of every case, in ``paired`` of the cases all ``models`` share (None: no pairing), and in
-    ``guests`` of those that a guest has too. ``stations``: {station id: Sums} with only ``paired`` and ``guests``."""
+    ``guests`` of those that a guest has too. ``stations`` (surface) and ``sondes`` (upper air): {station id: Sums} with
+    only ``paired`` and ``guests``."""
 
-    def __init__(self, models=tuple(MODEL_MAX_LEAD), stations=(), thresholds=THRESHOLDS):
+    def __init__(self, models=tuple(MODEL_MAX_LEAD), stations=(), thresholds=THRESHOLDS, sondes=()):
         self.sums, self.table = {}, {}
         self.models, self.thresholds = models, thresholds
         self.paired = None if models is None else Sums(None, thresholds=thresholds)
         self.guests = {} if models is None else {guest: Sums(None, thresholds=thresholds) for guest in GUESTS}
         self.stations = {station: Sums(models, thresholds=STATION_THRESHOLDS) for station in stations}
+        self.sondes = {station: Sums(models) for station in sondes}
 
-    def case(self, hour, var, lead, errors, pairs=None, station=None):
-        """One station and time: ``errors`` {model: error} (winds: (speed error, |dV|)), for precipitation also ``pairs`` {model:
+    def case(self, hour, var, lead, errors, pairs=None, own=None):
+        """One station (``own``: its own Sums or None) and time: ``errors`` {model: error} (winds: (speed error, |dV|)), for precipitation also ``pairs`` {model:
         (forecast, observed)}."""
         regular = [model for model in errors if model not in GUESTS]
         targets = [(self, errors)]
         if self.paired is not None and regular and expected_models(lead, self.models) <= errors.keys():
-            for common in (self, self.stations.get(station)):
+            for common in (self, own):
                 if common is not None:
                     targets.append((common.paired, regular))
                     targets += [(common.guests[guest], [*regular, guest]) for guest in GUESTS if guest in errors]
@@ -247,7 +249,7 @@ def surface_scores(sums, packs, stations, asos, *, max_dz=MAX_DZ_M, now=None):
                         note(model, "precip6", forecast - observed)
                         pairs.setdefault("precip6", {})[model] = forecast, observed
                 for var, by_model in errors.items():
-                    sums.case(hour, var, lead, by_model, pairs.get(var), station_id)
+                    sums.case(hour, var, lead, by_model, pairs.get(var), sums.stations.get(station_id))
 
 
 def upper_scores(sums, packs, sondes, positions, now=None):
@@ -294,8 +296,8 @@ def upper_scores(sums, packs, sondes, positions, now=None):
                     wind = wind_error(at(level, u), at(level, v), found.get("u"), found.get("v"))
                     if wind is not None:
                         note(model, var, wind)
-    for (hour, var, lead, _), errors in cases.items():
-        sums.case(hour, var, lead, errors)
+    for (hour, var, lead, stn), errors in cases.items():
+        sums.case(hour, var, lead, errors, own=sums.sondes.get(sonde_check.STATION_IDS.get(stn)))
 
 
 def daily_record(day, sums, models, *, generated_at):
@@ -438,17 +440,17 @@ def _by_lead(source):
     return {"all": out} if out else {}
 
 
-def station_parts(record, sums, models):
+def station_parts(record, stations, models, group="surface"):
     """({station: rank part}, {station: lead part}) of one init date. ``record``: the daily record of all stations,
-    ``models``: the surface models. A rank part is a ``summarize_day`` of the station, a lead part a record that
+    ``stations``: {station: Sums} of a ``group`` of variables, ``models``: its models. A rank part is a ``summarize_day`` of the station, a lead part a record that
     ``lead_sums`` reads; both hold the guests' own ones in ``guests``."""
     ranks, leads = {}, {}
-    for station, own in sums.stations.items():
+    for station, own in stations.items():
         if not own.paired.sums:
             continue
         single = daily_record(record["date"], own, models, generated_at=None)
         def rank(part, whole, names):
-            found = summarize_day(part, {"surface": names, "upper": []}, whole)
+            found = summarize_day(part, {"surface": [], "upper": [], group: names}, whole)
             return {name: found[name] for name in ("sums", "contingency", "ranked")}
         def lead(part):
             return {name: _by_lead(part[name]) for name in ("paired_sums", "paired_contingency")}
