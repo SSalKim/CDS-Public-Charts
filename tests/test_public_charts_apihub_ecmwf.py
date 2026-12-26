@@ -298,6 +298,21 @@ class ApihubEcmwfTest(unittest.TestCase):
                     self.assertEqual(set(apihub.korea_fields(client, cycle, 252, {"pressure_msl"})), {"pressure_msl"})
             files.assert_not_called()    # neither APIHUB nor its stage
 
+    def test_an_open_cycle_draws_korea_from_the_quarter_degree_first_and_again_from_the_fine_one(self):
+        row = {"model": "ecmwf", "cycle": CYCLE, "hour": 252, "product": "gph500", "domain": "hkor",
+               "render_version": policy.render_version(CYCLE, "ecmwf", "gph500", "hkor"),
+               "file_id": f"r2_ecmw2_hkor_gph500_s252_{CYCLE}_0123456789abcdef"}
+        fine = {**row, "file_id": row["file_id"].replace("ecmw2", "ecmw1")}
+        asia = {**row, "domain": "asia", "file_id": row["file_id"].replace("hkor", "asia")}
+        opened = mock.patch.object(policy, "ECMWF_OPEN_CYCLES", frozenset({CYCLE}))
+        for hours, korea, current in ((8, False, True), (9.5, True, False), (14, True, False), (15, True, True)):
+            with self.subTest(hours=hours), mock.patch.object(apihub, "age", return_value=timedelta(hours=hours)):
+                with opened:
+                    self.assertEqual(apihub.korea("ecmwf", CYCLE), korea)
+                    self.assertEqual(policy.render_is_current(row), current)
+                    self.assertTrue(policy.render_is_current(fine) and policy.render_is_current(asia))
+                self.assertTrue(apihub.korea("ecmwf", CYCLE) and policy.render_is_current(row))    # other cycles
+
     def test_a_lead_out_of_work_budget_keeps_the_fine_korea_map(self):
         for error, coarse in ((sources.SourceDeferred(), False), (NotReady("not indexed"), True)):
             with self.subTest(error=str(error)), tempfile.TemporaryDirectory() as root, \

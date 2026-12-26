@@ -29,7 +29,8 @@ and ``korea(model, cycle, root)`` its Korea map:
 * Base (0.25 deg, Asia map): APIHUB nhem, then the open data's 0.25 deg. A hard failure, or no file
   ``FALLBACK_AFTER`` the cycle, marks the lead (``fallback``) so its retries use open data under their own
   cache names (``tag``).
-* ``policy.ECMWF_OPEN_CYCLES`` never ask APIHUB: the base is the open data's 0.25 deg, the Korea map its 0.1 deg.
+* ``policy.ECMWF_OPEN_CYCLES`` never ask APIHUB: the base is the open data's 0.25 deg, and so is
+  the Korea map of the leads only we draw until its 0.1 deg is out (``FINE_AFTER``); then they are drawn again.
 * Korea map (0.1 deg): APIHUB asia (staged by the ingest, else downloaded), then from ``FINE_AFTER`` on the
   open data's 0.1 deg, and only after ``FINE_UNTIL`` the 0.25 deg base (``coarse``). Leads KMA draws too
   (policy.korea_staged) never go down to 0.25 deg. The two 0.1 deg sources hold the same grid and values
@@ -213,7 +214,10 @@ def use(model, cycle, root=None):
 
 
 def korea(model, cycle, root=None):
-    """True when this lead's Korea map is drawn from 0.1 deg fields, whichever source has them."""
+    """True when this lead's Korea map is drawn from 0.1 deg fields, whichever source has them. A cycle left to the
+    open data starts with the 0.25 deg ones, which are out 2 h earlier (policy.finer_korea_is_out)."""
+    if cycle in policy.ECMWF_OPEN_CYCLES and age(cycle) < FINE_AFTER:
+        return False
     return covers(model, cycle) and (root is None or not (_directory(root) / f"coarse-{cycle}").exists())
 
 
