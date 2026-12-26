@@ -58,6 +58,16 @@ class PastTest(unittest.TestCase):
             status = past.run(self.cloud, self.storage, Bucket(gone), cycles, "abc", self.events.append, now=NOW, **options)
         return status, called
 
+    def test_the_daily_job_leaves_packs_of_the_last_month(self):
+        from datetime import datetime, timedelta, timezone
+        from public_charts import weathernext_daily
+        now, deleted = datetime(2026, 12, 26, 3, tzinfo=timezone.utc), []
+        storage = type("Storage", (), {"delete": lambda self, key: deleted.append(key)})()
+        weathernext_daily.expire(storage, {"cycles": {}}, now)
+        self.assertEqual(len(deleted), 8)
+        kept = (now - timedelta(days=40)).strftime("%Y%m%d%H")
+        self.assertLess(max(key.split("/")[-1][:10] for key in deleted), kept)
+
     def test_a_dry_run_only_looks(self):
         status, called = self.run_past(["2026111800", "2026111812"], gone=("20261118_12",))
         self.assertEqual((status, called.call_count, self.storage.objects), (0, 0, {}))
