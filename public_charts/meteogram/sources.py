@@ -209,9 +209,11 @@ UKMO_SURFACE = {"temperature_2m": ("temperature_at_screen_level", "K"),
 
 def base_variant(model, cycle=None):
     """The variant a new cycle starts from. ECMWF: APIHUB 0.1 deg at 00/12 UTC; open data 0.1 deg
-    at 06/18 UTC, waited for (user 12-18: no 0.25 deg first, the meteogram needs 0.1 deg)."""
+    at 06/18 UTC and for ``policy.ECMWF_OPEN_CYCLES``, waited for (user 12-18: no 0.25 deg first, the
+    meteogram needs 0.1 deg)."""
     if model == "ecmwf":
-        return "kma0p1" if cycle is not None and int(cycle[8:]) in (0, 12) else "0p1"
+        apihub = cycle is not None and int(cycle[8:]) in (0, 12) and cycle not in policy.ECMWF_OPEN_CYCLES
+        return "kma0p1" if apihub else "0p1"
     return VARIANTS.get(model, (None,))[0]
 
 
@@ -232,7 +234,9 @@ def leads(model, cycle):
     main = hour in (0, 12)
     if model == "ecmwf":
         # 00/12: KMA APIHUB 0.1 deg, hourly to 90 h, 3-hourly to 144 h, 6-hourly to 360 h.
-        # 06/18: open data, 3-hourly to 144 h.
+        # The open data: 3-hourly to 144 h, then (00/12) 6-hourly to 360 h. 06/18 end at 144 h.
+        if cycle in policy.ECMWF_OPEN_CYCLES:
+            return list(range(0, 145, 3)) + list(range(150, 361, 6))
         if main:
             return list(range(0, 91)) + list(range(93, 145, 3)) + list(range(150, 361, 6))
         return list(range(0, 145, 3))

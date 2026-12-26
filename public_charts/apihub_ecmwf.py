@@ -29,6 +29,7 @@ and ``korea(model, cycle, root)`` its Korea map:
 * Base (0.25 deg, Asia map): APIHUB nhem, then the open data's 0.25 deg. A hard failure, or no file
   ``FALLBACK_AFTER`` the cycle, marks the lead (``fallback``) so its retries use open data under their own
   cache names (``tag``).
+* ``policy.ECMWF_OPEN_CYCLES`` never ask APIHUB: the base is the open data's 0.25 deg, the Korea map its 0.1 deg.
 * Korea map (0.1 deg): APIHUB asia (staged by the ingest, else downloaded), then from ``FINE_AFTER`` on the
   open data's 0.1 deg, and only after ``FINE_UNTIL`` the 0.25 deg base (``coarse``). Leads KMA draws too
   (policy.korea_staged) never go down to 0.25 deg. The two 0.1 deg sources hold the same grid and values
@@ -49,7 +50,7 @@ import time
 import numpy as np
 import requests
 
-from . import apihub_aux
+from . import apihub_aux, policy
 
 BASE = "https://apihub-pub.kma.go.kr/api/typ06/url/nwp_file_down.php"
 STEMS = {"nhem": ("e025_v025_hfp_nhem", "e025_v025_hfp_ext_nhem"),
@@ -206,8 +207,9 @@ def covers(model, cycle):
 
 
 def use(model, cycle, root=None):
-    """True when this lead's base comes from APIHUB (``covers`` and no fallback)."""
-    return covers(model, cycle) and (root is None or not (_directory(root) / f"fallback-{cycle}").exists())
+    """True when this lead's base comes from APIHUB (``covers``, no fallback, not left to the open data)."""
+    return (covers(model, cycle) and cycle not in policy.ECMWF_OPEN_CYCLES
+            and (root is None or not (_directory(root) / f"fallback-{cycle}").exists()))
 
 
 def korea(model, cycle, root=None):
@@ -653,7 +655,7 @@ def korea_fields(client, cycle, hour, wanted):
     # Later fields of this lead take the same way without asking for the file again.
     skip = _directory(client.root) / f"asia-skip-{cycle}-{hour:03}"
     try:
-        if skip.exists():
+        if skip.exists() or cycle in policy.ECMWF_OPEN_CYCLES:
             raise NotReady("APIHUB ECMWF asia file is not used for this lead")
         return file_fields(client, cycle, hour, wanted, "asia")
     except SnowfallUnavailable:
@@ -673,7 +675,9 @@ def korea_fields(client, cycle, hour, wanted):
     except SnowfallUnavailable:
         raise
     except Exception as error:
-        if age(cycle) >= FINE_UNTIL and not is_stage_only(client.root):
+        # A lead that only ran out of its work budget goes on from its checkpoints: the files are there.
+        if (age(cycle) >= FINE_UNTIL and not is_stage_only(client.root)
+                and getattr(error, "reason", None) != "source_transfer_budget"):
             _mark(client.root, f"coarse-{cycle}", type(error).__name__)
             print(json.dumps({"event": "ecmwf_korea_coarse", "cycle": cycle, "hour": hour,
                               "error": type(error).__name__}), flush=True)

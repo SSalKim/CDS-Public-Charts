@@ -24,6 +24,9 @@ LIMITS = {
 }
 # The KMA APIHUB ingest (stage/ecmwf/{cycle}/done.json, 00/12Z): first lead ~350, last ~456 minutes.
 INGEST_LIMITS = (400, 510)
+# policy.ECMWF_OPEN_CYCLES: no ingest; 252-360 h from the 0.25 deg files (454), the Korea charts from the 0.1 deg
+# ones (574). An estimate: no such cycle had been drawn yet.
+OPEN_LIMITS = (500, 780)
 KEEP = timedelta(hours=30)
 # 12-22 06Z was drawn hours late on purpose (the user's first look at the 0.1 deg charts).
 WATCH_START = {policy.ECMWF_FINE: "2026122218"}
@@ -49,8 +52,10 @@ def due(now=None):
         name = cycle.strftime("%Y%m%d%H")
         for model in policy.RETENTION:
             if policy.supports_cycle(model, name) and name >= policy.start_cycle(model, WATCH_START.get(model)):
-                result.append(_due(f"{model}/{name}", cycle, LIMITS[model, cycle.hour % 12], chart_count(model, name)))
-        if cycle.hour in (0, 12):
+                limits = (OPEN_LIMITS if model == "ecmwf" and name in policy.ECMWF_OPEN_CYCLES
+                          else LIMITS[model, cycle.hour % 12])
+                result.append(_due(f"{model}/{name}", cycle, limits, chart_count(model, name)))
+        if cycle.hour in (0, 12) and name not in policy.ECMWF_OPEN_CYCLES:
             result.append(_due(f"ingest/{name}", cycle, INGEST_LIMITS, 0))
         cycle -= timedelta(hours=6)
     return result
