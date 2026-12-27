@@ -952,6 +952,9 @@ class IngestTest(unittest.TestCase):
         self.assertEqual(ecmwf_ingest.cycles(now), ["2026121900", "2026121812"])
         self.assertEqual(ecmwf_ingest.cycles(datetime(2026, 12, 19, 18, 0, tzinfo=timezone.utc)), ["2026121912", "2026121900"])
         self.assertEqual(ecmwf_ingest.cycles(datetime(2026, 12, 19, 4, 0, tzinfo=timezone.utc)), ["2026121812"])
+        # policy.ECMWF_OPEN_CYCLES: 2026122612 and 2026122712 are left to the open data.
+        self.assertEqual(ecmwf_ingest.cycles(datetime(2026, 12, 26, 18, 0, tzinfo=timezone.utc)), ["2026122600"])
+        self.assertEqual(ecmwf_ingest.cycles(datetime(2026, 12, 28, 6, 0, tzinfo=timezone.utc)), ["2026122800"])
 
 
 class ChartStageTest(unittest.TestCase):

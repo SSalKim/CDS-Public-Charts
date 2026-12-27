@@ -1,6 +1,7 @@
 """Isentropic charts: potential vorticity, pressure and wind on a potential temperature surface.
 
-ECMWF 00/12 UTC, Korea map only, from the APIHUB 0.1 deg Asia files (user, 12-24; ``policy.isentropic_products``).
+ECMWF 00/12 UTC, Korea map only, from the APIHUB 0.1 deg Asia files (user, 12-24; ``policy.isentropic_products``)
+or, for ``policy.ECMWF_OPEN_CYCLES``, the open data's 0.1 deg files, which lack 950, 900 and 800 hPa.
 The ingest cuts the inputs once per lead (``stage_fields``) and the chart runs draw them
 (``producer.produce_isentropic``). PV is computed on the pressure levels
 (``-g[(f + zeta) dtheta/dp - dv/dp dtheta/dx + du/dp dtheta/dy]``) and interpolated in ln p to the
@@ -74,6 +75,26 @@ def stage_fields(path):
     return {key: Decoded(np.asarray(value, np.float32), latitude, longitude, {}) for key, value in flat.items()}
 
 
+OPEN_LEVELS = (1000, 925, 850, 700, 600, 500, 400, 300, 250, 200, 150)
+
+
+def open_fields(cycle, hour, root):
+    """``stage_fields`` from the open data's 0.1 deg files; NotReady until they are out."""
+    from . import apihub_ecmwf
+    from .sources import HttpCache, NotReady, Provider
+    if apihub_ecmwf.age(cycle) < apihub_ecmwf.FINE_AFTER:
+        raise NotReady(f"ECMWF 0.1 deg open data of {cycle} is not out yet")
+    names = {f"{family}_{level}": f"{name}{level}" for level in OPEN_LEVELS
+             for family, name in (("temperature", "t"), ("wind_u", "u"), ("wind_v", "v"))}
+    names["surface_pressure"] = "sp"
+    client = HttpCache(Path(root)/"grib-cache", deadline=time.monotonic()+180)
+    client.context = {"model": "ecmwf", "cycle": cycle, "hour": hour}
+    fields = Provider("ecmwf", client, apihub=False).ecmwf_fine(cycle, hour, set(names))
+    if set(fields) != set(names):
+        raise NotReady(f"ECMWF 0.1 deg open data of {cycle} +{hour}h lacks {sorted(set(names)-set(fields))[:3]}")
+    return {names[key]: apihub_ecmwf.on_grid(field, "asia") for key, field in fields.items()}
+
+
 def unstage(decoded):
     """The ``on_surface`` inputs back from staged fields."""
     fields = {"t": {}, "u": {}, "v": {}}
@@ -85,12 +106,16 @@ def unstage(decoded):
 
 def staged_inputs(cycle, hour, root):
     """The staged inputs of a lead, kept in its workspace; NotReady until the ingest has staged them. They are
-    never downloaded here: the file is 68 MB, and the ingest fetches a missing one again."""
+    never downloaded here: the file is 68 MB, and the ingest fetches a missing one again. A cycle without an
+    ingest (``policy.ECMWF_OPEN_CYCLES``) reads the open data instead."""
     from . import ecmwf_stage, r2
     from .sources import NotReady
     kept = Path(root) / f"isentropic-{cycle}-{hour:03}.npz"
     if not kept.exists():
-        blob = ecmwf_stage.public_get(r2.PUBLIC_BASE)(ecmwf_stage.lead_key("isen", cycle, hour))
+        if cycle in policy.ECMWF_OPEN_CYCLES:
+            blob = ecmwf_stage.pack(open_fields(cycle, hour, root), cycle, hour)
+        else:
+            blob = ecmwf_stage.public_get(r2.PUBLIC_BASE)(ecmwf_stage.lead_key("isen", cycle, hour))
         if not blob:
             raise NotReady(f"ECMWF isentropic inputs of {cycle} +{hour}h are not staged")
         ecmwf_stage.unpack(blob, cycle, hour)

@@ -2,8 +2,8 @@
 hourly box API in ``kim_api`` since 12-18).
 
 12-27 (user): the hub did not reset its daily limits, and the backup key may read these files but not the box
-API. While ``KMA_KIM_FILES`` is on, a new 00/12 UTC cycle that the box API refuses is collected from
-them (variant ``file3h``: 3-hourly, no daily extremes, no pressure levels, ~3 GB a cycle), one file at a time
+API. While ``KMA_KIM_FILES`` is on, a 00/12 UTC cycle (``policy.KIM_FILES_FROM`` on) the box API refuses is collected
+from them (variant ``file3h``: 3-hourly to 240 h, no daily extremes, no pressure levels, ~2.3 GiB), one file at a time
 and never next to the ECMWF ingest.
 
 Source (user, 12-17): ``apihub-pub.kma.go.kr/api/typ06/url/nwp_file_down.php?nwp=kimgr&sub=etc``
@@ -40,7 +40,8 @@ class KimError(RuntimeError):
 
 
 def leads(cycle):
-    return list(range(0, 289 if int(cycle[8:]) in (0, 12) else 88, 3))
+    """The files run to 288 h; 240 h is enough here (user, 12-27: 30.5 MB a file)."""
+    return list(range(0, 241 if int(cycle[8:]) in (0, 12) else 88, 3))
 
 
 def unpack(variable):

@@ -224,6 +224,14 @@ class PlanTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             mg.MeteogramSource("gfs", None, "0p1")
 
+    def test_ecmwf_cycles_left_to_the_open_data_have_its_leads(self):
+        for cycle in mg.policy.ECMWF_OPEN_CYCLES:
+            self.assertEqual(cycle[8:], "12")
+            plan = mg.leads("ecmwf", cycle)
+            self.assertEqual((mg.base_variant("ecmwf", cycle), len(plan), plan[48:51], plan[-1]), ("0p1", 85, [144, 150, 156], 360))
+        self.assertEqual((mg.base_variant("ecmwf", "2026122700"), len(mg.leads("ecmwf", "2026122700"))), ("kma0p1", 145))
+        self.assertEqual(mg.base_variant("ecmwf", "2026122812"), "kma0p1")
+
     def test_physical_units(self):
         boxed = {"temperature_2m": np.array([273.15]), "dewpoint_2m": np.array([263.15]),
                  "wind_u_10m": np.array([1.0]), "wind_v_10m": np.array([-2.0]),
@@ -981,7 +989,7 @@ class KimTest(unittest.TestCase):
         return Session()
 
     def test_leads(self):
-        self.assertEqual((len(kim.leads("2026121712")), kim.leads("2026121712")[-1]), (97, 288))
+        self.assertEqual((len(kim.leads("2026121712")), kim.leads("2026121712")[-1]), (81, 240))
         self.assertEqual(kim.leads("2026121706")[-1], 87)
         self.assertEqual(mg.leads("kim", "2026121700")[134:138], [134, 135, 138, 141])
         self.assertEqual((mg.leads("kim", "2026121700")[-1], mg.leads("kim", "2026121706")[-1]), (288, 87))
@@ -1027,7 +1035,7 @@ class KimTest(unittest.TestCase):
 class KimFilesFallbackTest(unittest.TestCase):
     """12-27, user: the box API refuses every key, the backup key may read KIM's whole files."""
 
-    now = datetime(2026, 12, 26, 17, 0, tzinfo=timezone.utc)
+    now = datetime(2026, 12, 27, 23, 0, tzinfo=timezone.utc)
 
     def collect(self, storage, asked, *, last=6, switch="on", box=403):
         refused = json.dumps({"result": {"status": 403, "message": "일일 최대 호출 용량 제한으로 사용할 수 없습니다."}},
@@ -1059,9 +1067,10 @@ class KimFilesFallbackTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             storage, asked = collector.LocalStorage(root), []
             cycles, events = self.collect(storage, asked)
-            self.assertEqual({name[8:] for name in cycles}, {"00", "12"})       # never 06/18 UTC
-            entry = cycles["2026122612"]
-            self.assertEqual((entry["variant"], entry["leads"], entry["filled"], entry["complete"]), ("file3h", 97, 3, False))
+            self.assertEqual(set(cycles), {"2026122700", "2026122712"})     # 00/12 UTC, not the cycles before (user)
+            self.assertEqual({item[2] for item in asked if item[0] == "nwp_file_down.php"}, {"2026122700", "2026122712"})
+            entry = cycles["2026122700"]
+            self.assertEqual((entry["variant"], entry["leads"], entry["filled"], entry["complete"]), ("file3h", 81, 3, False))
             self.assertIn("3-hourly", entry["grid_note"])
             files = [item for item in asked if item[0] == "nwp_file_down.php"]
             self.assertEqual([item[1] for item in files].count("KEY-2"), 0)     # refused a moment ago: left alone
@@ -1070,11 +1079,17 @@ class KimFilesFallbackTest(unittest.TestCase):
             self.assertEqual(loaded.filled(), [0, 3, 6])
             asked.clear()                                                       # the next run asks for new leads only
             cycles, _ = self.collect(storage, asked, last=9)
-            self.assertEqual(cycles["2026122612"]["filled"], 4)
-            self.assertNotIn("6", [item[3] for item in asked if item[2] == "2026122612"])
+            self.assertEqual(cycles["2026122700"]["filled"], 4)
+            self.assertNotIn("6", [item[3] for item in asked if item[2] == "2026122700" and item[0] == "nwp_file_down.php"])
             asked.clear()                                                       # turned off: a begun cycle stops too
             self.collect(storage, asked, last=12, switch="")
             self.assertEqual([item for item in asked if item[0] == "nwp_file_down.php"], [])
+
+    def test_the_files_start_with_the_named_cycle_and_never_serve_06_18(self):
+        with mock_env(KMA_KIM_FILES="on"):
+            self.assertEqual([mg.fallback_variant("kim", cycle) for cycle in
+                              ("2026122612", "2026122700", "2026122706", "2026122712", "2026122800")],
+                             [None, "file3h", None, "file3h", "file3h"])
 
     def test_only_a_refusal_with_the_switch_on_uses_the_files(self):
         for options in ({"switch": ""}, {"box": 401}, {"box": 504}):

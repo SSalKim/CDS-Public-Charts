@@ -15,7 +15,8 @@ import numpy as np
 import requests
 
 from public_charts import apihub_ecmwf as apihub
-from public_charts import sources
+from public_charts import monitor, policy, sources
+from public_charts.sources import Decoded, NotReady, Provider
 
 KEY = "SECRET-TEST-KEY"
 CYCLE = "2026121800"
@@ -273,6 +274,54 @@ class ApihubEcmwfTest(unittest.TestCase):
                 self.assertEqual(sources.Provider("ecmwf", client).fetch("2026121806", 6, {"x"}), {"open": 1})
                 self.assertEqual(sources.Provider("ecmwf", client, apihub=False).fetch(CYCLE, 6, {"x"}), {"open": 1})
             self.assertEqual(routed.call_count, 2)
+
+    def test_a_cycle_left_to_the_open_data_never_asks_apihub(self):
+        """policy.ECMWF_OPEN_CYCLES: the base from 0.25 deg, the Korea map from 0.1 deg once that is out."""
+        cycle = CYCLE
+        with mock.patch.object(policy, "ECMWF_OPEN_CYCLES", frozenset({cycle})), \
+                mock.patch.object(apihub.Files, "fields", side_effect=NotReady("not staged")) as files:
+            self.assertFalse(apihub.use("ecmwf", cycle))
+            self.assertTrue(apihub.korea("ecmwf", cycle))
+            self.assertTrue(apihub.covers("ecmwf", cycle))    # these leads stay off the helper
+            self.assertTrue(all("0p25" in url for url, _ in monitor.probe_sources(
+                {"model": "ecmwf", "cycle": cycle, "hour": 252})))
+            with tempfile.TemporaryDirectory() as root:
+                client = Client(root, None)
+                with mock.patch.object(apihub, "age", return_value=apihub.FINE_AFTER / 2), \
+                        mock.patch.object(Provider, "ecmwf_fine", side_effect=AssertionError("Too early")), \
+                        self.assertRaises(NotReady):
+                    apihub.korea_fields(client, cycle, 252, {"pressure_msl"})
+                lat, lon = apihub.axes("asia")
+                fine = {"pressure_msl": Decoded(np.ones((len(lat), len(lon))), lat, lon, {})}
+                with mock.patch.object(apihub, "age", return_value=apihub.FINE_AFTER), \
+                        mock.patch.object(Provider, "ecmwf_fine", return_value=fine):
+                    self.assertEqual(set(apihub.korea_fields(client, cycle, 252, {"pressure_msl"})), {"pressure_msl"})
+            files.assert_not_called()    # neither APIHUB nor its stage
+
+    def test_an_open_cycle_draws_korea_from_the_quarter_degree_first_and_again_from_the_fine_one(self):
+        row = {"model": "ecmwf", "cycle": CYCLE, "hour": 252, "product": "gph500", "domain": "hkor",
+               "render_version": policy.render_version(CYCLE, "ecmwf", "gph500", "hkor"),
+               "file_id": f"r2_ecmw2_hkor_gph500_s252_{CYCLE}_0123456789abcdef"}
+        fine = {**row, "file_id": row["file_id"].replace("ecmw2", "ecmw1")}
+        asia = {**row, "domain": "asia", "file_id": row["file_id"].replace("hkor", "asia")}
+        opened = mock.patch.object(policy, "ECMWF_OPEN_CYCLES", frozenset({CYCLE}))
+        for hours, korea, current in ((8, False, True), (9.5, True, False), (14, True, False), (15, True, True)):
+            with self.subTest(hours=hours), mock.patch.object(apihub, "age", return_value=timedelta(hours=hours)):
+                with opened:
+                    self.assertEqual(apihub.korea("ecmwf", CYCLE), korea)
+                    self.assertEqual(policy.render_is_current(row), current)
+                    self.assertTrue(policy.render_is_current(fine) and policy.render_is_current(asia))
+                self.assertTrue(apihub.korea("ecmwf", CYCLE) and policy.render_is_current(row))    # other cycles
+
+    def test_a_lead_out_of_work_budget_keeps_the_fine_korea_map(self):
+        for error, coarse in ((sources.SourceDeferred(), False), (NotReady("not indexed"), True)):
+            with self.subTest(error=str(error)), tempfile.TemporaryDirectory() as root, \
+                    mock.patch.object(policy, "ECMWF_OPEN_CYCLES", frozenset({CYCLE})), \
+                    mock.patch.object(apihub, "age", return_value=apihub.FINE_UNTIL), \
+                    mock.patch.object(Provider, "ecmwf_fine", side_effect=error):
+                with self.assertRaises(NotReady):
+                    apihub.korea_fields(Client(root, None), CYCLE, 252, {"pressure_msl"})
+                self.assertEqual(apihub.korea("ecmwf", CYCLE, root), not coarse)
 
     def test_monitor_probes_apihub_first(self):
         from public_charts import monitor

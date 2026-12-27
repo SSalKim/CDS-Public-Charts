@@ -89,6 +89,12 @@ class DueTests(RunnerFile):
         self.assertEqual(items["gfs/2026122200"]["first_by"], "2026-12-22T04:20+00:00")
         self.assertEqual([run for run in items if run.startswith("ingest/")], ["ingest/2026122200", "ingest/2026122112"])
 
+    def test_a_cycle_left_to_the_open_data_has_later_limits_and_no_ingest(self):
+        items = {item["run"]: item for item in watch_targets.due(datetime(2026, 12, 27, 6, tzinfo=timezone.utc))}
+        self.assertEqual(items["ecmwf/2026122612"]["complete_by"], "2026-12-27T01:00+00:00")
+        self.assertEqual(items["ecmwf/2026122700"]["complete_by"], "2026-12-27T08:40+00:00")
+        self.assertEqual([run for run in items if run.startswith("ingest/")], ["ingest/2026122700", "ingest/2026122600"])
+
     def test_every_model_cycle_has_ordered_limits_after_its_source_check(self):
         for model in policy.RETENTION:
             for hour in (0, 6, 12, 18):

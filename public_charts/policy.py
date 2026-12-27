@@ -17,6 +17,17 @@ ECMWF_EXTENSION_HOURS = tuple(range(252, 361, 12))
 # Korea images are 0.25 deg; the viewer lets the reader choose. No Asia charts: KMA's stay in use.
 # None makes none.
 ECMWF_KOREA_CUTOVER = "2026122212"
+# 00/12Z cycles read from ECMWF's open data instead of the KMA APIHUB (12-27, user): the hub had stopped
+# resetting its daily limits, so until KMA is back at work (12-28 09 KST) the backup key's 50 GB is kept for
+# the daytime 00Z. A cycle costs about 11.5 GB there. The same charts and guidance come later: 0.25 deg about
+# 7.5 h and 0.1 deg about 9.5 h after the cycle, the guidance 3-hourly to 144 h.
+# As at 06/18Z, 252-360 h Korea charts are drawn from 0.25 deg first (user), and again once 0.1 deg is out; without
+# it by this long after the cycle the 0.25 deg ones stay.
+ECMWF_OPEN_CYCLES = frozenset({"2026122612", "2026122712"})
+# KIM guidance from the whole files on the backup key when the box API refuses: 00/12Z from
+# this cycle on, until the daily limits are reset (12-27, user).
+KIM_FILES_FROM = "2026122700"
+ECMWF_OPEN_REDRAW_UNTIL = timedelta(hours=15)
 ECMWF_KOREA_HOURS = tuple(range(0, 85, 3)) + (90, 96) + tuple(range(108, 241, 12))
 # ECMWF 06/18Z Korea charts at 0.1 deg (12-22, user). KMA APIHUB has no 06/18Z file; ECMWF's open data
 # publishes its 0.1 deg files exactly 2 h after the 0.25 deg ones, all leads at once (0-144 h). They are a
@@ -201,8 +212,18 @@ def _layout_render_version(cycle,model=None,product=None,domain=None):
     return 3 if cycle >= ASIA_LAYOUT_CUTOVER else 2
 
 
+def finer_korea_is_out(row):
+    """A 0.25 deg Korea chart (its file name says so) of ECMWF_OPEN_CYCLES whose 0.1 deg fields are out by now."""
+    if row["cycle"] not in ECMWF_OPEN_CYCLES or not str(row.get("file_id")).startswith("r2_ecmw2_hkor_"):
+        return False
+    from . import apihub_ecmwf
+    return apihub_ecmwf.FINE_AFTER <= apihub_ecmwf.age(row["cycle"]) < ECMWF_OPEN_REDRAW_UNTIL
+
+
 def render_is_current(row):
     cycle,model,product,domain=row["cycle"],row["model"],row.get("product"),row.get("domain")
+    if finer_korea_is_out(row):
+        return False
     if cycle<WINTER_REGION_CUTOVER and winter_composite(cycle,model,product,domain):
         return True
     if model=="ukmo" and domain=="asia" and not ukmo_dateline_enabled(cycle):
