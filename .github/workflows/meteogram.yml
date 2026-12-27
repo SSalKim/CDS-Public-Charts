@@ -97,6 +97,8 @@ jobs:
           KMA_APIHUB_AUTH_KEY_BACKUP: ${{ (inputs.command == 'probe-kma-keys' || (inputs.command == 'collect' && (contains(inputs.models, 'kim') || contains(inputs.models, 'ecmwf')))) && secrets.KMA_APIHUB_AUTH_KEY_BACKUP || '' }}
           # on = KIM may use the backup key when the general account and the main key are both refused.
           KMA_APIHUB_SMALL_BACKUP: ${{ vars.KMA_APIHUB_SMALL_BACKUP }}
+          # on = a 00/12 UTC KIM cycle the box API refuses comes from the whole files (~2.3 GiB).
+          KMA_KIM_FILES: ${{ vars.KMA_KIM_FILES }}
           KMA_APIHUB_AUTH_KEY_2: ${{ secrets.KMA_APIHUB_AUTH_KEY_2 }}
           GCP_SA_KEY: ${{ contains(inputs.command, 'weathernext') && secrets.GCP_SA_KEY || '' }}
           GCP_PROJECT_ID: ${{ contains(inputs.command, 'weathernext') && secrets.GCP_PROJECT_ID || '' }}

@@ -23,6 +23,7 @@ from .. import apihub_aux, r2_keys, r2_refusals, sources as base
 from .grid import BOX, FIELDS, GridSeries, TIE_TOLERANCE_M, select_point
 from .stations import inside
 from . import sources as mg
+from .kim_api import KimRefused
 
 INDEX_KEY = r2_keys.METEOGRAM_INDEX
 STATIONS_KEY = r2_keys.METEOGRAM_STATIONS
@@ -276,11 +277,21 @@ class Collector:
         if entry and entry.get("complete"):
             return
         variant = entry.get("variant") if entry else mg.base_variant(model, cycle)
+        if variant == mg.KIM_FILES and mg.fallback_variant(model, cycle) is None:
+            return      # the switch was turned off: no more of these files, also for a cycle begun with them
         source = self.source(model, variant)
         try:
             grid = self.load(entry and entry.get("grid"))
             if grid is None:
-                grid = self.new_grid(source, model, cycle, variant)
+                try:
+                    grid = self.new_grid(source, model, cycle, variant)
+                except KimRefused:
+                    variant = mg.fallback_variant(model, cycle)
+                    if variant is None:
+                        raise
+                    self.close(source)
+                    source = self.source(model, variant)
+                    grid = self.new_grid(source, model, cycle, variant)
                 if grid is None:
                     return
             if entry and entry.get("upper_tries"):
@@ -446,7 +457,7 @@ class Collector:
             meta["variant"] = variant
         if model in mg.ESTIMATED:
             meta["estimated"] = list(mg.ESTIMATED[model])
-        return GridSeries(model, cycle, lat, lon, mg.leads(model, cycle), terrain, land, meta=meta)
+        return GridSeries(model, cycle, lat, lon, mg.leads(model, cycle, variant), terrain, land, meta=meta)
 
     def failed(self, model, cycle, error, lead=None):
         record = {"model": model, "cycle": cycle, "lead": lead, "error": type(error).__name__,
@@ -593,6 +604,17 @@ class Collector:
                 self.emit({"event": "meteogram_expired", "model": model, "cycle": cycle})
 
 
+def ingest_busy(storage):
+    """A function: whether the ECMWF ingest is downloading from APIHUB, by its heartbeat on R2. The hub gives
+    several downloads at once a fraction of the speed of one, and ECMWF goes first."""
+    if storage is None:
+        return None
+    from ..ecmwf_stage import StageReader
+    stage = StageReader(storage.get)
+    return lambda: any(stage.alive(cycle, None) for cycle in candidate_cycles("ecmwf", datetime.now(timezone.utc))
+                       if cycle[8:] in ("00", "12"))
+
+
 def http_source_factory(work, storage=None):
     """Each model cycle gets its own byte cache, removed when the cycle is done."""
     def factory(model, variant=None):
@@ -601,7 +623,11 @@ def http_source_factory(work, storage=None):
             import requests
             from .kim_api import KimApi, KimApiSource
             session = requests.Session()
-            source = KimApiSource(KimApi(session, apihub_aux.small_keys()))
+            if variant == mg.KIM_FILES:
+                from .kim import KimFiles, KimSource
+                source = KimSource(KimFiles(session, apihub_aux.pub_keys(), busy=ingest_busy(storage)))
+            else:
+                source = KimApiSource(KimApi(session, apihub_aux.small_keys()))
             source.cleanup = session.close
             return source
         root = Path(work) / f"grib-{model}-{time.monotonic_ns()}"

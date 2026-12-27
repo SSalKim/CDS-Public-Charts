@@ -1,6 +1,11 @@
 """KIM (KMA) East Asia grid files from APIHUB for the meteogram (fallback; the collector uses the
 hourly box API in ``kim_api`` since 12-18).
 
+12-27 (user): the hub did not reset its daily limits, and the backup key may read these files but not the box
+API. While ``KMA_KIM_FILES`` is on, a 00/12 UTC cycle (``policy.KIM_FILES_FROM`` on) the box API refuses is collected
+from them (variant ``file3h``: 3-hourly to 240 h, no daily extremes, no pressure levels, ~2.3 GiB), one file at a time
+and never next to the ECMWF ingest.
+
 Source (user, 12-17): ``apihub-pub.kma.go.kr/api/typ06/url/nwp_file_down.php?nwp=kimgr&sub=etc``
 gives one NetCDF-4 file per lead, ``g576_v091_easia_etc.2byte.ft{HHH}.{tmfc}.nc`` (~30 MB): a
 1/12 deg regular lat/lon grid (77.75-174.17E, 11.79-61.54N), every variable int16 with its own
@@ -15,11 +20,12 @@ The key never reaches a log: no raise_for_status, and request errors are re-rais
 URL (which carries authKey).
 """
 import io
+import threading
 
 import numpy as np
 import requests
 
-from .. import sources as base
+from .. import apihub_aux, sources as base
 
 BASE = "https://apihub-pub.kma.go.kr/api/typ06/url/nwp_file_down.php"
 NWP, SUB = "kimgr", "etc"
@@ -34,7 +40,8 @@ class KimError(RuntimeError):
 
 
 def leads(cycle):
-    return list(range(0, 289 if int(cycle[8:]) in (0, 12) else 88, 3))
+    """The files run to 288 h; 240 h is enough here (user, 12-27: 30.5 MB a file)."""
+    return list(range(0, 241 if int(cycle[8:]) in (0, 12) else 88, 3))
 
 
 def unpack(variable):
@@ -52,20 +59,25 @@ def unpack(variable):
 class KimFiles:
     """Downloads and opens one ``etc`` file per lead (kept for the next lead's run total)."""
 
-    def __init__(self, session, auth_key, *, sleep=None):
+    def __init__(self, session, auth_key, *, sleep=None, busy=None):
+        """``auth_key``: one key, or several in the order they are used (``apihub_aux.pub_keys``).
+        ``busy()``: true while the ECMWF ingest downloads; KIM waits for it."""
         import time
-        self.session, self.auth_key = session, auth_key
+        self.session, self.keys, self.busy = session, apihub_aux.key_list(auth_key), busy
         self.sleep = sleep or time.sleep
         self.bytes = self.requests = 0
 
     def get(self, cycle, lead):
-        if not self.auth_key:
+        if not self.keys:
             raise KimError("KMA_APIHUB_AUTH_KEY is not set")
-        params = {"nwp": NWP, "sub": SUB, "tmfc": cycle, "ef": str(lead), "authKey": self.auth_key}
+        if self.busy is not None and self.busy():
+            raise base.NotReady("KIM files wait for the ECMWF ingest")
+        params = {"nwp": NWP, "sub": SUB, "tmfc": cycle, "ef": str(lead)}
+        ask = lambda key: self.session.get(BASE, params={**params, "authKey": key}, timeout=(10, 120))
         # APIHUB dropped connections now and then on 12-17 (Actions dry run): retry in place.
         for attempt in range(ATTEMPTS):
             try:
-                response = self.session.get(BASE, params=params, timeout=(10, 120))
+                response = apihub_aux.ask_small(ask, self.keys)
                 break
             except requests.RequestException as error:
                 if attempt == ATTEMPTS - 1:
@@ -78,9 +90,9 @@ class KimFiles:
         if status in (429, 500, 502, 503, 504):
             raise base.SourceDeferred(f"kim_http_{status}")
         if status != 200:
-            raise KimError(f"KIM HTTP {status}")
+            raise KimError(f"KIM HTTP {status} {apihub_aux.refusal(response, self.keys)}".strip())
         if not body.startswith(b"\x89HDF"):
-            text = body[:200].decode("euc-kr", errors="replace").replace(self.auth_key, "***")
+            text = apihub_aux.hide(body[:200].decode("euc-kr", errors="replace"), self.keys)
             if "not exist" in text:
                 raise base.NotReady(f"KIM {cycle} +{lead}h not published")
             raise KimError(f"KIM answered text: {text.strip()[:120]}")
@@ -110,6 +122,7 @@ class KimSource:
     def __init__(self, files):
         self.files = files
         self._totals = {}
+        self._lock = threading.Lock()       # one file at a time, however many workers the collector has
 
     def static(self, cycle):
         from .sources import _box
@@ -121,6 +134,10 @@ class KimSource:
         return lat_box, lon_box, boxed["terrain_height"], boxed["land_mask"], "kim slmsk"
 
     def lead(self, cycle, lead):
+        with self._lock:
+            return self._lead(cycle, lead)
+
+    def _lead(self, cycle, lead):
         from .sources import _box, physical
         names = tuple(SURFACE.values()) + ("precl", "precc", "prec_acc")
         lat, lon, fields, bounds, hour = read(self.files.get(cycle, lead), names)

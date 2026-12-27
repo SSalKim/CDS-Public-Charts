@@ -989,7 +989,7 @@ class KimTest(unittest.TestCase):
         return Session()
 
     def test_leads(self):
-        self.assertEqual((len(kim.leads("2026121712")), kim.leads("2026121712")[-1]), (97, 288))
+        self.assertEqual((len(kim.leads("2026121712")), kim.leads("2026121712")[-1]), (81, 240))
         self.assertEqual(kim.leads("2026121706")[-1], 87)
         self.assertEqual(mg.leads("kim", "2026121700")[134:138], [134, 135, 138, 141])
         self.assertEqual((mg.leads("kim", "2026121700")[-1], mg.leads("kim", "2026121706")[-1]), (288, 87))
@@ -1030,6 +1030,95 @@ class KimTest(unittest.TestCase):
         self.assertIsNone(caught.exception.__cause__)
         with self.assertRaises(kim.KimError):
             kim.KimFiles(Broken(), "").get("2026121712", 0)
+
+
+class KimFilesFallbackTest(unittest.TestCase):
+    """12-27, user: the box API refuses every key, the backup key may read KIM's whole files."""
+
+    now = datetime(2026, 12, 27, 23, 0, tzinfo=timezone.utc)
+
+    def collect(self, storage, asked, *, last=6, switch="on", box=403):
+        refused = json.dumps({"result": {"status": 403, "message": "일일 최대 호출 용량 제한으로 사용할 수 없습니다."}},
+                             ensure_ascii=False).encode()
+
+        def get(url, params, timeout):
+            name, key = url.rsplit("/", 1)[1], params["authKey"]
+            asked.append((name, key, params["tmfc"], params.get("ef")))
+            status, body = 403, refused
+            if name == "nwp_nc_vars_down.php" and box != 403:
+                status, body = box, b""
+            if name == "nwp_file_down.php" and key == "KEY-3":
+                lead = int(params["ef"])
+                status, body = 200, kim_file(lead, lead) if lead <= last else b"# file not exist (x.nc)"
+            return mock.Mock(status_code=status, content=body)
+
+        events = []
+        with mock_env(KMA_APIHUB_AUTH_KEY_2="KEY-1", KMA_APIHUB_AUTH_KEY="KEY-2", KMA_APIHUB_AUTH_KEY_BACKUP="KEY-3",
+                      KMA_APIHUB_SMALL_BACKUP="on", KMA_KIM_FILES=switch), \
+                mock.patch.dict(apihub_aux._spent, clear=True), mock.patch("time.sleep"), \
+                mock.patch("requests.Session", return_value=mock.Mock(get=get)):
+            collector.Collector(storage, source_factory=collector.http_source_factory("unused", storage),
+                                now=self.now, emit=events.append).run(["kim"])
+        self.assertNotIn("KEY-", json.dumps(events))
+        index = collector.load_json(storage, collector.INDEX_KEY) or {"models": {}}
+        return (index["models"].get("kim") or {"cycles": {}})["cycles"], events
+
+    def test_a_refused_main_cycle_comes_from_the_three_hourly_files(self):
+        with tempfile.TemporaryDirectory() as root:
+            storage, asked = collector.LocalStorage(root), []
+            cycles, events = self.collect(storage, asked)
+            self.assertEqual(set(cycles), {"2026122700", "2026122712"})     # 00/12 UTC, not the cycles before (user)
+            self.assertEqual({item[2] for item in asked if item[0] == "nwp_file_down.php"}, {"2026122700", "2026122712"})
+            entry = cycles["2026122700"]
+            self.assertEqual((entry["variant"], entry["leads"], entry["filled"], entry["complete"]), ("file3h", 81, 3, False))
+            self.assertIn("3-hourly", entry["grid_note"])
+            files = [item for item in asked if item[0] == "nwp_file_down.php"]
+            self.assertEqual([item[1] for item in files].count("KEY-2"), 0)     # refused a moment ago: left alone
+            self.assertNotIn("KEY-1", [item[1] for item in files])              # the general account has no files
+            loaded = grid.GridSeries.decode(storage.get(entry["grid"]))
+            self.assertEqual(loaded.filled(), [0, 3, 6])
+            asked.clear()                                                       # the next run asks for new leads only
+            cycles, _ = self.collect(storage, asked, last=9)
+            self.assertEqual(cycles["2026122700"]["filled"], 4)
+            self.assertNotIn("6", [item[3] for item in asked if item[2] == "2026122700" and item[0] == "nwp_file_down.php"])
+            asked.clear()                                                       # turned off: a begun cycle stops too
+            self.collect(storage, asked, last=12, switch="")
+            self.assertEqual([item for item in asked if item[0] == "nwp_file_down.php"], [])
+
+    def test_the_files_start_with_the_named_cycle_and_never_serve_06_18(self):
+        with mock_env(KMA_KIM_FILES="on"):
+            self.assertEqual([mg.fallback_variant("kim", cycle) for cycle in
+                              ("2026122612", "2026122700", "2026122706", "2026122712", "2026122800")],
+                             [None, "file3h", None, "file3h", "file3h"])
+
+    def test_only_a_refusal_with_the_switch_on_uses_the_files(self):
+        for options in ({"switch": ""}, {"box": 401}, {"box": 504}):
+            with tempfile.TemporaryDirectory() as root:
+                asked = []
+                cycles, _ = self.collect(collector.LocalStorage(root), asked, **options)
+                self.assertEqual((cycles, {item[0] for item in asked}), ({}, {"nwp_nc_vars_down.php"}), options)
+
+    def test_the_files_wait_while_the_ecmwf_ingest_downloads(self):
+        from public_charts import ecmwf_stage
+        now = datetime.now(timezone.utc)
+        cycle = next(name for name in collector.candidate_cycles("ecmwf", now) if name[8:] in ("00", "12"))
+        with tempfile.TemporaryDirectory() as root:
+            storage = collector.LocalStorage(root)
+            for age, busy in ((10, True), (ecmwf_stage.FRESH_SECONDS + 60, False)):
+                collector.put_json(storage, ecmwf_stage.done_key(cycle), {
+                    "updated": (now - timedelta(seconds=age)).isoformat(), "leads": [], "failed": []}, collector.FRESH)
+                waits = collector.ingest_busy(storage)
+                self.assertEqual(waits(), busy)
+                session = mock.Mock()
+                session.get.return_value = mock.Mock(status_code=200, content=kim_file(3, 1.0))
+                files = kim.KimFiles(session, "KEY-3", busy=waits)
+                if busy:
+                    with self.assertRaises(base.NotReady):
+                        files.get("2026122612", 3)
+                    session.get.assert_not_called()
+                else:
+                    files.get("2026122612", 3)
+        self.assertIsNone(collector.ingest_busy(None))
 
 
 class R2KeyTest(unittest.TestCase):

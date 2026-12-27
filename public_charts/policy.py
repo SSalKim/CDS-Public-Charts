@@ -24,6 +24,9 @@ ECMWF_KOREA_CUTOVER = "2026122212"
 # As at 06/18Z, 252-360 h Korea charts are drawn from 0.25 deg first (user), and again once 0.1 deg is out; without
 # it by this long after the cycle the 0.25 deg ones stay.
 ECMWF_OPEN_CYCLES = frozenset({"2026122612", "2026122712"})
+# KIM guidance from the whole files on the backup key when the box API refuses: 00/12Z from
+# this cycle on, until the daily limits are reset (12-27, user).
+KIM_FILES_FROM = "2026122700"
 ECMWF_OPEN_REDRAW_UNTIL = timedelta(hours=15)
 ECMWF_KOREA_HOURS = tuple(range(0, 85, 3)) + (90, 96) + tuple(range(108, 241, 12))
 # ECMWF 06/18Z Korea charts at 0.1 deg (12-22, user). KMA APIHUB has no 06/18Z file; ECMWF's open data
