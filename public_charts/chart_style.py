@@ -139,7 +139,7 @@ KIM_TYPE = {
 # KMA's KIM look (user, 2026-12-28), whole cycles only: measured on KMA's KIM charts of 2026122700, all sizes in
 # canvas pixels. Wind barbs and the streamline method stay as they were, and so does the last dark green of the
 # snow panels (user).
-KIM_LOOK_CUTOVER = "2026123000"
+KIM_LOOK_CUTOVER = "2026122812"
 
 
 def kim_look_enabled(cycle, profile=PUBLIC_PROFILE):
