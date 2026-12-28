@@ -185,10 +185,10 @@ KIM_LOOK_MARKS = {
     "panel": {"mark": 16.2, "mark_up": 2., "value": 14.4, "value_down": 17., "number": 14.4, "number_down": 17.,
               "contour": 12.6, "ring": 2.7, "dot": .8},
 }
-# Contour widths in canvas pixels, measured on KMA's charts (2026122700 +120 h). "hkor_light": the winter
-# precipitation panels, anlsfc and the isentropic charts, whose thin lines KMA draws lighter.
+# Contour widths in canvas pixels, measured on KMA's charts (2026122700 +120 h). "hkor_light": anlsfc and
+# the isentropic charts, whose thin lines KMA draws lighter; "panel": the winter precipitation panels.
 KIM_LOOK_CONTOURS = {"asia": {"thin": .6, "thick": 1.35}, "hkor": {"thin": .9, "thick": 1.75},
-                     "hkor_light": {"thin": .67, "thick": 1.75}}
+                     "hkor_light": {"thin": .67, "thick": 1.75}, "panel": {"thin": .67, "thick": 1.6}}
 KIM_LOOK_COASTS = {"asia": {"shore": 1.75, "border": .85}, "hkor": {"shore": .8}, "panel": {"shore": 1.}}
 KIM_LOOK_EDGE_NAMES = {"asia": 9.5, "hkor": 9.5, "panel": 8.8}
 KIM_LOOK_GRID_DASHES = (0, (3., 4.2))
