@@ -121,7 +121,7 @@ class ReleaseStatusTest(unittest.TestCase):
         self.assertEqual(tracker.runs["kim_gdps/" + run]["latest"], 144)
         self.assertEqual(tracker.runs["kim_gdps/" + run]["latest_at"], times[rs.image_url("kim_gdps", run, 144)])
         asked = [url for url in probe.calls if f"_{run}." in url and "kim_gdps" in url]
-        self.assertLessEqual(len(asked), 2 + 5, "last, first and a binary search over 24 leads")
+        self.assertLessEqual(len(asked), 2 + 6, "last, first and a binary search over 48 leads")
         for hour in range(153, 241, 3):
             times[rs.image_url("kim_gdps", run, hour)] = "2026-11-23T05:00:00+00:00"
         probe.calls.clear()
@@ -242,10 +242,26 @@ class ReleaseStatusTest(unittest.TestCase):
             prober.exists(url)
         self.assertEqual(len(hosts.calls), rs.MIRROR_MAX_PER_CHECK)
 
+    def test_the_progress_follows_every_lead_kma_draws(self):
+        # 12-29 03:12 KST: the timetable stood at ECMWF +60 h while KMA had +69 h out (12-hourly search).
+        run, wall = "2026122812", datetime(2026, 12, 28, 18, 14, tzinfo=timezone.utc)
+        for model, reached, shown in (("ecmwf", 69, 69), ("ukmo", 90, 90), ("ukmo", 107, 96), ("kim_gdps", 252, 252),
+                                      ("kim_rdps", 101, 99), ("kim_ldps", 47, 47)):
+            drawn = {rs.image_url(model, run, hour) for hour in rs.STREAMS[model][3] if hour <= reached}
+            probe = FakeProbe({url: wall.isoformat() for url in drawn})
+            tracker = rs.ReleaseStatus(FakeClient(), probe=probe, stamp=probe, wall=lambda: wall, clock=Clock(),
+                                       emit=lambda item: None)
+            tracker.check()
+            self.assertEqual(tracker.runs[f"{model}/{run}"]["latest"], shown, model)
+        for model, (_, _, cycles, leads) in rs.STREAMS.items():
+            for first, last in cycles.values():
+                self.assertIn(first, leads)
+                self.assertIn(last, leads, model)
+
     def test_a_lead_that_does_not_answer_never_hides_the_leads_after_it(self):
         # 12-22 12Z: KMA had KIM RDAPS out to +120 h while the timetable stayed at +96 h.
         run, wall = "2026122212", datetime(2026, 12, 22, 17, 30, tzinfo=timezone.utc)
-        out = {rs.image_url("kim_rdps", run, hour) for hour in range(0, 109, 12)}
+        out = {rs.image_url("kim_rdps", run, hour) for hour in range(0, 109, 3)}
         failing = {rs.image_url("kim_rdps", run, 120)}
 
         def probe(url):
