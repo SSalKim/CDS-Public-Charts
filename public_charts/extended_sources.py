@@ -12,7 +12,7 @@ import metpy.calc as mpcalc
 from metpy.units import units
 
 from .sources import Decoded,HttpCache,Provider,NotReady,SnowfallUnavailable,MODELS,atomic_json,collect_rainfall,native_steps,rainfall_interval,snow_window_ends
-from .diagnostics import interpolate,snow_ratio,surface_snow_possible,wet_bulb_psychrometric
+from .diagnostics import PURE_SNOW_SHARE,interpolate,pure_snow_share,snow_ratio,surface_snow_possible,wet_bulb_psychrometric
 from .chart_style import precipitation_threshold,SNOW_THRESHOLD
 from . import policy
 from . import npz
@@ -347,6 +347,8 @@ def gfs_sampled_snow(extra,hour,interval,latitude,longitude):
 def snow_checkpoint_name(extra,name):
     if policy.kma_snow_window(extra.cycle):
         name="kma-window-v1/"+name
+    if policy.pure_snow(extra.cycle):
+        name="pure-snow-v1/"+name
     if extra.model=="aigfs" and policy.aigfs_sea_full(extra.cycle):
         return "aigfs-sea-v3/"+name
     if extra.model=="aigfs" and policy.aigfs_sea_ramp(extra.cycle):
@@ -487,8 +489,66 @@ def ptype_snow(extra,end,rain,lat,lon):
     return rain*ptype_snow_fraction(phase)
 
 
+def gfs_frozen_rain(extra,hour,interval,latitude,longitude):
+    """Rain x CPOFP (percent of frozen precipitation) over the native steps of ``interval``, mm.
+
+    CPOFP is an instant value, -50 where nothing falls (read from sflux: the 0.25 deg file blends the -50
+    into its neighbours, which left 6% of the cells below -4 C looking mixed). A step takes the mean of its two ends, or the
+    KMA surface rule where neither end has precipitation. It only decides where the snow is nearly pure;
+    the snow area itself stays with CSNOW, which matched the ASOS phase better (12-05: CSI 0.96 vs 0.93).
+    """
+    total=np.zeros((len(latitude),len(longitude)),dtype=np.float64)
+    def at(field,*,nearest=False):
+        return interpolate(field,np.clip(latitude,field.latitude.min(),field.latitude.max()),
+                           np.clip(longitude,field.longitude.min(),field.longitude.max()),nearest=nearest)
+    def percent(step):
+        value=at(extra.get(step,"frozen_precipitation_percent",sflux=True),nearest=True)
+        return np.where(value<0,np.nan,np.clip(value,0,100))
+    end=hour-interval
+    while end<hour:
+        extra.check_budget()
+        start,duration=end,1 if end<120 else 3
+        end+=duration
+        rain,reference,_=collect_rainfall(extra.provider,extra.cycle,end,duration)
+        ends=[percent(end)]+([percent(start)] if start else [])
+        counted=np.sum([np.isfinite(value) for value in ends],axis=0)
+        share=np.nansum(ends,axis=0)/np.maximum(counted,1)/100
+        dry=counted==0
+        if dry.any():
+            extra.prefetch(end,GFS_SURFACE_KEYS,sflux=True)
+            t,q,pressure=(at(extra.get(end,key,sflux=True)) for key in GFS_SURFACE_KEYS)
+            none=np.zeros_like(t)
+            share=np.where(dry,gfs_snow_phase(none,none,none,none,t,q,pressure),share)
+        total+=at(Decoded(rain,reference.latitude,reference.longitude,{}))*share
+    return total
+
+
+# AIGFS publishes no snowfall or precipitation type. From policy.PURE_SNOW_CUTOVER its snowfall is the rain times
+# this chance of snow, fitted (logistic) to 345 ASOS reports near the rain-snow line in winter 2025-26 and December
+# 2026 with GFS 3-8 h surface fields: CSI 0.85 against 0.69 for the KMA surface rule used before, which stays the
+# precondition of the SR depth. Cold 925 hPa air lets snow reach a warmer surface, above all over the sea.
+AIGFS_SNOW_CHANCE=(-.606,-.753,-.714)  # intercept, 2 m wet bulb (C), 925 hPa temperature (C)
+# At or above this mean chance the green hatch counts the snow as nearly pure (best match with GFS CPOFP, 21 cases).
+AIGFS_PURE_SNOW_CHANCE=.93
+
+
+def aigfs_snow_chance(surface,temperature_925_c):
+    dew=mpcalc.dewpoint_from_relative_humidity(surface["temperature_2m"]*units.K,
+                                               np.clip(surface["relative_humidity_2m"],.01,100)/100).to("K").m
+    wet=wet_bulb_psychrometric(surface["temperature_2m"],dew,surface["surface_pressure"])
+    a,b,c=AIGFS_SNOW_CHANCE
+    return 1/(1+np.exp(-np.clip(a+b*wet+c*temperature_925_c,-30,30)))
+
+
+def packing_error(*fields):
+    return sum(float(field.metadata.get("packing_error",0)) for field in fields if field is not None)
+
+
 def snow_step(extra,end,cadence):
     diagnostic=False
+    # From policy.PURE_SNOW_CUTOVER: the frozen part of the step's rain, and how far packing can blur it.
+    pure=policy.pure_snow(extra.cycle)
+    phase_error=0.
     if extra.model=="gfs":
         extra.prefetch(end,("temperature_850","categorical_snow"))
     elif extra.model=="aigfs":
@@ -505,7 +565,7 @@ def snow_step(extra,end,cadence):
     surface=near_surface_fields(extra,end)
     lat,lon=surface["latitude"],surface["longitude"]
     t,rh,pressure=surface["temperature_2m"],surface["relative_humidity_2m"],surface["surface_pressure"]
-    rain_values,rain_reference,_=collect_rainfall(extra.provider,extra.cycle,end,cadence)
+    rain_values,rain_reference,rain_components=collect_rainfall(extra.provider,extra.cycle,end,cadence)
     rain=interpolate(Decoded(rain_values,rain_reference.latitude,rain_reference.longitude,{}),lat,lon)
     t850=interpolate(extra.get(end,"temperature_850"),lat,lon)-273.15
     cap=policy.winter_rh_cap(extra.cycle)
@@ -516,9 +576,22 @@ def snow_step(extra,end,cadence):
         else:
             snow_flag=interpolate(extra.get(end,"categorical_snow"),lat,lon,nearest=True)>=.5
             snow=rain*snow_flag
+        if pure:
+            frozen=gfs_frozen_rain(extra,end,cadence,lat,lon)
     elif extra.model=="aigfs":
-        # No native snowfall or precipitation type: interval rain where the KMA surface rule allows snow.
-        snow=rain*surface_snow_possible(rain,t-273.15,rh,cap_humidity=cap)
+        if pure:
+            def chance(step,fields):
+                return aigfs_snow_chance(fields,interpolate(extra.get(step,"temperature_925"),lat,lon)-273.15)
+            start=end-cadence
+            before=extra.checkpoint(snow_checkpoint_name(extra,f"steps/{start:03}.npz")) if start else None
+            here=chance(end,surface)
+            there=before["snow_chance"] if before is not None else chance(start,near_surface_fields(extra,start))
+            mean=(here+there)/2
+            snow=rain*mean
+            frozen=rain*np.minimum(mean*(PURE_SNOW_SHARE/AIGFS_PURE_SNOW_CHANCE),1)
+        else:
+            # No native snowfall or precipitation type: interval rain where the KMA surface rule allows snow.
+            snow=rain*surface_snow_possible(rain,t-273.15,rh,cap_humidity=cap)
     else:
         if not diagnostic:
             try:
@@ -531,14 +604,24 @@ def snow_step(extra,end,cadence):
                 diagnostic=True
         if diagnostic:
             snow=ptype_snow(extra,end,rain,lat,lon)
+            if pure:
+                # Wet snow (6) and mixtures (7) are not pure snow.
+                code=interpolate(extra.get(end,"precipitation_type"),lat,lon,nearest=True)
+                frozen=rain*(np.rint(code)==5)
         else:
             amount=rainfall_interval(current,previous,end,cadence)
-            snow=interpolate(Decoded(amount,current.latitude,current.longitude,{}),lat,lon)
+            snow=frozen=interpolate(Decoded(amount,current.latitude,current.longitude,{}),lat,lon)
+            phase_error=packing_error(current,previous)+sum(
+                float((part[side] or {}).get("packing_error",0)) for part in rain_components for side in ("current","previous"))
     snow_flag=snow>SNOW_THRESHOLD
     result={"latitude":lat,"longitude":lon,"temperature_2m":t,"relative_humidity_2m":rh,
             "surface_pressure":pressure,"snow_ratio":ratio,"snow_expected":snow_flag.astype(float),
             "snowfall_water_equivalent":snow,"snowfall_depth_diagnostic":depth,
             "snowfall_diagnostic":np.array(float(diagnostic))}
+    if pure:
+        result.update(phase_rain=rain,phase_snow=frozen,phase_error=np.array(phase_error))
+        if extra.model=="aigfs":
+            result["snow_chance"]=here
     if policy.kma_snow_window(extra.cycle):
         # The depth is settled where a display window ends (window_snow_depth), from these.
         result.update(interval_rain=rain,temperature_850_c=t850)
@@ -588,6 +671,8 @@ def winter_fields(extra,base,hour,interval,*,cumulative=True):
     windows=set(snow_window_ends(extra.model,hour)) if policy.kma_snow_window(extra.cycle) else None
     if windows is not None:
         version+="-kma-window"
+    if policy.pure_snow(extra.cycle):
+        version+="-pure-snow"
     target=extra.root/f"{hour:03}"/(f"winter-{version}.npz" if cumulative else f"winter-window-{version}.npz")
     metadata_path=target.with_suffix(".json")
     if target.exists() and metadata_path.exists():
@@ -598,6 +683,7 @@ def winter_fields(extra,base,hour,interval,*,cumulative=True):
             cached["snow_expected"]=(cached["snowfall_water_equivalent"]>SNOW_THRESHOLD).astype(float)
             return cached,metadata
     total_snow=total_depth=window_snow=window_depth=window_rain=None
+    phase=[]
     diagnostic=False
     start=0 if cumulative else max(0,hour-interval)
     steps=native_steps(extra.model,hour)
@@ -656,12 +742,20 @@ def winter_fields(extra,base,hour,interval,*,cumulative=True):
         if end>hour-interval:
             window_snow+=snow
             window_depth+=depth
+            if "phase_rain" in current:
+                phase.append([current[key] for key in ("phase_snow","phase_rain","phase_error")])
         last=dict(current)
         last.update(snowfall_water_equivalent=window_snow,snowfall_depth_diagnostic=window_depth)
     if last is None:
         raise ValueError("Winter diagnostic requires a positive lead on its native cadence")
     last["snow_expected"]=(last["snowfall_water_equivalent"]>SNOW_THRESHOLD).astype(float)
     last["snowfall_diagnostic"]=np.array(float(diagnostic))
+    if phase:
+        # The accumulations are differences of run totals, so a window errs by its two ends only.
+        for key in ("phase_snow","phase_rain","phase_error","snow_chance"):
+            last.pop(key,None)
+        last["pure_snow_share"]=pure_snow_share(sum(part[0] for part in phase),sum(part[1] for part in phase),
+                                                max(float(part[2]) for part in phase))
     lat,lon=last["latitude"],last["longitude"]
     for key in ("pressure_msl","terrain_height","geopotential_925","geopotential_850","temperature_925",
                 "temperature_850","wind_u_925","wind_v_925"):
@@ -679,7 +773,8 @@ def winter_fields(extra,base,hour,interval,*,cumulative=True):
                                   "3h thereafter; not native snowfall mass" if policy.gfs_snow_gapfill(extra.cycle) else
                                   "native endpoint GFS CSNOW: hourly through f120, 3h thereafter; not native snowfall mass"
                                   if policy.hourly_gfs_snow(extra.cycle) else "endpoint GFS CSNOW categorical diagnostic, not native snowfall mass") if extra.model=="gfs" else
-                                 ("interval tp x KMA surface rule; 2 m RH carried down from 1000/925/850 hPa"
+                                 (("interval tp x chance of snow from the 2 m wet bulb and 925 hPa temperature (fitted to ASOS)"
+                                   if policy.pure_snow(extra.cycle) else "interval tp x KMA surface rule")+"; 2 m RH carried down from 1000/925/850 hPa"
                                   +(", GFS-fitted sea correction"+(" (700 hPa, level RH, 925 hPa wind)" if policy.aigfs_sea_full(extra.cycle) else "")
                                     +(" phased in over T2m-T850 8-12 K" if policy.aigfs_sea_ramp(extra.cycle) else "")
                                     if policy.aigfs_sea_rh(extra.cycle) else "")) if extra.model=="aigfs" else

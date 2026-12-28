@@ -2,7 +2,8 @@
 from contextlib import contextmanager
 from datetime import timedelta
 from collections import OrderedDict
-from functools import lru_cache
+from contextlib import nullcontext
+from functools import lru_cache, wraps
 import json
 from pathlib import Path
 import time
@@ -18,7 +19,7 @@ from scipy.interpolate import LinearNDInterpolator, RegularGridInterpolator
 from scipy.spatial import Delaunay, cKDTree
 from matplotlib.colors import ListedColormap, BoundaryNorm
 from matplotlib.cm import ScalarMappable
-from matplotlib.font_manager import FontProperties, findfont, get_font
+from matplotlib.font_manager import FontProperties, findfont, fontManager, get_font
 from matplotlib.path import Path as MplPath
 from matplotlib.textpath import TextPath, TextToPath, text_to_path
 from matplotlib.patches import PathPatch,FancyArrowPatch
@@ -37,6 +38,7 @@ from metpy.units import units
 from pyproj import CRS
 from scipy.ndimage import maximum_filter, minimum_filter, label, find_objects, binary_erosion
 
+from .diagnostics import PURE_SNOW_SHARE
 from .chart_style import (map_spec, heading_style, source_note_alpha, STYLE_VERSION, CENTER_MARKER_SIZE, CENTER_MARKER_WIDTH, UPPER_CENTER_COLORS, BARB_LENGTH,
                          ISOTACH_LEVELS, ISOTACH_COLORS, THETA_LEVELS, THETA_COLORS, barb_stride,
                          center_parameters, numeric_extrema_parameters, BARB_WIDTH, BARB_SIZES, contour_steps, surface_steps, upper_level,
@@ -51,7 +53,11 @@ from .chart_style import (map_spec, heading_style, source_note_alpha, STYLE_VERS
                          kim_layout_enabled,upper_center_colors,kma_refine_enabled,WET_BULB_WIDTH,kma_style3_enabled,THIN_LINE_SCALE,UPPER_JET_CENTER_COLORS,WINTER_925_CENTER_COLORS,STREAM_DENSITY_KOREA_DENSE,CONTOUR_LABEL_SPACING,CONTOUR_LABELS_MAX,CONTOUR_LABEL_GAP,THICKNESS_LABEL_HALO,BAR_LABEL_PAD,LEGACY_IMAGE_SIZES,LEGACY_IMAGE_TRIM,LEGACY_MAP_AXES,
                          PUBLIC_PROFILE, PUBLIC_RAIN_LEVELS, PUBLIC_RAIN_COLORS,
                          kim_layout, KIM_TYPE, KMA_SERIF, KMA_SANS, precipitation_edge_levels,precipitation_threshold,
-                         PUBLIC_SNOW_LEVELS,PUBLIC_SNOW_COLORS,PUBLIC_SNOW_OVER,SNOW_THRESHOLD,WINTER_HATCH_COLOR,HATCH_WIDTH)
+                         PUBLIC_SNOW_LEVELS,PUBLIC_SNOW_COLORS,PUBLIC_SNOW_OVER,SNOW_THRESHOLD,WINTER_HATCH_COLOR,HATCH_WIDTH,
+                         kim_look_enabled,roomy,KIM_LOOK_FRAME,KIM_LOOK_DIVIDER,KIM_LOOK_SANS,KIM_LOOK_TYPE,KIM_LOOK_MARKS,KIM_LOOK_CONTOURS,
+                         KIM_LOOK_COASTS,KIM_LOOK_EDGE_NAMES,KIM_LOOK_GRID_DASHES,KIM_LOOK_HATCH_WIDTH,KIM_LOOK_STREAM_DENSITY,
+                         KIM_LOOK_ARROW_LATTICE,KIM_LOOK_THETA_COLORS)
+from . import kim_map
 from .dates import parse_cycle
 from .policy import WINTER_REGION_CUTOVER, kma_style, model_smoothing
 from .streamlines import streamlines as fast_streamlines
@@ -62,6 +68,9 @@ import os
 cartopy.config["data_dir"] = Path(os.environ.get("PUBLIC_CHARTS_MAP_DIR", Path(__file__).resolve().parent / "maps"))
 plt.rcParams.update({"font.family": "DejaVu Sans", "font.size": 8, "axes.linewidth": .6,
                      "savefig.facecolor": "white", "contour.negative_linestyle": "solid"})
+fontManager.addfont(Path(__file__).resolve().parent/"fonts/texgyreheros-regular.otf")
+# Settings of a chart in KMA's KIM look. Unhinted, its small numbers keep their widths.
+KIM_LOOK_RC = {"font.family": KIM_LOOK_SANS, "text.hinting": "no_hinting"}
 RAIN_LEVELS = [.25, 1, 2, 5, 10, 15, 20, 25, 30, 35, 40, 50, 60, 70, 80, 90, 100]
 RAIN_COLORS = ["#c5c0ff", "#aaaaff", "#8ca7ef", "#75b5d9", "#79cfb3", "#8bdf94", "#a5ed75", "#c2f45f",
                "#29d835", "#ffff79", "#ffdf48", "#ffbd41", "#ff9842", "#ff7536", "#ff4d21", "#ff1515"]
@@ -115,7 +124,7 @@ def draw_time_footer(figure,pos,init,hour,size,*,public,korea):
 
 
 @lru_cache(maxsize=8192)
-def _text_metrics(renderer_type,renderer_dpi,text,font,ismath,dpi):
+def _text_metrics(renderer_type,renderer_dpi,hinting,text,font,ismath,dpi):
     return _TEXT_RENDERERS[renderer_type,renderer_dpi].get_text_width_height_descent(text,font,ismath)
 
 
@@ -130,7 +139,7 @@ def _shared_text_metrics(renderer,text,fontprop,ismath,dpi):
     key=RendererAgg,renderer.dpi
     if key not in _TEXT_RENDERERS:
         _TEXT_RENDERERS[key]=RendererAgg(8,8,renderer.dpi)
-    return _text_metrics(*key,text,fontprop.copy(),ismath,dpi)
+    return _text_metrics(*key,matplotlib.rcParams["text.hinting"],text,fontprop.copy(),ismath,dpi)
 
 
 _matplotlib_text_metrics=matplotlib.text._get_text_metrics_with_cache
@@ -211,6 +220,21 @@ def kma_time_footer(figure,canvas,style,init,hour):
                 kma_text(figure,canvas,values[name],footer,KMA_SANS,origin=start+(widths[name]-advance(values[name]))/2,
                          baseline=baseline,color=color,gid=gid)
     return {"valid":left,"init":right}
+
+
+def kim_time_footer(figure,canvas,style,init,hour):
+    """KMA's footer as its KIM charts write it: each line is one string, its right edge at a fixed column."""
+    footer=style["footer"]
+    rows=footer.get("short",footer["baselines"]) if canvas[1]==660 else footer["baselines"]
+    def stamp(date,zone):
+        return f"{date:%H}{zone} {date:%d} {MONTHS[date.month-1]} {date:%Y}"
+    kma_text(figure,canvas,"VALID:",footer,KIM_LOOK_SANS,x=footer["x"],baseline=rows[0],color="red",gid="valid-prefix")
+    for zone,shift,baseline,color,prefix in (("UTC",0,rows[0],"red","TIME: "),("KST",9,rows[1],"black","")):
+        start,valid=init+timedelta(hours=shift),init+timedelta(hours=shift+hour)
+        kma_text(figure,canvas,f"{stamp(valid,zone)}(+ {hour:03}h)",footer,KIM_LOOK_SANS,right=footer["valid_right"]+1,
+                 baseline=baseline,color=color,gid=f"valid-{zone.lower()}")
+        kma_text(figure,canvas,prefix+stamp(start,zone),footer,KIM_LOOK_SANS,right=footer["right"]+1,
+                 baseline=baseline,color=color,gid=f"init-{zone.lower()}")
 
 
 @lru_cache(maxsize=1)
@@ -752,6 +776,20 @@ def on_map(grid,value):
     return points[:,:,0],points[:,:,1],value[window]
 
 
+def chart_settings(cycle, profile=None):
+    """matplotlib settings of KMA's KIM look; earlier cycles keep the ones they were drawn with."""
+    return matplotlib.rc_context(KIM_LOOK_RC) if kim_look_enabled(cycle, profile) else nullcontext()
+
+
+def in_chart_settings(draw):
+    @wraps(draw)
+    def drawn(arrays, cycle, *arguments, **options):
+        with chart_settings(cycle, options.get("profile")):
+            return draw(arrays, cycle, *arguments, **options)
+    return drawn
+
+
+@in_chart_settings
 def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
            model_name="Public model", precipitation_hours=3,
            precipitation_field="total_precipitation_3h", source_note=None,
@@ -773,14 +811,17 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
     center_colors = upper_center_colors(cycle, profile)
     kma_refine = kma_refine_enabled(cycle, profile)
     style3 = kma_style3_enabled(cycle, profile)
+    look = kim_look_enabled(cycle, profile)
     line_thin = LINE_THIN*THIN_LINE_SCALE if style3 else LINE_THIN
     thin_scale = THIN_LINE_SCALE if style3 else 1.
     figure = None
     try:
         # Public charts are drawn on KMA's KIM canvas for this product, the map inside KMA's frame.
-        layout = kim_layout(domain, product, panel) if kim_layout_enabled(cycle, profile) else None
+        layout = kim_layout(domain, product, panel, look) if kim_layout_enabled(cycle, profile) else None
         if layout:
             canvas = layout["canvas"]
+            # Points per canvas pixel.
+            pixel = 72/layout["dpi"]
             # Drawn at 160 dpi on a whole number of pixels, then resampled to the canvas, so figure
             # fractions land on the same canvas pixels (a fractional size put the frame 0.6 px off).
             figure = plt.figure(figsize=tuple(round(size*160/layout["dpi"])/160 for size in canvas), dpi=160)
@@ -801,24 +842,38 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
                 # drawn over everything inside, so hatching and labels never cover the frame.
                 spine.set_snap(False)
                 spine.set_zorder(50)
+                if look:
+                    spine.set_color(KIM_LOOK_FRAME)
+                    spine.set_linewidth(pixel)
         # KMA: 1 px black coasts and borders on the Korea map, 2 px gray ones on the Asia map.
         coast = (KMA_BLACK if korea else KMA_GRAY) if public else ("#252525" if korea else "#666666")
         coast_width = (.5 if korea else .9) if public else .5
-        ax.add_feature(cfeature.NaturalEarthFeature("physical", "coastline" if korea else "land", "10m" if korea else "50m",
-                                                  edgecolor=coast, facecolor="none"), linewidth=coast_width, zorder=4)
-        ax.add_feature(cfeature.NaturalEarthFeature("cultural", "admin_0_boundary_lines_land", "50m", edgecolor=coast, facecolor="none"), linewidth=.5 if public else .3, zorder=4)
+        if look:
+            coast_width = KIM_LOOK_COASTS["panel" if panel else domain]["shore"]*pixel
+        if look and not korea:
+            for kind, lines in kim_map.asia_lines(projection, spec).items():
+                ax.add_collection(LineCollection(lines, colors=coast, linewidths=KIM_LOOK_COASTS[domain][kind]*pixel, zorder=4,
+                                                 capstyle="round"), autolim=False)
+        else:
+            ax.add_feature(cfeature.NaturalEarthFeature("physical", "coastline" if korea else "land", "10m" if korea else "50m",
+                                                      edgecolor=coast, facecolor="none"), linewidth=coast_width, zorder=4)
+            ax.add_feature(cfeature.NaturalEarthFeature("cultural", "admin_0_boundary_lines_land", "50m", edgecolor=coast, facecolor="none"), linewidth=.5 if public else .3, zorder=4)
         if korea:
             boundaries=ax.add_geometries(korean_admin_boundaries(),crs=plate,
                                          edgecolor=KMA_BLACK if public else "#666666",facecolor="none",
-                                         linewidth=.45 if public else .35,zorder=4.2)
+                                         linewidth=coast_width if look else .45 if public else .35,zorder=4.2)
             boundaries.set_gid("korean-admin-boundaries")
         # KMA: 1 px mid-gray dashes about 3 px on, 2.5 px off; the old .35 pt dots were barely visible.
         # KMA labels longitudes on the top and bottom edges and latitudes on the sides only; a parallel
         # leaving through the top edge (60N on the Asia map) is not labelled there.
         sides = {"top": "x", "bottom": "x", "left": "y", "right": "y"} if layout else True
+        if look:
+            sides = False
+            kim_map.draw_edge_names(figure, projection, spec, layout, step=5 if korea else 10,
+                                    size=KIM_LOOK_EDGE_NAMES["panel" if panel else domain], above=ax.get_zorder())
         grid = ax.gridlines(crs=plate, draw_labels=sides, linewidth=GRID_WIDTH if layout else .35,
                            color=GRID_COLOR if layout else "#777777",
-                           linestyle=GRID_DASHES if layout else (0, (2, 4)), x_inline=False, y_inline=False)
+                           linestyle=KIM_LOOK_GRID_DASHES if look else GRID_DASHES if layout else (0, (2, 4)), x_inline=False, y_inline=False)
         grid.xlocator = FixedLocator(np.arange(30, 211, 5 if korea else 10))
         grid.ylocator = FixedLocator(np.arange(-20, 91, 5 if korea else 10))
         grid.xlabel_style = grid.ylabel_style = {"size": fs(5.4), "color": "#555555"}
@@ -893,7 +948,7 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
                                                  for offset in ((half,0),(-half,0),(0,half),(0,-half))))
             line.set_clip_path(widened,ax.transData)
             line.set_clip_box(ax.bbox)
-        if not korea:
+        if not korea and not look:
             ax.text(120, 70, "70N", transform=plate, fontsize=fs(5.4), color="#555555", ha="center", va="bottom",
                     bbox={"facecolor":"white", "edgecolor":"none", "alpha":.65, "pad":.3}, zorder=7)
 
@@ -916,6 +971,9 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
                 arrays,base_grid,projected,visible,sigma=kept
 
         def contour(value, levels, color="black", width=.55, text_size=7.7, smooth=True, label_levels=None, label_color=None,valid_mask=None,quality_kind=None,sparse_zero=False,zorder=5,label_spacing=None,dense_labels=False):
+            if look and np.ndim(width):
+                weights=KIM_LOOK_CONTOURS[domain]
+                width=np.where(np.asarray(width)>=LINE_THICK,weights["thick"],weights["thin"])*pixel
             values = smooth_valid(value,sigma,valid_mask) if smooth else value
             allowed = visible if valid_mask is None else visible & valid_mask
             obj = ax.contour(*on_map(base_grid, np.ma.masked_where(~allowed, values)),
@@ -948,6 +1006,9 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
                         break
                 if not manual:
                     labels=[]
+            if look and len(labels):
+                pending.append((obj,labels,label_color,label_spacing,dense_labels))
+                return obj
             if len(labels):
                 if dense_labels:
                     # thin_labels places these itself, so let clabel only set the labels' style.
@@ -969,6 +1030,42 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
                     thin_labels(obj,label_spacing,LABEL_MIN_LENGTH[domain] if public else 0,dense=dense_labels)
             return obj
 
+        def blocked(point,direction=(0.,0.)):
+            """Whether a contour number at the screen point, written along direction, would touch a centre, an extreme
+            value or a number already there."""
+            size=marks["contour"]*figure.dpi/layout["dpi"]
+            along=size*np.array((-1,-.5,0,.5,1))
+            x,y=point[0]+along*direction[0],point[1]+along*direction[1]
+            gap=.42*size
+            return any(((left-gap<x)&(x<right+gap)&(bottom-gap<y)&(y<top+gap)).any() for left,bottom,right,top in taken)
+
+        def flush_labels():
+            """KMA's order: centres first, then the extreme values that do not cover them, then the contour numbers
+            in the room that is left."""
+            renderer=figure.canvas.get_renderer()
+            def box(text):
+                return text.get_window_extent(renderer).extents
+            def overlap(a,b):
+                return max(0,min(a[2],b[2])-max(a[0],b[0]))*max(0,min(a[3],b[3])-max(a[1],b[1]))
+            taken[:]=[box(text) for text in ax.texts if str(text.get_gid()).startswith("center-")]
+            highest=max((value for *_,value in extremes),default=None)
+            for note,pins,value in sorted(extremes,key=lambda item:-abs(item[2])):
+                own=box(note)
+                if value!=highest and any(overlap(own,other)>.12*(own[2]-own[0])*(own[3]-own[1]) for other in taken):
+                    for artist in (note,*pins):
+                        artist.remove()
+                else:
+                    taken.append(own)
+            extremes.clear()
+            for obj,labels,label_color,label_spacing,dense in pending:
+                if dense:
+                    obj.labels = lambda inline, inline_spacing: None
+                ax.clabel(obj,levels=labels,fmt="%.0f",fontsize=marks["contour"]*pixel,inline=False,inline_spacing=2,
+                          colors=label_color,manual=False)
+                thin_labels(obj,label_spacing,LABEL_MIN_LENGTH[domain],dense=dense)
+                taken.extend(box(text) for text in obj.labelTexts)
+            pending.clear()
+
         def dense_label_points(obj,min_length):
             """Label points along each labelled line: one per CONTOUR_LABEL_SPACING canvas pixels, at
             most CONTOUR_LABELS_MAX per line, CONTOUR_LABEL_GAP apart on a line and a third of that
@@ -984,6 +1081,8 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
                     if len(segment)<2:
                         continue
                     screen=ax.transData.transform(segment)
+                    if look and not roomy(screen,scale):
+                        continue
                     arc=np.r_[0,np.cumsum(np.hypot(*np.diff(screen,axis=0).T))]
                     lines.append((arc[-1]/scale,segment,screen,arc))
             lines.sort(key=lambda item:-item[0])
@@ -994,8 +1093,17 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
                 count=max(1,min(CONTOUR_LABELS_MAX,int(length//CONTOUR_LABEL_SPACING)))
                 own=[]
                 for k in range(count):
-                    at=int(np.argmin(np.abs(arc-arc[-1]*(k+.5)/count)))
-                    point=screen[at]
+                    # A number whose place is taken moves up to 75 px along its line, or is left out.
+                    for shift in (0,25,-25,50,-50,75,-75) if look else (0,):
+                        at=int(np.argmin(np.abs(arc-arc[-1]*(k+.5)/count-shift*scale)))
+                        point=screen[at]
+                        if not look:
+                            break
+                        way=screen[min(at+3,len(screen)-1)]-screen[max(at-3,0)]
+                        if not blocked(point,way/(np.hypot(*way)+1e-9)):
+                            break
+                    else:
+                        continue
                     if not (box.x0+margin<point[0]<box.x1-margin and box.y0+margin<point[1]<box.y1-margin):
                         continue
                     if any(np.hypot(*(point-other))<CONTOUR_LABEL_GAP*scale for other in own):
@@ -1025,6 +1133,9 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
             obj.labelXYs=[]
             segments=[ax.transData.transform(segment) for segments in obj.allsegs for segment in segments if len(segment)>1]
             lengths=np.array([np.sum(np.hypot(*np.diff(segment,axis=0).T)) for segment in segments])
+            if look:
+                scale=figure.dpi/layout["dpi"]
+                lengths=np.where([roomy(segment,scale) for segment in segments],lengths,-1.)
             owner=np.concatenate([np.full(len(segment),number) for number,segment in enumerate(segments)])
             tree=cKDTree(np.concatenate(segments))
             kept=[]
@@ -1034,6 +1145,8 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
                 if lengths[owner[tree.query(screen)[1]]]<min_length:
                     continue
                 if spacing and any(np.hypot(*(screen-other))<spacing for other in kept):
+                    continue
+                if look and not dense and blocked(screen):
                     continue
                 kept.append(screen)
                 # ContourSet.add_label_near (matplotlib 3.10) looks the level up by contour index
@@ -1048,7 +1161,7 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
                 obj._paths[index]=path
 
         def height_contour(value, level, color=None, major_every=None):
-            steps = contour_steps(domain, level,profile,kma=kma_drawing,refine=kma_refine)
+            steps = contour_steps(domain, level,profile,kma=kma_drawing,refine=kma_refine,look=look)
             if major_every is not None:
                 steps.update(height_major=steps["height"]*major_every,
                              height_anchor={850:1500,925:810}[level])
@@ -1059,13 +1172,13 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
             obj.set_gid("height-contours")
 
         def temperature_contour(value, level, major_every=None):
-            steps = contour_steps(domain, level,profile,kma=kma_drawing,refine=kma_refine)
+            steps = contour_steps(domain, level,profile,kma=kma_drawing,refine=kma_refine,look=look)
             levels = np.arange(-99 if level < 700 else -60, 51, steps["temperature"])
             major = steps["temperature"]*major_every if major_every is not None else steps["temperature_major"]
             widths = np.where((levels-steps.get("temperature_anchor",0)) % major == 0, LINE_THICK, line_thin) if major else line_thin
             labels = levels[levels%steps["temperature_label"]==0] if product=="gph500" and "temperature_label" in steps else None
             if kma_drawing and korea and steps["temperature"] == 1:
-                labels = levels[levels % 2 == 0]  # KIM Korea charts: 1 C isotherms, numbers every 2 C
+                labels = None if look and level == 500 else levels[levels % 2 == 0]  # KIM Korea charts: 1 C isotherms, numbers every 2 C
             # KMA style: isotherms sit under the height contours.
             obj = contour(value, levels, KMA_RED, widths, 7 if level >= 700 else 7.7,
                           label_levels=labels,valid_mask=field_masks.get(level),zorder=4.8 if kma_drawing else 5,
@@ -1094,7 +1207,12 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
                                                            size=type_style["bar"]*72/layout["dpi"]))
             else:
                 bar.ax.tick_params(labelsize=fs(7), length=0, pad=3)
-            bar.outline.set_linewidth(.4)
+            bar.outline.set_linewidth(pixel if look else .4)
+            if look:
+                bar.outline.set_edgecolor(KIM_LOOK_FRAME)
+                ticks=levels if colorbar_levels is None else colorbar_levels
+                bar.ax.hlines(list(ticks)[1:] if colorbar_extendfrac else list(ticks)[1:-1],0,1,transform=bar.ax.get_yaxis_transform(),
+                              colors=KIM_LOOK_DIVIDER,linewidth=pixel,zorder=20)
             return fill
 
         def barbs(level, minimum):
@@ -1138,12 +1256,13 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
         def hatch(value,low,high,color,*,clip_to=None,gid="hatched-field",pattern="|||",valid_mask=None):
             allowed=visible if valid_mask is None else visible&valid_mask
             # KMA's hatching is a thin 1 px line; matplotlib's default 1 pt hatch drew it twice as dark.
-            with matplotlib.rc_context({"hatch.linewidth":HATCH_WIDTH if layout else 1.}):
+            weight=KIM_LOOK_HATCH_WIDTH if look else HATCH_WIDTH
+            with matplotlib.rc_context({"hatch.linewidth":weight if layout else 1.}):
                 artist=ax.contourf(*on_map(base_grid,np.ma.masked_where(~allowed,value)),
                                    levels=[low,high],colors="none",hatches=[pattern],transform=projection,zorder=3,
                                    corner_mask=True)
             if layout and hasattr(artist,"set_hatch_linewidth"):
-                artist.set_hatch_linewidth(HATCH_WIDTH)
+                artist.set_hatch_linewidth(weight)
             artist.set_edgecolor(color)
             artist.set_linewidth(.2)
             artist.set_gid(gid)
@@ -1164,7 +1283,9 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
             v=RegularGridInterpolator((arrays["latitude"],arrays["longitude"]),arrays[f"wind_v_{level}"],bounds_error=False,fill_value=np.nan)(points)
             ru,rv=projection.transform_vectors(plate,geographic[:,:,0],geographic[:,:,1],u,v)
             # The Asia map packs a larger area into a similar frame; KMA draws more lines there.
-            density=STREAM_DENSITY_KOREA_DENSE if korea and style3 else STREAM_DENSITY["hkor" if korea else "asia"]
+            lattice=((KIM_LOOK_ARROW_LATTICE if look and korea else STREAM_ARROW_LATTICE)*figure.dpi/layout["dpi"]
+                     if kma_refine and layout else None)
+            density=KIM_LOOK_STREAM_DENSITY if look and korea else STREAM_DENSITY_KOREA_DENSE if korea and style3 else STREAM_DENSITY["hkor" if korea else "asia"]
             if FAST_STREAMLINES:
                 # Same trajectories as cartopy's GeoAxes.streamplot: regrid to the density grid over
                 # the map extent exactly as cartopy does, then integrate every seed at once.
@@ -1177,7 +1298,7 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
                                     joinstyle="round",capstyle="round")
                 ax.add_collection(lines,autolim=False)
                 lines.set_gid("streamlines")
-                stream_direction_arrows(ax,paths,lattice=STREAM_ARROW_LATTICE*figure.dpi/layout["dpi"] if kma_refine and layout else None)
+                stream_direction_arrows(ax,paths,lattice=lattice)
                 return
             existing={id(patch) for patch in ax.patches}
             stream=ax.streamplot(x,y,ru,rv,density=density,color=STREAM_COLOR,linewidth=STREAM_LINE_WIDTH,arrowsize=.65,zorder=6,
@@ -1186,8 +1307,7 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
             for patch in list(ax.patches):
                 if id(patch) not in existing:
                     patch.remove()
-            stream_direction_arrows(ax,stream.lines.get_segments(),
-                                    lattice=STREAM_ARROW_LATTICE*figure.dpi/layout["dpi"] if kma_refine and layout else None)
+            stream_direction_arrows(ax,stream.lines.get_segments(),lattice=lattice)
 
         def annotation_point(row, col,grid=None,edge=False):
             selected=base_grid if grid is None else grid
@@ -1201,7 +1321,15 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
             sx, sy = ax.transData.transform((px, py))
             return lon, lat, px, py, sx, sy
 
+        # KMA's KIM look: marks and numbers in its sizes. The contour numbers wait in pending and the extreme values
+        # in extremes until flush_labels finds them room; taken holds the boxes of the text already placed.
+        marks=KIM_LOOK_MARKS["panel" if panel else domain]
+        pending,extremes,taken=[],[],[]
         def pin(lon, lat, color, zorder=9):
+            if look:
+                return [ax.add_artist(Line2D([lon], [lat], color=color, marker="o", markersize=size*pixel, markerfacecolor=face,
+                                             markeredgewidth=edge*pixel, transform=plate._as_mpl_transform(ax), zorder=zorder))
+                        for size, face, edge in ((marks["ring"], "none", .5), (marks["dot"], color, 0))]
             # add_artist, not plot: the map's limits are fixed, so no mark needs measuring for autoscaling.
             for style in ({"marker":"o","markersize":CENTER_MARKER_SIZE,"markerfacecolor":"none"},
                           {"marker":"x","markersize":CENTER_MARKER_SIZE*.7}):
@@ -1282,6 +1410,13 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
             for mark, color, (_, row, col, actual) in shown:
                 lon, lat, px, py, _, _ = annotation_point(row, col, edge=True)
                 pin(lon, lat, color)
+                if look:
+                    for text, offset, size, family in ((mark, marks["mark_up"], marks["mark"], KMA_SERIF),
+                                                       (f"{actual:.0f}", -marks["value_down"], marks["value"], KIM_LOOK_SANS)):
+                        ax.annotate(text, (px, py), xytext=(0, offset*pixel), textcoords="offset points", color=color, family=family,
+                                    fontsize=size*pixel, ha="center", va="baseline", zorder=9, annotation_clip=False, clip_on=True,
+                                    gid=f"center-{kind}-{mark}").set_clip_box(ax.bbox)
+                    continue
                 stroke = [effects.withStroke(linewidth=1.2, foreground=(1, 1, 1, .7))]
                 for text, offset, size, va in ((mark, 5, 10.5, "bottom"), (f"{actual:.0f}", -5, 8.7, "top")):
                     # The map outline cuts a label that spills past the frame, as on KMA charts.
@@ -1338,7 +1473,7 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
 
         def numeric_extrema(value, kind, threshold=0,valid_mask=None,grid=None,color="black"):
             kma = public and kma_style(cycle)
-            settings = kma_numeric_rule(domain, kind) if kma else numeric_extrema_parameters(domain, kind, model_id if public else None)
+            settings = kma_numeric_rule(domain, kind, look) if kma else numeric_extrema_parameters(domain, kind, model_id if public else None)
             selected=base_grid if grid is None else grid
             modes = (True,) if kind in ("precipitation", "precipitable_water") else (True, False)
             candidates = [(*item, high) for high in modes for item in
@@ -1401,7 +1536,14 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
                 text = str(int(np.rint(actual)))
                 # color may be one colour, or a (maximum, minimum) pair.
                 shade = color if isinstance(color, str) else color[0 if high else 1]
-                pin(lon, lat, shade, 8)
+                pins=pin(lon, lat, shade, 8)
+                if look:
+                    note=ax.annotate(text, (px, py), xytext=(0, -marks["number_down"]*pixel), textcoords="offset points", color=shade,
+                                     family=KIM_LOOK_SANS, fontsize=marks["number"]*pixel, ha="center", va="baseline", zorder=8,
+                                     annotation_clip=False, clip_on=True, gid=f"{kind}-extreme")
+                    note.set_clip_box(ax.bbox)
+                    extremes.append((note, pins, actual))
+                    continue
                 ax.annotate(text, (px, py), xytext=(0, -4), textcoords="offset points", color=shade,
                             fontsize=fs(7), ha="center", va="top", zorder=8, annotation_clip=not kma, clip_on=True,
                             path_effects=[effects.withStroke(linewidth=1, foreground=(1, 1, 1, .7))],
@@ -1490,6 +1632,12 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
                         hatch(snow,SNOW_THRESHOLD,max(float(np.max(snow))+1,1),KMA_SNOW_HATCH,
                               gid="snow-area-hatch",valid_mask=field_masks.get(snow_key),
                               clip_to=precipitation_region() if shared_rain_boundary else None)
+                        if "pure_snow_share" in arrays:
+                            # KMA's green lines (KIM, 2026122800 on): nearly pure snow within the magenta area.
+                            hatch(np.minimum(snow,arrays["pure_snow_share"]*(SNOW_THRESHOLD/PURE_SNOW_SHARE)),SNOW_THRESHOLD,
+                                  max(float(np.max(snow))+1,1),WINTER_HATCH_COLOR,gid="pure-snow-hatch",pattern="---",
+                                  valid_mask=field_masks.get(snow_key),
+                                  clip_to=precipitation_region() if shared_rain_boundary else None)
                 elif not public and product=="acptot" and "snow_expected" in arrays:
                     hatch(arrays["snow_expected"],.5,1.5,KMA_SNOW_HATCH,gid="snow-area-hatch")
             elif product=="acptot_snow":
@@ -1512,6 +1660,8 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
                 for level,segments in zip(obj.levels,obj.allsegs):
                     choices=[]
                     for segment in segments:
+                        if look and not roomy(ax.transData.transform(segment),figure.dpi/layout["dpi"]):
+                            continue
                         inside=segment[(segment[:,0]>spec["xlim"][0]+.06*np.ptp(spec["xlim"])) &
                                        (segment[:,0]<spec["xlim"][1]-.06*np.ptp(spec["xlim"])) &
                                        (segment[:,1]>spec["ylim"][0]+.06*np.ptp(spec["ylim"])) &
@@ -1585,12 +1735,16 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
             bold=stream_isotach_bold_levels(isotachs,level)
             obj=contour(speed,isotachs,KMA_RED,[LINE_THICK if value in bold else line_thin for value in isotachs],smooth=False)
             obj.set_gid("stream-isotach-contours")
+            if look:
+                if korea:
+                    numeric_extrema(speed,"wind",color=WIND_EXTREMA_COLORS)
+                flush_labels()
             # As on KMA's charts the streamlines (zorder 6) pass over the isotach labels, which
             # matplotlib would otherwise put two levels above their contours.
             for label in obj.labelTexts:
                 label.set_zorder(5.5)
             streamlines(level)
-            if korea:
+            if korea and not look:
                 # KMA: wind maxima in red, minima in blue.
                 numeric_extrema(speed,"wind",color=WIND_EXTREMA_COLORS)
             title=f"{level}hPa Stream Line and Isotach(>{50 if level in (200,300) else 25}kt)"
@@ -1615,7 +1769,7 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
                        if "vertical_velocity_700" in arrays else "1000-500hPa Thickness(m), 700hPa Wind(>5kt)")
             elif level==700:
                 theta=equivalent_potential_temperature(arrays,850)
-                colors=THETA_COLORS[domain]
+                colors=KIM_LOOK_THETA_COLORS if look else THETA_COLORS[domain]
                 filled(theta,THETA_LEVELS,colors,colors[-1])
                 contour(theta,np.arange(240,421,3 if korea else 6),"#666666",.25,6.5,smooth=False)
                 levels=np.arange(1800,4201,30 if korea else 60)
@@ -1747,7 +1901,7 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
             level = 500 if product == "gph500" else (upper_level_override or (300 if product == "gph300" else upper_level(cycle)))
             height = arrays[f"geopotential_{level}"] / 9.80665
             temp = arrays[f"temperature_{level}"] - 273.15
-            steps = contour_steps(domain, level,profile,kma=kma_drawing,refine=kma_refine)
+            steps = contour_steps(domain, level,profile,kma=kma_drawing,refine=kma_refine,look=look)
             valid_mask=field_masks.get(level)
             if level == 500:
                 vort_valid=binary_erosion(valid_mask) if valid_mask is not None else None
@@ -1780,10 +1934,10 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
         else:
             level = int(product[-3:])
             theta = equivalent_potential_temperature(arrays, level)
-            colors = THETA_COLORS[domain]
+            colors = KIM_LOOK_THETA_COLORS if look else THETA_COLORS[domain]
             valid_mask=field_masks.get(level)
             filled(theta, THETA_LEVELS, colors, colors[-1],valid_mask)
-            steps = contour_steps(domain, level,profile,kma=kma_drawing,refine=kma_refine)
+            steps = contour_steps(domain, level,profile,kma=kma_drawing,refine=kma_refine,look=look)
             anchor=steps.get("theta_anchor",240)
             first=240+(anchor-240)%steps["theta_e"]
             levels=np.arange(first,421,steps["theta_e"])
@@ -1799,11 +1953,14 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
                 temperature_contour(temp, level)
             minimum = 5 if korea else (20 if level == 700 else 10)
             barbs(level, minimum)
-            centers(height, (("H", True, center_colors["H"]), ("L", False, center_colors["L"])), "height",valid_mask)
+            # KMA: L is bright red at 700, 850 and 925 hPa, dark red at 500 hPa.
+            centers(height, (("H", True, center_colors["H"]), ("L", False, KMA_RED if look else center_colors["L"])), "height",valid_mask)
             if korea:
                 centers(temp, (("W", True, center_colors["W"]), ("C", False, center_colors["C"])), "temperature",valid_mask)
             title = f"{level}hPa GPH(m), " + ("Temp(C), " if korea else "") + f"Equiv.P.Temp(K), Wind(>{minimum}kt)"
 
+        if look:
+            flush_labels()
         if public:
             title=product_title(product,domain,hour,precipitation_hours,
                                 upper=upper_level_override or upper_level(cycle),
@@ -1811,7 +1968,7 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
         init = parse_cycle(cycle)
         title_scale=1.
         if layout:
-            type_style=KIM_TYPE["panel" if panel else domain]
+            type_style=(KIM_LOOK_TYPE if look else KIM_TYPE)["panel" if panel else domain]
             if korea:
                 kma_text(figure,canvas,model_name,type_style["model"],KMA_SERIF,weight="bold",x=type_style["model"]["x"],
                          baseline=type_style["model"]["baseline"],color="#0000ff",gid="model-title",
@@ -1826,12 +1983,12 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
                                       x=type_style["title"]["x"],baseline=type_style["title"]["baseline"],
                                       color="black",gid="product-title",limit=title_limit)
             title_scale=title_xscale/type_style["title"]["xscale"]
-            kma_time_footer(figure,canvas,type_style,init,hour)
+            (kim_time_footer if look else kma_time_footer)(figure,canvas,type_style,init,hour)
             if footer:
                 # KMA: the threshold note in navy bold serif on the first footer row, between the times;
                 # a diagnostic label sits under it on the second row. Fixed in pixels, whatever the dates.
                 note=type_style["note"]
-                top_row=type_style["footer"]["baselines"][0]
+                top_row=type_style["footer"]["baselines"][0]-note.get("up",0)
                 kma_text(figure,canvas,footer,note,KMA_SERIF,weight="bold",center=note["x"],baseline=top_row,
                          color="navy",gid="rain-threshold-note")
                 if diagnostic_label and product in snow_products:
@@ -1874,10 +2031,10 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
         if source_note:
             note_y=.008 if korea else .012
             source_note="Plotted by WooJin Kim\n"+source_note.replace("Data Sourced from","Data sourced from",1)
-            ax.text(.01, note_y, source_note, transform=ax.transAxes, fontsize=fs(4.7 if korea else 5.6),
+            ax.text(.01, note_y, source_note, transform=ax.transAxes, family="DejaVu Sans", fontsize=fs(4.7 if korea else 5.6),
                     color="#333333", ha="left", va="bottom", zorder=10, gid="source-note",
                     bbox={"facecolor":"white", "edgecolor":"none", "alpha":source_note_alpha(cycle,profile), "pad":1})
-            ax.text(.99,note_y,"Chart style inspired by KMA",transform=ax.transAxes,fontsize=fs(4.7 if korea else 5.6),
+            ax.text(.99,note_y,"Chart style inspired by KMA",transform=ax.transAxes,family="DejaVu Sans",fontsize=fs(4.7 if korea else 5.6),
                     color="#333333",ha="right",va="bottom",zorder=10,gid="style-inspiration-note",
                     bbox={"facecolor":"white","edgecolor":"none","alpha":source_note_alpha(cycle,profile),"pad":1})
         from PIL import Image

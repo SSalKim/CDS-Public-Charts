@@ -341,6 +341,7 @@ def ncep_field(entry):
           ("UGRD","10 m above ground"):"wind_u_10m",("VGRD","10 m above ground"):"wind_v_10m",
           ("CSNOW","surface"):"categorical_snow",("CRAIN","surface"):"categorical_rain",
           ("CICEP","surface"):"categorical_ice_pellets",("CFRZR","surface"):"categorical_freezing_rain",
+          ("CPOFP","surface"):"frozen_precipitation_percent",
           ("LAND","surface"):"land_mask",
           ("PWAT","entire atmosphere (considered as a single layer)"):"precipitable_water"}
     if (name,level) in near:
@@ -407,7 +408,7 @@ def decode(message, cycle, hour, key):
         if int(meta["endStep"]) != hour or meta["stepUnits"] not in (1, "h"):
             raise ValueError(f"Wrong forecast step in {key}: {meta}")
         gaussian_keys={"precipitation_rate","precipitable_water","temperature_2m","specific_humidity_2m","surface_pressure","wind_u_10m","wind_v_10m",
-                       "terrain_height","land_mask"}
+                       "terrain_height","land_mask","frozen_precipitation_percent"}
         if meta["gridType"] != "regular_ll" and not (key in gaussian_keys and meta["gridType"]=="regular_gg"):
             raise ValueError(f"Unsupported source grid: {meta}")
         if key.startswith("wind_") and meta["uvRelativeToGrid"] not in (0, None):
