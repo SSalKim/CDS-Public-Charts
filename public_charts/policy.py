@@ -444,7 +444,7 @@ def surface_products(cycle):
 # read the native sflux Gaussian grid (~0.117 deg) instead of the 0.25 deg pgrb2, as rain and the winter
 # charts already do. MSLP and the pressure levels are not in sflux: here and in the winter composites they
 # are drawn on their own 0.25 deg grid, no longer interpolated onto sflux ("coarse" fields of the renderer).
-GFS_OWN_GRIDS_CUTOVER = "2026122912"
+GFS_OWN_GRIDS_CUTOVER = "2026122812"
 GFS_OWN_GRIDS_RENDER_STEP = 6400
 
 

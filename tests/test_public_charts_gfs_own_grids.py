@@ -10,7 +10,7 @@ from public_charts.moisture import dewpoint_from_specific_humidity, product_arra
 from public_charts.sources import Decoded, NotReady, product_fields
 
 NEW = policy.GFS_OWN_GRIDS_CUTOVER
-OLD = "2026122906"
+OLD = "2026122806"
 FINE = (np.linspace(20., 50., 121), np.linspace(105., 145., 161))
 COARSE = (np.linspace(20., 50., 61), np.linspace(105., 145., 81))
 
@@ -51,17 +51,17 @@ class GfsOwnGridTests(unittest.TestCase):
         self.assertIn("precipitable_water", product_fields("gfs", OLD))
         self.assertEqual(product_fields("gfs", NEW), set())
         self.assertEqual(product_fields("ecmwf", NEW), product_fields("ecmwf", OLD))
-        for product in policy.SURFACE_PRODUCTS:
-            for domain in ("asia", "hkor"):
-                self.assertEqual(policy.render_version(NEW, "gfs", product, domain)
-                                 - policy.render_version(OLD, "gfs", product, domain), policy.GFS_OWN_GRIDS_RENDER_STEP)
-                self.assertEqual(policy.render_version(NEW, "icon", product, domain),
-                                 policy.render_version(OLD, "icon", product, domain))
-        for product, step in (("acptot", policy.GFS_OWN_GRIDS_RENDER_STEP), ("acrain", policy.GFS_OWN_GRIDS_RENDER_STEP),
-                              ("gph500", 0), ("ept925", 0)):
-            self.assertEqual(policy.render_version(NEW, "gfs", product, "hkor")
-                             - policy.render_version(OLD, "gfs", product, "hkor"), step, product)
-            self.assertEqual(policy.render_version(NEW, "cmc", product, "hkor"), policy.render_version(OLD, "cmc", product, "hkor"))
+        # The same cycle with and without the change: other charts' cutovers share this cycle.
+        def step(model, product, domain):
+            changed = policy.render_version(NEW, model, product, domain)
+            with mock.patch.object(policy, "GFS_OWN_GRIDS_CUTOVER", "2099010100"):
+                return changed - policy.render_version(NEW, model, product, domain)
+        for product, domain in (*((product, domain) for product in policy.SURFACE_PRODUCTS for domain in ("asia", "hkor")),
+                                ("acptot", "hkor"), ("acrain", "hkor")):
+            self.assertEqual(step("gfs", product, domain), policy.GFS_OWN_GRIDS_RENDER_STEP, product)
+            self.assertEqual(step("icon", product, domain), 0, product)
+        for product, domain in (("gph500", "asia"), ("ept925", "hkor"), ("surfce", "asia")):
+            self.assertEqual(step("gfs", product, domain), 0, product)
 
     def winter(self, cycle, model="gfs"):
         """prepare_diagnostic's fields for a lead whose snow diagnostics sit on the fine grid."""
