@@ -3,6 +3,7 @@ import numpy as np
 import metpy.calc as mpcalc
 from metpy.units import units
 from scipy.interpolate import RegularGridInterpolator
+from scipy.ndimage import distance_transform_edt
 from scipy.optimize import newton
 
 
@@ -38,6 +39,25 @@ def snow_ratio(rain_mm,temperature_c,relative_humidity,t850_c,*,interval_hours=3
     # Ratio is snow depth / liquid depth in identical units: mm -> cm requires /10.
     depth_cm=rain*ratio/10
     return ratio.astype(np.float32),depth_cm.astype(np.float32),possible
+
+
+PURE_SNOW_SHARE=.95
+SHARE_MIN_RAIN=.05  # mm; drier cells take the share of the nearest wet cell
+
+
+def pure_snow_share(snow_mm,precipitation_mm,tolerance_mm=0.):
+    """Snow share (0-1) of a window's precipitation; PURE_SNOW_SHARE and above is nearly pure snow.
+
+    ``tolerance_mm`` is the packing error of the accumulations: it is granted to the snow, because
+    ECMWF's tp comes in steps of 0.06-0.24 mm and light pure snow would otherwise look mixed.
+    """
+    snow,rain=np.asarray(snow_mm,dtype=float),np.asarray(precipitation_mm,dtype=float)
+    wet=rain>=SHARE_MIN_RAIN
+    share=np.where(wet,np.clip((snow+tolerance_mm)/np.where(wet,rain,1.),0,1),0.)
+    if wet.all() or not wet.any():
+        return share
+    nearest=distance_transform_edt(~wet,return_distances=False,return_indices=True)
+    return share[tuple(nearest)]
 
 
 def wet_bulb_psychrometric(temperature_k,dewpoint_k,pressure_pa):
