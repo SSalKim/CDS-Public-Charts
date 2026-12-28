@@ -211,7 +211,7 @@ def pure_snow(cycle):
 
 
 # From this cycle (12-29, user) the AIGFS 2 m humidity comes from a small network (public_charts/aigfs_humidity.py)
-# and its chance of snow also sees a warm layer above the surface (extended_sources.aigfs_profile_snow_score).
+# and so does its share of snow, which sees the layers above the surface (public_charts/aigfs_snow.py).
 AIGFS_LEARNED_CUTOVER = "2026122918"
 
 

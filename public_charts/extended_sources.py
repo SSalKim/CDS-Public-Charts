@@ -14,7 +14,7 @@ from metpy.units import units
 from .sources import Decoded,HttpCache,Provider,NotReady,SnowfallUnavailable,MODELS,atomic_json,collect_rainfall,native_steps,rainfall_interval,snow_window_ends
 from .diagnostics import PURE_SNOW_SHARE,interpolate,pure_snow_share,snow_ratio,surface_snow_possible,wet_bulb_psychrometric
 from .chart_style import precipitation_threshold,SNOW_THRESHOLD
-from . import policy
+from . import aigfs_snow,policy
 from . import npz
 
 ECMWF_OPEN=frozenset({"aifs","ecmwf",policy.ECMWF_FINE})   # sf and ptype, 2 m dewpoint
@@ -542,20 +542,8 @@ AIGFS_SNOW_CHANCE=(-.606,-.753,-.714)  # intercept, 2 m wet bulb (C), 925 hPa te
 AIGFS_PURE_SNOW_CHANCE=.93
 
 
-# From policy.AIGFS_LEARNED_CUTOVER: intercept, 2 m wet bulb (C), 850 hPa wet bulb below 0 C, and the warm layer aloft: how
-# far the warmest of 1000/925/850 hPa exceeds the 2 m wet bulb, counted from 0 C. A level counts with the mean of its
-# temperature and wet bulb: with wet bulbs alone, dry air above 0 C at every level kept 29 % snow where AIFS has 11 %
-# (now 13 %). The scores of the two ends of a step are averaged, not their chances, which overrated a step that turns from
-# snow to rain (38 %, AIFS 21 %, now 26 %).
-# Fitted to AIFS's own share of snow over East Asia (36 cycles, winter 2025-26 and Nov-Dec 2026), not to stations: even
-# model analyses are 2 C off there. Checked on AIFS over North America and Europe and on GFS CPOFP.
-# Levels under the ground, whose extrapolated values are warm, do not count.
-AIGFS_LEVEL_CLEARANCE_PA=1000.
-AIGFS_PROFILE_SNOW_SCORE=(0.,-.93,-.19,-1.59)
-AIGFS_PROFILE_PURE_SNOW_CHANCE=.94
-# Small chances of heavy rain drew thin snow far beyond AIFS's own: 1.8 times its area where a dry cold start turns into
-# rain (30-31 Dec 2026 over Gyeongsang, user), 1.2 times without this part.
-AIGFS_PROFILE_NO_SNOW_CHANCE=.05
+# The same for the learned share of snow (aigfs_snow.py, from policy.AIGFS_LEARNED_CUTOVER).
+AIGFS_LEARNED_PURE_SNOW_SHARE=.92
 
 
 def aigfs_wet_bulb(surface):
@@ -578,25 +566,16 @@ def aigfs_snow_chance(surface,temperature_925_c):
     return 1/(1+np.exp(-np.clip(a+b*aigfs_wet_bulb(surface)+c*temperature_925_c,-30,30)))
 
 
-def aigfs_profile_snow_score(surface,temperature,wet_bulb):
-    """Log odds of snow. ``temperature`` and ``wet_bulb`` map 1000, 925 and 850 hPa to C on the surface's grid."""
-    a,b,cold,warm=AIGFS_PROFILE_SNOW_SCORE
-    ground=aigfs_wet_bulb(surface)
-    warmest=np.max([np.where(surface["surface_pressure"]>level*100+AIGFS_LEVEL_CLEARANCE_PA,
-                             (temperature[level]+wet_bulb[level])/2,-np.inf) for level in AIGFS_PROXY_LEVELS],axis=0)
-    aloft=np.maximum(warmest-np.maximum(ground,0),0)
-    return a+b*ground+cold*np.minimum(wet_bulb[850],0)+warm*aloft
-
-
-def aigfs_level_state(extra,step,latitude,longitude):
-    """({level: C}, {level: wet bulb C}) at 1000, 925 and 850 hPa."""
+def aigfs_snow_profile(extra,step,surface):
+    """What the learned share of snow reads at one end of a step (aigfs_snow.profile)."""
     temperature,wet_bulb={},{}
-    for level in AIGFS_PROXY_LEVELS:
-        kelvin,humidity=(interpolate(extra.get(step,f"{name}_{level}"),latitude,longitude)
+    for level in aigfs_snow.LEVELS:
+        kelvin,humidity=(interpolate(extra.get(step,f"{name}_{level}"),surface["latitude"],surface["longitude"])
                          for name in ("temperature","specific_humidity"))
         temperature[level]=kelvin-273.15
         wet_bulb[level]=aigfs_level_wet_bulb(level,kelvin,humidity)
-    return temperature,wet_bulb
+    return aigfs_snow.profile(surface["temperature_2m"]-273.15,aigfs_wet_bulb(surface),surface["surface_pressure"],
+                              temperature,wet_bulb)
 
 
 def packing_error(*fields):
@@ -640,20 +619,17 @@ def snow_step(extra,end,cadence):
     elif extra.model=="aigfs":
         if pure:
             learned=policy.aigfs_learned(extra.cycle)
-            def chance(step,fields):   # from AIGFS_LEARNED_CUTOVER the log odds
+            def state(step,fields):   # a chance of snow; from AIGFS_LEARNED_CUTOVER the profile the network reads
                 if learned:
-                    return aigfs_profile_snow_score(fields,*aigfs_level_state(extra,step,lat,lon))
+                    return aigfs_snow_profile(extra,step,fields)
                 return aigfs_snow_chance(fields,interpolate(extra.get(step,"temperature_925"),lat,lon)-273.15)
             start=end-cadence
             before=extra.checkpoint(snow_checkpoint_name(extra,f"steps/{start:03}.npz")) if start else None
-            here=chance(end,surface)
-            there=before["snow_chance"] if before is not None else chance(start,near_surface_fields(extra,start))
-            mean=(here+there)/2
-            if learned:
-                mean=1/(1+np.exp(-np.clip(mean,-30,30)))
-            floor=AIGFS_PROFILE_NO_SNOW_CHANCE if learned else 0.
-            snow=rain*np.maximum(mean-floor,0)/(1-floor)
-            frozen=rain*np.minimum(mean*(PURE_SNOW_SHARE/(AIGFS_PROFILE_PURE_SNOW_CHANCE if learned else AIGFS_PURE_SNOW_CHANCE)),1)
+            here=state(end,surface)
+            there=before["snow_chance"] if before is not None else state(start,near_surface_fields(extra,start))
+            share=aigfs_snow.snow_share(rain,there,here) if learned else (here+there)/2
+            snow=rain*share
+            frozen=rain*np.minimum(share*(PURE_SNOW_SHARE/(AIGFS_LEARNED_PURE_SNOW_SHARE if learned else AIGFS_PURE_SNOW_CHANCE)),1)
         else:
             # No native snowfall or precipitation type: interval rain where the KMA surface rule allows snow.
             snow=rain*surface_snow_possible(rain,t-273.15,rh,cap_humidity=cap)
@@ -686,7 +662,8 @@ def snow_step(extra,end,cadence):
     if pure:
         result.update(phase_rain=rain,phase_snow=frozen,phase_error=np.array(phase_error))
         if extra.model=="aigfs":
-            result["snow_chance"]=here
+            # Cycles under way keep this name across a deployment; the learned share stores its profile here.
+            result["snow_chance"]=np.asarray(here,dtype=np.float32) if policy.aigfs_learned(extra.cycle) else here
     if policy.kma_snow_window(extra.cycle):
         # The depth is settled where a display window ends (window_snow_depth), from these.
         result.update(interval_rain=rain,temperature_850_c=t850)
@@ -838,7 +815,7 @@ def winter_fields(extra,base,hour,interval,*,cumulative=True):
                                   "3h thereafter; not native snowfall mass" if policy.gfs_snow_gapfill(extra.cycle) else
                                   "native endpoint GFS CSNOW: hourly through f120, 3h thereafter; not native snowfall mass"
                                   if policy.hourly_gfs_snow(extra.cycle) else "endpoint GFS CSNOW categorical diagnostic, not native snowfall mass") if extra.model=="gfs" else
-                                 "interval tp x chance of snow from the 2 m wet bulb and the 1000, 925 and 850 hPa temperatures and wet bulbs (fitted to AIFS snowfall); 2 m RH from a network trained on models with their own"
+                                 "interval tp x share of snow from a network trained on AIFS and IFS snowfall; 2 m RH from a network trained on models with their own"
                                  if extra.model=="aigfs" and policy.aigfs_learned(extra.cycle) else
                                  (("interval tp x chance of snow from the 2 m wet bulb and 925 hPa temperature (fitted to ASOS)"
                                    if policy.pure_snow(extra.cycle) else "interval tp x KMA surface rule")+"; 2 m RH carried down from 1000/925/850 hPa"
