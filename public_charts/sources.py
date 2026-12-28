@@ -128,11 +128,11 @@ def product_fields(model, cycle=None):
     where it publishes one (GFS PWAT, IFS tcwv, ICON TQV) and otherwise specific humidity on PW_LEVELS.
     The 2 m dewpoint is the model's own except AIGFS, whose operational (NOMADS) files have none: it is
     carried down from 1000/925/850 hPa like the winter charts' humidity (extended_sources).
-    GFS reads none of them here from policy.GFS_SFLUX_PRODUCTS_CUTOVER: they come from the finer sflux
+    GFS reads none of them here from policy.GFS_OWN_GRIDS_CUTOVER: they come from the finer sflux
     file, on their own grid (extended_sources.gfs_product_fields).
     """
     from . import policy
-    if cycle is not None and policy.gfs_sflux_products(model, cycle):
+    if cycle is not None and policy.gfs_own_grids(model, cycle):
         return set()
     result = {"temperature_2m", "wind_u_10m", "wind_v_10m"}
     if model in NATIVE_PW_MODELS:

@@ -1,4 +1,4 @@
-"""GFS anltpw/anlsfc from the native sflux Gaussian grid (policy.GFS_SFLUX_PRODUCTS_CUTOVER)."""
+"""GFS surface fields on the native sflux grid, MSLP and pressure levels on 0.25 deg (policy.gfs_own_grids)."""
 import tempfile
 import unittest
 from unittest import mock
@@ -9,7 +9,7 @@ from public_charts import extended_sources, plotter, policy, producer
 from public_charts.moisture import dewpoint_from_specific_humidity, product_arrays, surface_specific_humidity
 from public_charts.sources import Decoded, NotReady, product_fields
 
-NEW = policy.GFS_SFLUX_PRODUCTS_CUTOVER
+NEW = policy.GFS_OWN_GRIDS_CUTOVER
 OLD = "2026122906"
 FINE = (np.linspace(20., 50., 121), np.linspace(105., 145., 161))
 COARSE = (np.linspace(20., 50., 61), np.linspace(105., 145., 81))
@@ -32,7 +32,7 @@ def sflux(keys):
             for key in keys}
 
 
-class GfsSfluxProductTests(unittest.TestCase):
+class GfsOwnGridTests(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
@@ -46,7 +46,7 @@ class GfsSfluxProductTests(unittest.TestCase):
         fetch.assert_called_once()   # one inventory, then the lead's own files
         return result
 
-    def test_only_gfs_surface_products_change_from_the_cutover(self):
+    def test_only_gfs_mixed_grid_charts_change_from_the_cutover(self):
         self.assertLess(OLD, NEW)
         self.assertIn("precipitable_water", product_fields("gfs", OLD))
         self.assertEqual(product_fields("gfs", NEW), set())
@@ -54,10 +54,43 @@ class GfsSfluxProductTests(unittest.TestCase):
         for product in policy.SURFACE_PRODUCTS:
             for domain in ("asia", "hkor"):
                 self.assertEqual(policy.render_version(NEW, "gfs", product, domain)
-                                 - policy.render_version(OLD, "gfs", product, domain), policy.GFS_SFLUX_PRODUCTS_RENDER_STEP)
+                                 - policy.render_version(OLD, "gfs", product, domain), policy.GFS_OWN_GRIDS_RENDER_STEP)
                 self.assertEqual(policy.render_version(NEW, "icon", product, domain),
                                  policy.render_version(OLD, "icon", product, domain))
-        self.assertEqual(policy.render_version(NEW, "gfs", "gph500", "asia"), policy.render_version(OLD, "gfs", "gph500", "asia"))
+        for product, step in (("acptot", policy.GFS_OWN_GRIDS_RENDER_STEP), ("acrain", policy.GFS_OWN_GRIDS_RENDER_STEP),
+                              ("gph500", 0), ("ept925", 0)):
+            self.assertEqual(policy.render_version(NEW, "gfs", product, "hkor")
+                             - policy.render_version(OLD, "gfs", product, "hkor"), step, product)
+            self.assertEqual(policy.render_version(NEW, "cmc", product, "hkor"), policy.render_version(OLD, "cmc", product, "hkor"))
+
+    def winter(self, cycle, model="gfs"):
+        """prepare_diagnostic's fields for a lead whose snow diagnostics sit on the fine grid."""
+        lat, _ = np.meshgrid(*COARSE, indexing="ij")
+        source = {**base(), "geopotential_925": (780 + 5 * (lat - 38)) * 9.80665, "geopotential_850": (1500 + 5 * (lat - 38)) * 9.80665,
+                  "temperature_925": 273.15 - (lat - 38), "wind_u_925": np.full(lat.shape, 10.), "wind_v_925": np.zeros(lat.shape)}
+        fine = {key: field.values for key, field in sflux(("temperature_2m",)).items()}
+        snow = {"latitude": FINE[0], "longitude": FINE[1], **fine, "wet_bulb_2m": fine["temperature_2m"] - 279.,
+                **{key: np.full(fine["temperature_2m"].shape, 2.) for key in
+                   ("precipitation", "snowfall_water_equivalent", "snowfall_depth_diagnostic")}}
+        thousand = Decoded(np.full(lat.shape, 210 * 9.80665), *COARSE, {})
+        with mock.patch.object(producer, "winter_fields", return_value=(producer.crop(snow, "hkor"), {})), \
+                mock.patch.object(producer.ExtraFields, "get", return_value=thousand):
+            return producer.prepare_diagnostic(model, cycle, 24, self.root, source, None, None, cumulative=False)[0]
+
+    def test_winter_panels_draw_pressure_levels_from_the_coarse_grid_alone(self):
+        # The fine-grid fields here hold no MSLP or 925 hPa field at all, so a panel that still read them would fail.
+        fields = self.winter(NEW)
+        self.assertNotIn("pressure_msl", fields)
+        self.assertLess(len(fields["coarse"]["latitude"]), len(fields["latitude"]))
+        for product in ("acptot", "acptot_snow", "acptot_snowdepth"):
+            with self.subTest(product=product):
+                plotter.render(fields, NEW, 24, product, "hkor", None, model_name="GFS", physical_barb_spacing=True,
+                               precipitation_field="precipitation", profile=plotter.PUBLIC_PROFILE, model_id="gfs",
+                               return_frame=True, panel=True)
+
+    def test_other_models_and_older_cycles_keep_one_grid(self):
+        self.assertNotIn("coarse", self.winter(OLD))
+        self.assertNotIn("coarse", self.winter(NEW, model="cmc"))
 
     def test_dewpoint_inverts_the_humidity_of_the_same_module(self):
         dew, pressure = np.array([233.15, 273.15, 298.15]), np.array([60000., 100000., 101000.])

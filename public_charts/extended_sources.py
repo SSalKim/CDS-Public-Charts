@@ -223,7 +223,7 @@ GFS_PRODUCT_KEYS=("temperature_2m","specific_humidity_2m","surface_pressure","wi
 
 
 def gfs_product_fields(extra,base,hour):
-    """Inputs of GFS's anltpw/anlsfc on the native sflux Gaussian grid (policy.gfs_sflux_products).
+    """Inputs of GFS's anltpw/anlsfc on the native sflux Gaussian grid (policy.gfs_own_grids).
 
     sflux has no 2 m dewpoint: it follows from its specific humidity and surface pressure. MSLP and the
     500 hPa wind exist only at 0.25 deg; they stay on that grid under "coarse", where the renderer draws
@@ -239,6 +239,19 @@ def gfs_product_fields(extra,base,hour):
     result["dewpoint_2m"]=dewpoint_from_specific_humidity(result.pop("specific_humidity_2m"),result["surface_pressure"])
     result["coarse"]={key:base[key] for key in ("latitude","longitude","pressure_msl","terrain_height","wind_u_500","wind_v_500")}
     return result
+
+
+WINTER_COARSE_KEYS=("latitude","longitude","pressure_msl","terrain_height","geopotential_925","geopotential_850",
+                    "temperature_925","wind_u_925","wind_v_925")
+
+
+def gfs_winter_coarse(extra,base,hour):
+    """What the winter panels draw from 0.25 deg pgrb2 only: MSLP, the 925 hPa fields and the thickness.
+    The snow diagnostics need every input on one grid and keep winter_fields's interpolated values."""
+    field=extra.get(hour,"geopotential_1000")
+    if not np.array_equal(field.latitude,base["latitude"]) or not np.array_equal(field.longitude,base["longitude"]):
+        raise ValueError("GFS pressure levels differ in grid")
+    return {**{key:base[key] for key in WINTER_COARSE_KEYS},"geopotential_1000":field.values}
 
 
 def current_snowfall(extra,base,hour,interval):

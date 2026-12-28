@@ -13,7 +13,7 @@ from . import policy
 from .apihub_ecmwf import stage_only
 from .chart_style import KIM_LAYOUT_COLORS, PUBLIC_PROFILE, kim_layout_enabled, winter_composite_size
 from .diagnostics import interpolate
-from .extended_sources import GFS_PRODUCT_KEYS, ExtraFields, gfs_product_fields, winter_fields
+from .extended_sources import GFS_PRODUCT_KEYS, ExtraFields, gfs_product_fields, gfs_winter_coarse, winter_fields
 from .fast_paths import spread_colours
 from .plotter import render
 from .quality import closed_contour_predicate, display_fields
@@ -251,6 +251,8 @@ def prepare_diagnostic(model,cycle,hour,root,base,checkpoint_root,progress,*,cum
                           deadline=started+INPUT_WORK_BUDGET_SECONDS)
     selected=(winter_fields(extra,base,hour,accumulation_hours(model,hour) or 0,cumulative=cumulative)[0]
               if policy.winter(model,cycle) else crop(base,"hkor"))
+    if policy.winter(model,cycle) and policy.gfs_own_grids(model,cycle):
+        selected={**selected,"coarse":crop(gfs_winter_coarse(extra,base,hour),"hkor")}
     if progress:
         metadata=Path(root)/"fields"/cycle/model/f"{hour:03}"/"metadata.json"
         sources=json.loads(metadata.read_text(encoding="utf-8")).get("sources",[]) if metadata.exists() else []
@@ -273,7 +275,7 @@ def prefetch_surface(model, cycle, hour, root, base, checkpoint_root):
         prepare_diagnostic(model, cycle, hour, root, base, checkpoint_root, None, cumulative=False)
     if acrain:
         prepare_diagnostic(model, cycle, hour, root, base, checkpoint_root, None, cumulative=True)
-    if policy.gfs_sflux_products(model, cycle):
+    if policy.gfs_own_grids(model, cycle):
         # Last, like the charts: the winter set above has already read most of them.
         ExtraFields(root, model, cycle, deadline=time.monotonic()+INPUT_WORK_BUDGET_SECONDS).prefetch(
             hour, GFS_PRODUCT_KEYS, sflux=True)
@@ -532,7 +534,7 @@ def produce_charts(model, cycle, hour, root, existing, publish, *, force=False, 
                 emit("acrain1", "hkor", alias_of=("acrain", "hkor"))
         draw_surface_products(model, cycle, base, done, emit, draw,
                               korea=None if korea_grid(model, cycle, root) is None else korea_surface,
-                              fields=sflux_fields if policy.gfs_sflux_products(model, cycle) else None)
+                              fields=sflux_fields if policy.gfs_own_grids(model, cycle) else None)
     except NotReady as error:
         return {"complete": False, "pending": str(error), "pending_reason": getattr(error, "reason", None)}
     return {"complete": expected <= completed,

@@ -191,7 +191,8 @@ def kma_snow_window(cycle):
 def render_version(cycle,model=None,product=None,domain=None):
     base=_layout_render_version(cycle,model,product,domain)
     return (base+(PALETTE_RENDER_STEP if palette_enabled(cycle) else 0)
-            +(GFS_SFLUX_PRODUCTS_RENDER_STEP if product in SURFACE_PRODUCTS and gfs_sflux_products(model,cycle) else 0)
+            +(GFS_OWN_GRIDS_RENDER_STEP if gfs_own_grids(model,cycle) and (product in SURFACE_PRODUCTS or
+              product!="surfce" and winter_composite(cycle,model,product,domain)) else 0)
             +(KMA_STYLE_RENDER_STEP if kma_style(cycle) else 0)
             +(SMOOTHING_RENDER_STEP if model_smoothing(cycle) else 0)
             +(UKMO_BELOW_GROUND_RENDER_STEP if model=="ukmo" and ukmo_below_ground(cycle) else 0)
@@ -439,15 +440,16 @@ def surface_products(cycle):
     return SURFACE_PRODUCTS if cycle >= SURFACE_PRODUCTS_CUTOVER else ()
 
 
-# From this cycle GFS draws them from its native sflux Gaussian grid (~0.117 deg), as its rain and winter
-# charts already do, instead of the 0.25 deg pgrb2 (12-28, user: the finer file wherever both have a field).
-# MSLP and the 500 hPa wind are not in sflux and stay 0.25 deg (extended_sources.gfs_product_fields).
-GFS_SFLUX_PRODUCTS_CUTOVER = "2026122912"
-GFS_SFLUX_PRODUCTS_RENDER_STEP = 6400
+# From this cycle GFS draws every field on the grid it is published on (12-28, user). These two products
+# read the native sflux Gaussian grid (~0.117 deg) instead of the 0.25 deg pgrb2, as rain and the winter
+# charts already do. MSLP and the pressure levels are not in sflux: here and in the winter composites they
+# are drawn on their own 0.25 deg grid, no longer interpolated onto sflux ("coarse" fields of the renderer).
+GFS_OWN_GRIDS_CUTOVER = "2026122912"
+GFS_OWN_GRIDS_RENDER_STEP = 6400
 
 
-def gfs_sflux_products(model, cycle):
-    return model == "gfs" and cycle >= GFS_SFLUX_PRODUCTS_CUTOVER
+def gfs_own_grids(model, cycle):
+    return model == "gfs" and cycle >= GFS_OWN_GRIDS_CUTOVER
 
 
 # Isentropic charts (PV, pressure and wind on potential temperature surfaces; 12-24, user): ECMWF 00/12Z only,
