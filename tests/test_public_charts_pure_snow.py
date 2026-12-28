@@ -11,7 +11,7 @@ from public_charts.extended_sources import ExtraFields, snow_checkpoint_name, wi
 from public_charts.sources import Decoded, ncep_field
 from public_charts.ukmo import PURE_SNOW_DIAGNOSTIC_VERSION, WinterDiagnostics, split_snowfall
 
-NEW, OLD = policy.PURE_SNOW_CUTOVER, "2026122818"
+NEW, OLD = policy.PURE_SNOW_CUTOVER, "2026122806"
 LAT, LON = np.array([35., 36.]), np.array([127., 128.])
 ONES = np.ones((2, 2))
 

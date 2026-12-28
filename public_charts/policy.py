@@ -195,7 +195,7 @@ def kma_snow_window(cycle):
 # and AIGFS snowfall is its rain times a chance of snow (extended_sources.aigfs_snow_chance).
 # User rule: the magenta area of the first panel is always the snowfall area of the second (> 0.25 mm of the
 # same field); the KMA surface rule only decides where the SR depth may be computed.
-PURE_SNOW_CUTOVER = "2026122900"
+PURE_SNOW_CUTOVER = "2026122812"
 PURE_SNOW_RENDER_STEP = 3200
 
 
