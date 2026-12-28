@@ -1633,10 +1633,12 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
                               gid="snow-area-hatch",valid_mask=field_masks.get(snow_key),
                               clip_to=precipitation_region() if shared_rain_boundary else None)
                         if "pure_snow_share" in arrays:
-                            # KMA's green lines (KIM, 2026122800 on): nearly pure snow within the magenta area.
-                            hatch(np.minimum(snow,arrays["pure_snow_share"]*(SNOW_THRESHOLD/PURE_SNOW_SHARE)),SNOW_THRESHOLD,
-                                  max(float(np.max(snow))+1,1),WINTER_HATCH_COLOR,gid="pure-snow-hatch",pattern="---",
-                                  valid_mask=field_masks.get(snow_key),
+                            # KMA's green lines (KIM, 2026122800 on): nearly pure snow within the magenta area. KMA draws the
+                            # same snowfall with the mixed cells missing, so both hatches share one edge where the snow is pure.
+                            pure=(arrays["pure_snow_share"]>=PURE_SNOW_SHARE)|(snow<SNOW_THRESHOLD)
+                            snow_valid=field_masks.get(snow_key)
+                            hatch(snow,SNOW_THRESHOLD,max(float(np.max(snow))+1,1),WINTER_HATCH_COLOR,gid="pure-snow-hatch",
+                                  pattern="---",valid_mask=pure if snow_valid is None else pure&snow_valid,
                                   clip_to=precipitation_region() if shared_rain_boundary else None)
                 elif not public and product=="acptot" and "snow_expected" in arrays:
                     hatch(arrays["snow_expected"],.5,1.5,KMA_SNOW_HATCH,gid="snow-area-hatch")
