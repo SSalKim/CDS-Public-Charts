@@ -455,6 +455,7 @@ class ProductionTests(unittest.TestCase):
             with self.subTest(model=model, cycle=cycle), \
                     patch.object(producer, "collect", return_value=(self.base, {}, {})), \
                     patch.object(producer, "winter_fields", side_effect=AssertionError("Not a winter composite")), \
+                    patch.object(producer, "gfs_product_fields", return_value=self.base), \
                     patch.object(ExtraFields, "total_rain", side_effect=AssertionError("No accumulation at zero")), \
                     patch.object(producer, "render", side_effect=self.picture) as render:
                 result = producer.produce_lead(model, cycle, 0, self.root, set(),

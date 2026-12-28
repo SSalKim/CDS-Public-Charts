@@ -191,6 +191,7 @@ def kma_snow_window(cycle):
 def render_version(cycle,model=None,product=None,domain=None):
     base=_layout_render_version(cycle,model,product,domain)
     return (base+(PALETTE_RENDER_STEP if palette_enabled(cycle) else 0)
+            +(GFS_SFLUX_PRODUCTS_RENDER_STEP if product in SURFACE_PRODUCTS and gfs_sflux_products(model,cycle) else 0)
             +(KMA_STYLE_RENDER_STEP if kma_style(cycle) else 0)
             +(SMOOTHING_RENDER_STEP if model_smoothing(cycle) else 0)
             +(UKMO_BELOW_GROUND_RENDER_STEP if model=="ukmo" and ukmo_below_ground(cycle) else 0)
@@ -436,6 +437,17 @@ SURFACE_PRODUCTS = ("anltpw", "anlsfc")
 
 def surface_products(cycle):
     return SURFACE_PRODUCTS if cycle >= SURFACE_PRODUCTS_CUTOVER else ()
+
+
+# From this cycle GFS draws them from its native sflux Gaussian grid (~0.117 deg), as its rain and winter
+# charts already do, instead of the 0.25 deg pgrb2 (12-28, user: the finer file wherever both have a field).
+# MSLP and the 500 hPa wind are not in sflux and stay 0.25 deg (extended_sources.gfs_product_fields).
+GFS_SFLUX_PRODUCTS_CUTOVER = "2026122912"
+GFS_SFLUX_PRODUCTS_RENDER_STEP = 6400
+
+
+def gfs_sflux_products(model, cycle):
+    return model == "gfs" and cycle >= GFS_SFLUX_PRODUCTS_CUTOVER
 
 
 # Isentropic charts (PV, pressure and wind on potential temperature surfaces; 12-24, user): ECMWF 00/12Z only,

@@ -13,7 +13,7 @@ from . import policy
 from .apihub_ecmwf import stage_only
 from .chart_style import KIM_LAYOUT_COLORS, PUBLIC_PROFILE, kim_layout_enabled, winter_composite_size
 from .diagnostics import interpolate
-from .extended_sources import ExtraFields, winter_fields
+from .extended_sources import GFS_PRODUCT_KEYS, ExtraFields, gfs_product_fields, winter_fields
 from .fast_paths import spread_colours
 from .plotter import render
 from .quality import closed_contour_predicate, display_fields
@@ -39,6 +39,9 @@ def collect_garbage():
 def crop(arrays, domain):
     if domain == "asia":
         return arrays
+    if "coarse" in arrays:   # extended_sources.gfs_product_fields
+        fine = {key: value for key, value in arrays.items() if key != "coarse"}
+        return {**crop(fine, domain), "coarse": crop(arrays["coarse"], domain)}
     latitude, longitude = arrays["latitude"], arrays["longitude"]
     rows = np.flatnonzero((latitude >= 29) & (latitude <= 45))
     cols = np.flatnonzero((longitude >= 115) & (longitude <= 138))
@@ -270,14 +273,21 @@ def prefetch_surface(model, cycle, hour, root, base, checkpoint_root):
         prepare_diagnostic(model, cycle, hour, root, base, checkpoint_root, None, cumulative=False)
     if acrain:
         prepare_diagnostic(model, cycle, hour, root, base, checkpoint_root, None, cumulative=True)
+    if policy.gfs_sflux_products(model, cycle):
+        # Last, like the charts: the winter set above has already read most of them.
+        ExtraFields(root, model, cycle, deadline=time.monotonic()+INPUT_WORK_BUDGET_SECONDS).prefetch(
+            hour, GFS_PRODUCT_KEYS, sflux=True)
 
 
-def draw_surface_products(model, cycle, base, done, emit, draw, korea=None, domains=("asia", "hkor")):
+def draw_surface_products(model, cycle, base, done, emit, draw, korea=None, domains=("asia", "hkor"), fields=None):
     """anltpw and anlsfc on both maps, after every other chart of the lead (policy.surface_products).
-    ``korea``: the Korea map's own fields (korea_fields) when they are not cut from ``base``."""
+    ``korea``: the Korea map's own fields (korea_fields) when they are not cut from ``base``.
+    ``fields()`` gives the inputs instead of ``base`` when they are on a grid of their own."""
     names = policy.surface_products(cycle)
     if all(done(product, domain) for product in names for domain in domains):
         return
+    if fields is not None:
+        base = fields()
     from .moisture import product_arrays
     for domain in domains:
         if all(done(product, domain) for product in names):
@@ -386,6 +396,8 @@ def produce_charts(model, cycle, hour, root, existing, publish, *, force=False, 
         nonlocal drawn_title
         started = time.monotonic()
         arrays = display_fields(arrays, cycle, domain, model_id=model)
+        if "coarse" in arrays:
+            arrays = {**arrays, "coarse": display_fields(arrays["coarse"], cycle, domain, model_id=model)}
         drawn_title = policy.chart_title(model, cycle, arrays["latitude"])
         # GFS snow is always a phase diagnostic; ECMWF/AIFS only when sf was not disseminated.
         diagnostic_snow = model == "gfs" or bool(np.any(arrays.get("snowfall_diagnostic", 0)))
@@ -405,6 +417,10 @@ def produce_charts(model, cycle, hour, root, existing, publish, *, force=False, 
             progress("product_finished", {"product": product, "domain": domain,
                                            "seconds": round(time.monotonic()-started,3)})
         return frame
+
+    def sflux_fields():
+        return gfs_product_fields(ExtraFields(root, model, cycle, deadline=time.monotonic()+INPUT_WORK_BUDGET_SECONDS),
+                                  base, hour)
 
     started = time.monotonic()
     base, metadata, _ = collect(model, cycle, hour, root, include_precipitation=False,
@@ -515,7 +531,8 @@ def produce_charts(model, cycle, hour, root, existing, publish, *, force=False, 
             if policy.supports_acrain(cycle, hour):
                 emit("acrain1", "hkor", alias_of=("acrain", "hkor"))
         draw_surface_products(model, cycle, base, done, emit, draw,
-                              korea=None if korea_grid(model, cycle, root) is None else korea_surface)
+                              korea=None if korea_grid(model, cycle, root) is None else korea_surface,
+                              fields=sflux_fields if policy.gfs_sflux_products(model, cycle) else None)
     except NotReady as error:
         return {"complete": False, "pending": str(error), "pending_reason": getattr(error, "reason", None)}
     return {"complete": expected <= completed,

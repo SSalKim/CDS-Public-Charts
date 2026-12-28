@@ -74,7 +74,7 @@
 | 12-17 | Meteogram KIM 수집기: APIHUB `kimgr` `sub=etc` NetCDF(1/12°), 탐색은 Actions에서 |
 | 12-18 | Meteogram ECMWF 00/12Z를 APIHUB e010 아시아 0.1°로 전환, 모든 모델을 원래 최소 시간 간격으로 수집, KIM은 APIHUB 영역 자르기 API로 1시간 |
 | 12-14 | 자원 절감: R2 manifest 조각은 index의 `uploaded` 기준 하루 1회만 재업로드(Class A 약 -13%). Actions 캐시는 런마다 이전 checkpoint·input 캐시를 지우고, checkpoint는 모델별 최신 3사이클만 보관(약 2 GB → 축소) |
-| 12-14 | 신규 산출물 `anltpw`(가강수량·MSLP·500 hPa 바람), `anlsfc`(지상 T-Td·Td·10 m 바람), KIM 스타일. 2026121418 사이클부터 전 모델, 리드의 마지막에 게시. PW는 GFS·IFS·ICON 원본, AIFS·CMC·UKMO·AIGFS는 q 8층 적분(IFS tcwv 대비 MAE 약 0.7 mm). AIGFS 이슬점은 RH 추정(NOMADS에 2 m DPT 없음, 하한 5%) |
+| 12-14 | 신규 산출물 `anltpw`(가강수량·MSLP·500 hPa 바람), `anlsfc`(지상 T-Td·Td·10 m 바람), KIM 스타일. 2026121418 사이클부터 전 모델, 리드의 마지막에 게시. PW는 GFS·IFS·ICON 원본, AIFS·CMC·UKMO·AIGFS는 q 8층 적분(IFS tcwv 대비 MAE 약 0.7 mm). AIGFS 이슬점은 RH 추정(NOMADS에 2 m DPT 없음, 하한 5%). **GFS는 2026122912 사이클부터 sflux 원본 격자(약 0.117°)**의 2 m 기온·비습·지상기압·10 m 바람·PWAT로 그린다(12-28 사용자: 같은 자료가 있으면 고해상도, `policy.gfs_sflux_products`). 이슬점은 비습과 지상기압으로 계산한다. sflux에 없는 해면기압과 500 hPa 바람은 보간하지 않고 0.25° 격자에서 그린다(`arrays["coarse"]`, 보간하면 기압 중심값이 최대 1 hPa 달라졌다). 리드당 수신 약 +7 MB |
 | 12-18 | Meteogram 2 m 최고·최저기온(ECMWF·GFS·CMC·ICON·UKMO·KIM, 8장), 뷰어 기온 그래프에 구간 막대 |
 | 12-19 | 주간예보가이던스(Meteogram 개편, CDS #59): 요소 체크박스, OBS 관측선, 확대 방식, 보정 체크박스. 수집기에 925·850·700 hPa 기온·바람, 500 hPa 고도(ECMWF·GFS·AIFS·AIGFS) |
 | 12-13 | Meteogram 3단계: 뷰어 `meteogram.html`(CDS #40), SVG 그래프, 지점 묶음·위경도 Range 읽기, `?sample=1` 샘플 모드 |

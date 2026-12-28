@@ -1,4 +1,5 @@
 """Shared KIM-style charts from native public model fields."""
+from contextlib import contextmanager
 from datetime import timedelta
 from collections import OrderedDict
 from functools import lru_cache
@@ -896,6 +897,24 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
             ax.text(120, 70, "70N", transform=plate, fontsize=fs(5.4), color="#555555", ha="center", va="bottom",
                     bbox={"facecolor":"white", "edgecolor":"none", "alpha":.65, "pad":.3}, zorder=7)
 
+        @contextmanager
+        def coarse_fields():
+            """Draw from ``arrays["coarse"]`` on its own grid: the fields (MSLP, 500 hPa wind) a model has
+            only on a coarser grid than its surface fields (extended_sources.gfs_product_fields)."""
+            nonlocal arrays,base_grid,projected,visible,sigma
+            if "coarse" not in arrays:
+                yield
+                return
+            kept=arrays,base_grid,projected,visible,sigma
+            arrays=arrays["coarse"]
+            base_grid=map_grid(arrays["latitude"],arrays["longitude"])
+            projected,visible=base_grid["projected"],base_grid["visible"]
+            sigma=contour_sigma(arrays["latitude"],arrays["longitude"],CONTOUR_SMOOTH_KM[domain],spec["center"][1])
+            try:
+                yield
+            finally:
+                arrays,base_grid,projected,visible,sigma=kept
+
         def contour(value, levels, color="black", width=.55, text_size=7.7, smooth=True, label_levels=None, label_color=None,valid_mask=None,quality_kind=None,sparse_zero=False,zorder=5,label_spacing=None,dense_labels=False):
             values = smooth_valid(value,sigma,valid_mask) if smooth else value
             allowed = visible if valid_mask is None else visible & valid_mask
@@ -1657,7 +1676,8 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
                 obj=contour(dew_lines,levels,KMA_RED,np.where(levels%lines["major"]==0,LINE_THICK,line_thin),
                             smooth=not smoothing,label_levels=levels[levels%lines["label"]==0],label_color=KMA_RED)
                 obj.set_gid("dewpoint-contours")
-                isobars()
+                with coarse_fields():
+                    isobars()
                 centers(dew-273.15,(("W",True,KMA_RED),("C",False,KMA_BLUE)),"temperature",strict=True)
                 barbs("10m",5 if korea else 15)
                 title=f"Surface T-Td(C), Td(C) and Wind(>{5 if korea else 15}kt)"
@@ -1670,9 +1690,11 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
                 shade.set_gid("precipitable-water-shading")
                 obj=contour(drawn,np.array(PW_LINE_LEVELS),KMA_RED,line_thin,smooth=False,label_color=KMA_RED)
                 obj.set_gid("precipitable-water-contours")
-                isobars()
+                with coarse_fields():
+                    isobars()
                 numeric_extrema(water,"precipitable_water",color=PW_EXTREMA_COLOR)
-                barbs(500,5 if korea else 25)
+                with coarse_fields():
+                    barbs(500,5 if korea else 25)
                 title=f"Precipitation Water(mm), MSLP and 500hPa Wind(>{5 if korea else 25}kt)"
         elif product in {"ttd700","anl850","anl925","anlsfc"}:
             level={"ttd700":700,"anl850":850,"anl925":925,"anlsfc":"sfc"}[product]
