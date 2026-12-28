@@ -119,17 +119,20 @@ class SnowRegionTests(unittest.TestCase):
                     if artist.get_gid() in {"snow-area-hatch","shaded-field"}:
                         paths[artist.get_gid()]=[p.deepcopy() for p in artist.get_paths()]
             close(figure)
-        for family,key in (("acptot","snowfall_water_equivalent"),):
-            with self.subTest(family=family):
+        # User rule (12-28): the magenta area of panel 1 is always the snowfall area of panel 2, in every look.
+        arrays["pure_snow_share"]=np.where(y>38,1.,.5)
+        for cycle,family,key in (("2026111800","acptot","snowfall_water_equivalent"),
+                                 (policy.PURE_SNOW_CUTOVER,"acptot","snowfall_water_equivalent")):
+            with self.subTest(cycle=cycle):
                 masks={key:valid}
                 with patch("cartopy.mpl.geoaxes.GeoAxes.add_feature"), \
                      patch.object(plotter,"korean_admin_boundaries",return_value=[]), \
                      patch.object(plotter.plt,"close",side_effect=capture):
-                    plotter.render(arrays,"2026111800",24,family,"hkor",None,
+                    plotter.render(arrays,cycle,24,family,"hkor",None,
                                    accumulation=arrays["precipitation"],precipitation_field="precipitation",
                                    profile=PUBLIC_PROFILE,field_masks=masks,return_frame=True)
                     hatch=paths["snow-area-hatch"][0]
-                    plotter.render(arrays,"2026111800",24,family+"_snow","hkor",None,
+                    plotter.render(arrays,cycle,24,family+"_snow","hkor",None,
                                    accumulation=arrays["precipitation"] if family=="acrain" else None,
                                    precipitation_field="precipitation",profile=PUBLIC_PROFILE,field_masks=masks,return_frame=True)
                     shaded=paths["shaded-field"][0]

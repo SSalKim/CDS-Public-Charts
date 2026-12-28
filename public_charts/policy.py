@@ -192,6 +192,9 @@ def kma_snow_window(cycle):
 # the magenta snow area, as KMA's KIM global charts show since 2026122800. KMA has not described it; against
 # the KIM output files it marks window snowfall of about 95% or more of the window's precipitation.
 # From the same cycle UKMO snowfall is split in every cell (ukmo.split_snowfall), not only below freezing.
+# and AIGFS snowfall is its rain times a chance of snow (extended_sources.aigfs_snow_chance).
+# User rule: the magenta area of the first panel is always the snowfall area of the second (> 0.25 mm of the
+# same field); the KMA surface rule only decides where the SR depth may be computed.
 PURE_SNOW_CUTOVER = "2026122900"
 PURE_SNOW_RENDER_STEP = 3200
 

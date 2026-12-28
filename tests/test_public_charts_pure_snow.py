@@ -114,10 +114,34 @@ class Models(unittest.TestCase):
             total = extended_sources.gfs_frozen_rain(Extra(), 6, 3, LAT, LON)
         np.testing.assert_allclose(total, 1. + 1. + .75)   # cold and dry: KMA rule says snow
 
-    def test_aigfs_wet_bulb_threshold_is_celsius(self):
-        surface = lambda t: {"temperature_2m": ONES * t, "relative_humidity_2m": ONES * 90, "surface_pressure": ONES * 100000}
-        self.assertTrue(extended_sources.cold_wet_bulb(surface(270.)).all())
-        self.assertFalse(extended_sources.cold_wet_bulb(surface(273.)).any())
+    def test_aigfs_chance_of_snow(self):
+        def chance(t, t925):
+            return float(extended_sources.aigfs_snow_chance({"temperature_2m": ONES * t, "relative_humidity_2m": ONES * 90,
+                                                             "surface_pressure": ONES * 100000}, ONES * t925)[0, 0])
+        self.assertGreater(chance(271., -6.), extended_sources.AIGFS_PURE_SNOW_CHANCE)
+        self.assertGreater(chance(275., -5.), .5)    # a mild surface under cold air, as on the islands
+        self.assertLess(chance(275., 0.), .2)
+        self.assertLess(chance(273., 3.), .2)        # a warm layer above a cold surface
+
+    def test_aigfs_snowfall_is_the_rain_times_the_mean_chance_of_both_ends(self):
+        surface = {"latitude": LAT, "longitude": LON, "temperature_2m": 274.5 * ONES, "relative_humidity_2m": 95 * ONES,
+                   "surface_pressure": 100000 * ONES}   # the KMA rule says rain here
+        class Extra:
+            model, cycle, provider = "aigfs", NEW, None
+            def prefetch(self, *_, **__): pass
+            def checkpoint(self, name): return None
+            def get(self, step, key, **_):
+                value = {"temperature_850": 262., "temperature_925": 263. if step == 90 else 268.}[key]
+                return Decoded(ONES * value, LAT, LON, {})
+        rain = lambda provider, cycle, end, duration: (ONES * 4., Decoded(ONES, LAT, LON, {}), [])
+        with patch.object(extended_sources, "collect_rainfall", rain), \
+                patch.object(extended_sources, "near_surface_fields", lambda extra, step: dict(surface)):
+            step = extended_sources.snow_step(Extra(), 90, 6)
+        ends = [extended_sources.aigfs_snow_chance(surface, ONES * (value - 273.15)) for value in (263., 268.)]
+        np.testing.assert_allclose(step["snowfall_water_equivalent"], 4 * (ends[0] + ends[1]) / 2, rtol=1e-5)
+        np.testing.assert_allclose(step["snow_chance"], ends[0], rtol=1e-5)
+        np.testing.assert_array_equal(step["snow_expected"], 1.)      # the magenta area follows the snowfall
+        np.testing.assert_array_equal(step["snowfall_depth_diagnostic"], 0.)   # the depth keeps the KMA rule
 
 
 if __name__ == "__main__":
