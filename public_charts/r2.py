@@ -52,9 +52,9 @@ EXTRA_FIELDS = ("kma_confirmed_at", "kma_reference_hour", "r2", "pack")
 MODELS = "|".join(map(re.escape, policy.RETENTION))
 RUN_PATTERN = re.compile(rf"({MODELS})/\d{{10}}\Z")
 # charts/{model}/{cycle}/{prefix}_{domain}_{product}_s{HHH}_{cycle}_{digest}.webp, immutable. The prefix is the
-# model, or the grid of an ECMWF chart (policy.image_prefix). {domain}_{product} of the isentropic charts is
+# model, the grid of an ECMWF chart, or ukum for UKMO (policy.image_prefix). {domain}_{product} of the isentropic charts is
 # korea_isen_{theta}K (policy.image_subject); their rows keep the domain hkor and the product isen{theta}.
-IMAGE_NAME = re.compile(rf"({MODELS}|{'|'.join(policy.ECMWF_IMAGE_PREFIXES)})_(?:(asia|hkor)_([a-z0-9]+)|korea_isen_\d{{3}}K)"
+IMAGE_NAME = re.compile(rf"({MODELS}|{'|'.join(policy.IMAGE_PREFIX_MODELS)})_(?:(asia|hkor)_([a-z0-9]+)|korea_isen_\d{{3}}K)"
                         r"_s(\d{3})_(\d{10})_([a-f0-9]{16})\.webp\Z")
 KEY_PATTERN = r2_keys.PATTERN   # object names are declared in r2_keys.py
 IMAGE_MODES = ("off", "dual", "only")
@@ -548,7 +548,7 @@ def split_manifest(manifest):
         if stored is not None:
             name = IMAGE_NAME.fullmatch(str(stored))
             # Aliases reuse another product's image, but always within the same model and cycle.
-            if not name or name.group(5) != row["cycle"] or row["model"] not in policy.ECMWF_IMAGE_PREFIXES.get(name.group(1), (name.group(1),)):
+            if not name or name.group(5) != row["cycle"] or row["model"] not in policy.IMAGE_PREFIX_MODELS.get(name.group(1), (name.group(1),)):
                 raise ValueError("Manifest row has an invalid R2 image name")
         packed_at = pack_address(pack)[0] if pack is not None else None
         if is_r2_row(row) and (stored is None or row["file_id"] != r2_file_id(stored)

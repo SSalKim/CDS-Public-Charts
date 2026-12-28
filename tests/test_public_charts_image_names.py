@@ -1,4 +1,6 @@
-"""File names of the charts from policy.IMAGE_PREFIX_CUTOVER: ecmw1 (0.1 deg), ecmw2 (0.25 deg), wn3."""
+"""File names of the charts from policy.IMAGE_PREFIX_CUTOVER: ecmw1 (0.1 deg), ecmw2 (0.25 deg), wn3.
+
+UKMO charts are ukum from policy.UKUM_PREFIX_CUTOVER."""
 import hashlib
 from pathlib import Path
 import tempfile
@@ -85,6 +87,25 @@ class EcmwfNameTests(unittest.TestCase):
                 producer.produce_lead("ecmwf", MAIN, 252, folder, set(), publish, with_surface=False)
             self.assertEqual(set(stored), {"asia", "hkor"})
             self.assertEqual(marked, coarse)
+
+
+class UkmoNameTests(unittest.TestCase):
+    BEFORE, FROM = "2026122806", "2026122812"
+
+    def test_ukmo_charts_are_named_ukum_from_the_cutover(self):
+        for cycle, prefix in ((self.BEFORE, "ukmo"), (self.FROM, "ukum"), ("2026122818", "ukum")):
+            for domain in ("asia", "hkor"):
+                self.assertEqual(name("ukmo", cycle, domain), f"{prefix}_{domain}_gph500_s024_{cycle}_{SHA[:16]}.webp")
+
+    def test_the_folder_and_the_manifest_row_stay_ukmo(self):
+        manifest = EcmwfNameTests().manifest
+        for cycle in (self.BEFORE, self.FROM):
+            stored = name("ukmo", cycle, "hkor")
+            self.assertEqual(r2.image_key("ukmo", cycle, stored), f"charts/ukmo/{cycle}/{stored}")
+            rows = r2.split_manifest(manifest("ukmo", cycle, stored))[1][f"ukmo/{cycle}"]["charts"]
+            self.assertEqual(rows[0][4], {"r2": stored})
+        with self.assertRaises(ValueError):
+            r2.split_manifest(manifest("gfs", self.FROM, name("ukmo", self.FROM, "hkor")))
 
 
 class WeatherNextNameTests(unittest.TestCase):

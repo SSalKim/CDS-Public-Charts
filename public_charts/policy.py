@@ -87,12 +87,17 @@ def chart_title(model, cycle, latitude):
 # ecmw2 is 0.25 deg (Korea and Asia), and WeatherNext 3 charts are named like every other model's, with wn3
 # (12-24, user). Folders, manifest rows and earlier cycles keep the model names; readers accept both.
 IMAGE_PREFIX_CUTOVER = "2026122406"
-ECMWF_IMAGE_PREFIXES = {"ecmw1": ("ecmwf", ECMWF_FINE), "ecmw2": ("ecmwf",)}
+# From this cycle the UKMO charts drawn here are named ukum, as in KMA's own file names (12-28, user).
+UKUM_PREFIX_CUTOVER = "2026122812"
+# Prefixes that are not a model name, and the models whose charts carry them.
+IMAGE_PREFIX_MODELS = {"ecmw1": ("ecmwf", ECMWF_FINE), "ecmw2": ("ecmwf",), "ukum": ("ukmo",)}
 
 
 def image_prefix(model, cycle, domain, *, coarse=False):
     """The first part of a chart's file name. ``coarse``: a Korea map that is 0.1 deg in its cycle (00/12Z) was
     drawn from the 0.25 deg fields after all."""
+    if model == "ukmo":
+        return "ukum" if cycle >= UKUM_PREFIX_CUTOVER else model
     if model not in {"ecmwf", ECMWF_FINE} or cycle < IMAGE_PREFIX_CUTOVER:
         return model
     fine = domain == "hkor" and not coarse and (model == ECMWF_FINE or parse_cycle(cycle).hour in (0, 12))
