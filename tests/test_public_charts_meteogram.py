@@ -410,6 +410,23 @@ class CollectorTest(unittest.TestCase):
                                   emit=self.events.append, **kwargs)
         return job.run(["gfs"]), job, sources
 
+    def test_a_missed_cycle_is_collected_alone_and_older_than_the_lookback(self):
+        self.run_once(9)
+        before = collector.load_json(self.storage, collector.INDEX_KEY)["models"]["gfs"]["cycles"]
+        index, _, sources = self.run_once(360, only_cycle="2026121000")
+        cycles = index["models"]["gfs"]["cycles"]
+        self.assertEqual(set(cycles) - set(before), {"2026121000"})
+        self.assertTrue(cycles["2026121000"]["complete"])
+        self.assertEqual((len(sources), {name: cycles[name] for name in before}), (1, before))
+
+    def test_only_a_run_that_exists_and_is_kept_can_be_named(self):
+        import public_charts_meteogram as command
+        command.check_missed_cycle("2026121200", ["gfs", "cmc"], 14, self.now)
+        for cycle, models in (("2026121206", ["cmc"]), ("2026121203", ["gfs"]), ("2026121312", ["gfs"]), ("2026112900", ["gfs"]),
+                              ("20261212", ["gfs"]), ("20261212 0", ["gfs"]), ("latest", ["gfs"])):
+            with self.assertRaises(SystemExit, msg=cycle):
+                command.check_missed_cycle(cycle, models, 14, self.now)
+
     def test_incremental_runs_replace_revisions_and_finish_the_cycle(self):
         index, job, sources = self.run_once(9)
         entry = index["models"]["gfs"]["cycles"]["2026121300"]

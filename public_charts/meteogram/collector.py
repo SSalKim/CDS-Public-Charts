@@ -159,8 +159,10 @@ def stations_rev(stations):
 class Collector:
     def __init__(self, storage, *, source_factory, now=None, deadline=None, workers=WORKERS, keep_days=KEEP_DAYS,
                  tie_m=TIE_TOLERANCE_M, emit=None, clock=time.monotonic, slice_seconds=SLICE_SECONDS,
-                 poll_seconds=None, sleep=time.sleep):
+                 poll_seconds=None, sleep=time.sleep, only_cycle=None):
+        """``only_cycle``: work on this cycle alone, however old (one that was missed while its source was down)."""
         self.storage, self.source_factory = storage, source_factory
+        self.only_cycle = only_cycle
         # A fixed ``now`` (tests) stays fixed; otherwise every pass reads the clock again.
         self.fixed_now = now
         self.now = now or datetime.now(timezone.utc)
@@ -263,6 +265,8 @@ class Collector:
         """Tiers: every model's newest cycle first, then each model's next newest. A tier is worked
         (slice after slice) until done before the next one, so the newest cycles fill fastest while a
         backlog in one model cannot use up the time budget of the others."""
+        if self.only_cycle:
+            return [[(model, self.only_cycle) for model in models]]
         lists = [[(model, cycle) for cycle in candidate_cycles(model, self.now)] for model in models]
         return [[pair for pair in rank if pair is not None] for rank in zip_longest(*lists)]
 
