@@ -81,6 +81,7 @@ def compose(frames, vertical, cycle=None):
     if any(frame.size != (width, height) for frame in frames):
         raise ValueError("Winter panel sizes differ")
     result = Image.new("RGB", (width, height * len(frames)) if vertical else (width * len(frames), height), "white")
+    result.info["panels"] = len(frames)
     for index, frame in enumerate(frames):
         x, y = (0, index * height) if vertical else (index * width, 0)
         result.paste(frame, (x, y))
@@ -97,6 +98,7 @@ PALETTE_COLORS = 256
 PALETTE_FIXED = 128  # colours kept exactly: reserved ones first, then the most frequent
 # Never more reserved colours than this, so anti-aliased edges keep at least 64 entries.
 PALETTE_RESERVED_MAX = 192
+PANEL_COMMON_COLORS = 24  # palette entries for the hatch lines and other thin lines of the winter panels
 LEGEND_SOFT_COLORS = 32  # palette entries for the soft edges of the colour bars and their numbers
 _RGB_KEY = np.array([65536, 256, 1], dtype=np.int64)
 
@@ -185,7 +187,15 @@ def legend_keys(boxes, reserved_keys):
     return np.union1d(unique[exact], np.rint(soft).astype(np.int64) @ _RGB_KEY)
 
 
-def palette_quantize(frame, reserved_keys=None, legends=()):
+def common_colours(colours, counts, size):
+    """Mean colour of the ``size`` fullest 8-level cells of the colour cube: a thin line's pixels differ by a few levels."""
+    cells, inverse = np.unique((colours + 4) // 8 @ _RGB_KEY, return_inverse=True)
+    weight = np.bincount(inverse, counts)
+    means = np.stack([np.bincount(inverse, counts*channel) for channel in colours.T], 1)/weight[:, None]
+    return np.rint(means[np.argsort(-weight, kind="stable")[:size]]).astype(np.int64)
+
+
+def palette_quantize(frame, reserved_keys=None, legends=(), common=0):
     """Reduce a chart to 256 colours without changing any designed colour.
 
     Kept exactly, in this order: every chart_style colour present in the frame and every
@@ -203,6 +213,9 @@ def palette_quantize(frame, reserved_keys=None, legends=()):
 
     ``legends`` (left, top, right, bottom) are the colour bars: they take their colours from ``legend_keys``
     only, so they do not change with the map (12-29: their edges changed by up to 66/255 between lead times).
+
+    ``common`` entries go to the most used groups of leftover colours. Without them the hatch lines of the winter
+    panels fell to whatever entry was nearest, up to 40/255 away, sometimes two different ones in one hatch (12-29).
     """
     pixels = np.asarray(frame.convert("RGB"))
     keys = pixels.reshape(-1, 3).astype(np.int64) @ _RGB_KEY
@@ -224,6 +237,8 @@ def palette_quantize(frame, reserved_keys=None, legends=()):
     rest = _rgb(unique[leftover])
     # Weight leftover colours by area, capped so a large near-fill cannot take every slot.
     # Pillow's MAXCOVERAGE palette of those colours, computed without building and mapping the image.
+    if common and len(rest):
+        fixed = np.vstack([fixed, common_colours(rest, counts[leftover], min(common, PALETTE_COLORS - len(fixed)))])
     extra = spread_colours(rest, np.minimum(counts[leftover], 64), PALETTE_COLORS - len(fixed))
     palette = np.vstack([fixed, extra])
     colours = _rgb(unique)
@@ -244,7 +259,8 @@ def encode(frame, path, *, palette=False, cycle=None):
     temporary = path.with_suffix(".tmp")
     if palette:
         steady = cycle is not None and cycle >= STEADY_LEGEND_CUTOVER
-        frame = palette_quantize(frame, style_keys(cycle), frame.info.get("legends", ()) if steady else ())
+        frame = palette_quantize(frame, style_keys(cycle), frame.info.get("legends", ()) if steady else (),
+                                 PANEL_COMMON_COLORS if steady and frame.info.get("panels") else 0)
     frame.save(temporary, format="WEBP", lossless=True, quality=80, method=4)
     with Image.open(temporary) as saved:
         saved.load()
