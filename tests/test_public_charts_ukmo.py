@@ -164,6 +164,24 @@ class UkmoDiagnosticsTests(unittest.TestCase):
                 reader.download(39,"snowfall_rate",())
             self.assertEqual(error.exception.reason,"ukmo_source_transient")
 
+    def test_a_slow_request_is_asked_again_in_place_and_no_more_than_the_limit(self):
+        from public_charts import ukmo
+        from public_charts.extended_sources import DiagnosticDeferred
+        from public_charts.sources import NotReady
+        slow,busy,missing=requests.ReadTimeout("source delay"),self.source_response(503),self.source_response(404)
+        cases=(([slow,missing],NotReady,2,None),([busy,slow,missing],NotReady,3,None),([missing],NotReady,1,None),
+               ([slow]*9,SourceDeferred,ukmo.REQUEST_ATTEMPTS,None),([slow]*9,DiagnosticDeferred,1,1))
+        for answers,expected,calls,deadline in cases:
+            with self.subTest(calls=calls,expected=expected.__name__),tempfile.TemporaryDirectory() as root:
+                reader=NativeReader(root,"2026111800",deadline=deadline,whole_file=True)
+                clock=iter([0,0]+[2]*20)   # past the deadline when the second try would start
+                with patch("requests.Session.request",side_effect=answers) as asked,patch("public_charts.ukmo.time.sleep"), \
+                     patch("public_charts.ukmo.time.monotonic",side_effect=lambda:next(clock)), \
+                     self.assertRaises(expected) as error:
+                    reader.download(39,"snowfall_rate",())
+                self.assertEqual(asked.call_count,calls)
+                self.assertIs(type(error.exception),expected)
+
     def source_response(self,status):
         response=requests.Response()
         response.status_code,response._content,response.url=status,b"",source_url("2026111800",39,"snowfall_rate")

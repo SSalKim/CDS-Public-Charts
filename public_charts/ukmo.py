@@ -30,6 +30,10 @@ RAIN_SPLIT_DIAGNOSTIC_VERSION="ukmo-winter-v5-rain-split"
 # policy.kma_snow_window: SR depth settled at the ends of the display windows.
 KMA_WINDOW_DIAGNOSTIC_VERSION="ukmo-winter-v6-kma-window"
 FREEZING_K=273.15
+# One slow answer among the hundreds of range requests of a lead is asked again in place; until 12-28 it sent the
+# whole lead back to the queue (4-8 min, five or so leads a cycle).
+REQUEST_ATTEMPTS=3
+TRANSIENT_STATUS=(429,500,502,503,504)
 
 
 def snowfall_amount(rate_mm,precipitation,large_scale_rain,interval_max_temperature):
@@ -180,22 +184,27 @@ class NativeReader:
         transport={}
         class Session(requests.Session):
             def request(self,*args,**kwargs):
-                reader.check()
-                remaining=max(.1,reader.deadline-time.monotonic()) if reader.deadline is not None else 15
-                kwargs["timeout"]=(min(3,remaining),min(15,remaining))
-                try:
-                    response=super().request(*args,**kwargs)
-                except (requests.ConnectionError,requests.Timeout) as error:
-                    print(json.dumps({"event":"ukmo_source_retry","model":"ukmo","cycle":reader.cycle,
-                                      "hour":hour,"parameter":token,"error":type(error).__name__}),flush=True)
-                    raise SourceDeferred("ukmo_source_transient") from None
+                for attempt in range(1,REQUEST_ATTEMPTS+1):
+                    reader.check()
+                    remaining=max(.1,reader.deadline-time.monotonic()) if reader.deadline is not None else 15
+                    kwargs["timeout"]=(min(3,remaining),min(15,remaining))
+                    try:
+                        response=super().request(*args,**kwargs)
+                        if response.status_code not in TRANSIENT_STATUS:
+                            break
+                        reason=f"http_{response.status_code}"
+                        response.close()
+                    except (requests.ConnectionError,requests.Timeout) as error:
+                        reason=type(error).__name__
+                    print(json.dumps({"event":"ukmo_source_retry","model":"ukmo","cycle":reader.cycle,"hour":hour,
+                                      "parameter":token,"error":reason,"attempt":attempt}),flush=True)
+                    if attempt==REQUEST_ATTEMPTS:
+                        raise SourceDeferred("ukmo_source_transient")
+                    time.sleep(attempt)
                 reader.requests+=1
                 if response.status_code in (404,410):
                     response.close()
                     raise NotReady("UKMO field has not arrived")
-                if response.status_code in (429,500,502,503,504):
-                    response.close()
-                    raise SourceDeferred("ukmo_source_transient")
                 response.raise_for_status()
                 reader.bytes+=len(response.content)
                 if response.headers.get("Last-Modified"):
