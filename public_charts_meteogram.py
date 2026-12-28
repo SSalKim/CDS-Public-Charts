@@ -18,7 +18,7 @@ Without --dry-run objects go to the R2 bucket named by PUBLIC_CHARTS_R2_* (the c
 with it they are written under --out so the workflow can upload them as an artifact.
 """
 import argparse
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import os
