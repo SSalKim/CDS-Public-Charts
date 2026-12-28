@@ -39,7 +39,7 @@ from pyproj import CRS
 from scipy.ndimage import maximum_filter, minimum_filter, label, find_objects, binary_erosion
 
 from .diagnostics import PURE_SNOW_SHARE
-from .chart_style import (map_spec, heading_style, source_note_alpha, STYLE_VERSION, CENTER_MARKER_SIZE, CENTER_MARKER_WIDTH, UPPER_CENTER_COLORS, BARB_LENGTH,
+from .chart_style import (legend_box, map_spec, heading_style, source_note_alpha, STYLE_VERSION, CENTER_MARKER_SIZE, CENTER_MARKER_WIDTH, UPPER_CENTER_COLORS, BARB_LENGTH,
                          ISOTACH_LEVELS, ISOTACH_COLORS, THETA_LEVELS, THETA_COLORS, barb_stride,
                          center_parameters, numeric_extrema_parameters, BARB_WIDTH, BARB_SIZES, contour_steps, surface_steps, upper_level,
                          kma_center_rule, kma_numeric_rule,
@@ -2045,6 +2045,7 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
         frame=Image.fromarray(np.asarray(figure.canvas.buffer_rgba())).convert("RGB")
         if layout:
             frame=frame.resize(canvas,Image.Resampling.LANCZOS)
+            frame.info["legends"]=[legend_box(layout)]
         elif public:
             frame=frame.resize(LEGACY_IMAGE_SIZES[domain],Image.Resampling.LANCZOS)
             if domain in LEGACY_IMAGE_TRIM:
