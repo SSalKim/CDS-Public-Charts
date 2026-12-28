@@ -90,6 +90,17 @@ LEGACY_MAP_AXES = {"hkor": (.004, .052, .926, .896)}
 LEGACY_WINTER_COMPOSITE_SIZES = {False: (1750, 660), True: (600, 2000)}
 
 
+# From this cycle the colour bar and its numbers get palette colours of their own (12-29, user): as on KMA's charts
+# they are then the same picture in every lead time. Before, each chart chose colours for their soft edges.
+STEADY_LEGEND_CUTOVER = "2026122812"
+
+
+def legend_box(layout, scale=1):
+    """The pixels of the colour bar and its numbers on a finished chart: (left, top, right, bottom)."""
+    left, top, _, bottom = layout["bar"]
+    return (int(left)-2)*scale, (int(top)-1)*scale, layout["canvas"][0]*scale, (int(bottom)+3)*scale
+
+
 def kim_layout(domain, product, panel=False, look=False):
     layout = KIM_LAYOUT["panel"] if panel else {**KIM_LAYOUT[domain], **KIM_PRODUCT_LAYOUT.get((domain, product), {})}
     return {**layout, "bar": KIM_LOOK_BARS[layout["bar"]]} if look else layout

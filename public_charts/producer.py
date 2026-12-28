@@ -11,7 +11,7 @@ from PIL import Image
 
 from . import policy
 from .apihub_ecmwf import stage_only
-from .chart_style import KIM_LAYOUT_COLORS, PUBLIC_PROFILE, kim_layout_enabled, kim_look_enabled, winter_composite_size
+from .chart_style import KIM_LAYOUT_COLORS, PUBLIC_PROFILE, STEADY_LEGEND_CUTOVER, kim_layout_enabled, kim_look_enabled, winter_composite_size
 from .diagnostics import interpolate
 from .extended_sources import GFS_PRODUCT_KEYS, ExtraFields, gfs_product_fields, gfs_winter_coarse, winter_fields
 from .fast_paths import spread_colours
@@ -82,7 +82,10 @@ def compose(frames, vertical, cycle=None):
         raise ValueError("Winter panel sizes differ")
     result = Image.new("RGB", (width, height * len(frames)) if vertical else (width * len(frames), height), "white")
     for index, frame in enumerate(frames):
-        result.paste(frame, (0, index * height) if vertical else (index * width, 0))
+        x, y = (0, index * height) if vertical else (index * width, 0)
+        result.paste(frame, (x, y))
+        result.info.setdefault("legends", []).extend(
+            (left + x, top + y, right + x, bottom + y) for left, top, right, bottom in frame.info.get("legends", ()))
     # From the KIM layout cutover panels are drawn on KMA's 584x666 panel canvas, so three side by side
     # are KMA's 1752x666; earlier cycles keep their old resized composite.
     if cycle is not None and not kim_layout_enabled(cycle) and len(frames) == 3:
@@ -94,6 +97,7 @@ PALETTE_COLORS = 256
 PALETTE_FIXED = 128  # colours kept exactly: reserved ones first, then the most frequent
 # Never more reserved colours than this, so anti-aliased edges keep at least 64 entries.
 PALETTE_RESERVED_MAX = 192
+LEGEND_SOFT_COLORS = 32  # palette entries for the soft edges of the colour bars and their numbers
 _RGB_KEY = np.array([65536, 256, 1], dtype=np.int64)
 
 
@@ -147,7 +151,41 @@ def _solid_keys(keys):
     return np.unique(centre[solid])
 
 
-def palette_quantize(frame, reserved_keys=None):
+def _nearest(colours, palette):
+    """Index of the palette colour nearest to each colour; the first one wins ties."""
+    colours, palette = colours.astype(np.float32), palette.astype(np.float32)
+    nearest = np.empty(len(colours), dtype=np.int64)
+    palette_norm = (palette ** 2).sum(1)
+    twice = 2 * palette.T
+    for start in range(0, len(colours), 4096):
+        # The squared distance without the colour's own norm, negated. Exact for 8-bit values in float32.
+        closeness = colours[start:start + 4096] @ twice
+        closeness -= palette_norm
+        nearest[start:start + 4096] = closeness.argmax(1)
+    return nearest
+
+
+def legend_keys(boxes, reserved_keys):
+    """The colours of the colour bars, from their pixels alone: ``boxes`` holds the RGB keys of each box.
+
+    The bars are drawn alike in every lead time, so these are too. Designed and solid colours stay exact; the soft
+    edges (~700-1500 colours) become LEGEND_SOFT_COLORS weighted means."""
+    unique, counts = np.unique(np.concatenate([box.ravel() for box in boxes]), return_counts=True)
+    exact = np.isin(unique, np.union1d(reserved_keys, np.concatenate([_solid_keys(box) for box in boxes])))
+    fixed, colours = _rgb(unique[exact]), _rgb(unique)
+    if exact.all():
+        return unique
+    soft = spread_colours(_rgb(unique[~exact]), np.minimum(counts[~exact], 64), LEGEND_SOFT_COLORS).astype(float)
+    for _ in range(12):
+        owner = _nearest(colours, np.vstack([fixed, np.rint(soft)])) - len(fixed)
+        for index in range(len(soft)):
+            mine = owner == index
+            if mine.any():
+                soft[index] = (colours[mine] * counts[mine, None]).sum(0) / counts[mine].sum()
+    return np.union1d(unique[exact], np.rint(soft).astype(np.int64) @ _RGB_KEY)
+
+
+def palette_quantize(frame, reserved_keys=None, legends=()):
     """Reduce a chart to 256 colours without changing any designed colour.
 
     Kept exactly, in this order: every chart_style colour present in the frame and every
@@ -162,36 +200,40 @@ def palette_quantize(frame, reserved_keys=None):
     fell to an approximation that differed by up to 50/255 from chart to chart, so the
     legend no longer matched KMA's. Reserving them leaves file sizes unchanged (-3% to
     +0.4% on GFS 2026120212 +96 h acrain, acptot, ept850).
+
+    ``legends`` (left, top, right, bottom) are the colour bars: they take their colours from ``legend_keys``
+    only, so they do not change with the map (12-29: their edges changed by up to 66/255 between lead times).
     """
     pixels = np.asarray(frame.convert("RGB"))
     keys = pixels.reshape(-1, 3).astype(np.int64) @ _RGB_KEY
     unique, inverse, counts = np.unique(keys, return_inverse=True, return_counts=True)
     if len(unique) <= PALETTE_COLORS:
         return frame.convert("RGB")
-    reserved = np.isin(unique, np.union1d(STYLE_KEYS if reserved_keys is None else reserved_keys, _solid_keys(keys.reshape(pixels.shape[:2]))))
+    reserved_keys = STYLE_KEYS if reserved_keys is None else reserved_keys
+    grid = keys.reshape(pixels.shape[:2])
+    boxes = [grid[top:bottom, left:right] for left, top, right, bottom in legends]
+    legend = legend_keys(boxes, reserved_keys) if boxes else np.empty(0, dtype=np.int64)
+    reserved = np.isin(unique, np.union1d(reserved_keys, _solid_keys(grid)))
     # Most frequent reserved colours first, should a frame ever have more than the cap.
     order = np.argsort(-counts, kind="stable")
-    first = order[reserved[order]][:PALETTE_RESERVED_MAX]
+    first = order[reserved[order]][:max(0, PALETTE_RESERVED_MAX - len(legend))]
     others = order[~np.isin(order, first)]
     kept = np.concatenate([first, others[:max(0, PALETTE_FIXED - len(first))]])
     leftover = others[max(0, PALETTE_FIXED - len(first)):]
-    fixed = _rgb(unique[kept])
+    fixed = _rgb(np.union1d(unique[kept], legend) if boxes else unique[kept])
     rest = _rgb(unique[leftover])
     # Weight leftover colours by area, capped so a large near-fill cannot take every slot.
     # Pillow's MAXCOVERAGE palette of those colours, computed without building and mapping the image.
-    extra = spread_colours(rest, np.minimum(counts[leftover], 64), PALETTE_COLORS - len(kept))
-    palette = np.vstack([fixed, extra]).astype(np.float32)
-    colours = _rgb(unique).astype(np.float32)
-    nearest = np.empty(len(unique), dtype=np.int64)
-    palette_norm = (palette ** 2).sum(1)
-    twice = 2 * palette.T
-    for start in range(0, len(unique), 4096):
-        # The squared distance without the colour's own norm, negated. Exact for 8-bit values in
-        # float32; the first (fixed) entry wins ties.
-        closeness = colours[start:start + 4096] @ twice
-        closeness -= palette_norm
-        nearest[start:start + 4096] = closeness.argmax(1)
-    mapped = palette.astype(np.uint8)[nearest][inverse].reshape(pixels.shape)
+    extra = spread_colours(rest, np.minimum(counts[leftover], 64), PALETTE_COLORS - len(fixed))
+    palette = np.vstack([fixed, extra])
+    colours = _rgb(unique)
+    mapped = palette.astype(np.uint8)[_nearest(colours, palette)][inverse].reshape(pixels.shape)
+    if boxes:
+        steady = _rgb(legend)
+        own = steady.astype(np.uint8)[_nearest(colours, steady)]
+        inverse = inverse.reshape(pixels.shape[:2])
+        for left, top, right, bottom in legends:
+            mapped[top:bottom, left:right] = own[inverse[top:bottom, left:right]]
     return Image.fromarray(mapped)
 
 
@@ -201,7 +243,8 @@ def encode(frame, path, *, palette=False, cycle=None):
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_suffix(".tmp")
     if palette:
-        frame = palette_quantize(frame, style_keys(cycle))
+        steady = cycle is not None and cycle >= STEADY_LEGEND_CUTOVER
+        frame = palette_quantize(frame, style_keys(cycle), frame.info.get("legends", ()) if steady else ())
     frame.save(temporary, format="WEBP", lossless=True, quality=80, method=4)
     with Image.open(temporary) as saved:
         saved.load()

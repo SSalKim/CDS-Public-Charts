@@ -7,8 +7,9 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFilter
 
 from public_charts import policy
-from public_charts.chart_style import PUBLIC_RAIN_COLORS, PUBLIC_SNOW_COLORS, THETA_COLORS
-from public_charts.producer import PALETTE_RESERVED_MAX, STYLE_KEYS, encode, palette_quantize
+from public_charts.chart_style import (PUBLIC_RAIN_COLORS, PUBLIC_SNOW_COLORS, STEADY_LEGEND_CUTOVER, THETA_COLORS,
+                                       kim_layout, legend_box)
+from public_charts.producer import PALETTE_RESERVED_MAX, STYLE_KEYS, compose, encode, palette_quantize
 
 KEY = np.array([65536, 256, 1])
 
@@ -40,6 +41,69 @@ def webp_size(image):
     buffer = io.BytesIO()
     image.save(buffer, format="WEBP", lossless=True, quality=80, method=4)
     return buffer.tell()
+
+
+class SteadyLegendTests(unittest.TestCase):
+    """The colour bar is the same picture in every lead time, as on KMA's charts (user, 12-29)."""
+    BOX = (560, 20, 600, 380)
+
+    def charts(self):
+        """Different maps beside one colour bar with soft edges and numbers."""
+        bar = Image.new("RGB", (80, 720), "white")
+        draw = ImageDraw.Draw(bar)
+        for index, colour in enumerate(PUBLIC_RAIN_COLORS):
+            draw.rectangle((5, 700 - 34 * (index + 1), 25, 700 - 34 * index), fill=colour, outline="#7e7e7e")
+            draw.text((34, 690 - 34 * index), str(5 * index), fill="black")
+        bar = bar.resize((40, 360), Image.Resampling.LANCZOS)
+        for seed in (3, 7, 11):
+            chart = chart_like(seed=seed)
+            chart.paste(bar, self.BOX[:2])
+            yield chart
+
+    def bars(self, legends):
+        return [np.asarray(palette_quantize(chart, legends=legends).crop(self.BOX)).astype(int) for chart in self.charts()]
+
+    def test_the_colour_bar_does_not_depend_on_the_map(self):
+        first, *others = self.bars([self.BOX])
+        for other in others:
+            np.testing.assert_array_equal(first, other)
+        before, *others = self.bars(())
+        self.assertTrue(any((before != other).any() for other in others), "the fixture must show the old fault")
+
+    def test_designed_colours_stay_exact_and_the_map_keeps_its_quality(self):
+        for chart in self.charts():
+            source = np.asarray(chart).astype(int)
+            plain, steady = (np.asarray(palette_quantize(chart, legends=legends)).astype(int) for legends in ((), [self.BOX]))
+            self.assertLessEqual(len(colour_counts(Image.fromarray(steady.astype(np.uint8)))[0]), 256)
+            left, top, right, bottom = self.BOX
+            bar = source[top:bottom, left:right]
+            exact = np.isin(bar @ KEY, STYLE_KEYS)
+            self.assertGreater(exact.sum(), 1000)
+            np.testing.assert_array_equal(steady[top:bottom, left:right][exact], bar[exact])
+            error = [np.abs(result - source).max(2)[:, :left].mean() for result in (plain, steady)]
+            self.assertLess(error[1], error[0] * 1.2 + .1)
+
+    def test_whole_cycles_only_and_every_panel_of_a_composite(self):
+        layout = kim_layout("hkor", "acptot", True, True)
+        box = legend_box(layout)
+        self.assertLess(layout["frame"][2], box[0])
+        self.assertEqual(box[2], layout["canvas"][0])
+        panels = [chart_like(*layout["canvas"], seed=seed) for seed in (1, 2, 3)]
+        for panel in panels:
+            panel.info["legends"] = [box]
+        width, height = layout["canvas"]
+        self.assertEqual([item[0] for item in compose(panels, False, STEADY_LEGEND_CUTOVER).info["legends"]],
+                         [box[0] + width * index for index in range(3)])
+        self.assertEqual([item[1] for item in compose(panels, True, STEADY_LEGEND_CUTOVER).info["legends"]],
+                         [box[1] + height * index for index in range(3)])
+        with tempfile.TemporaryDirectory() as folder:
+            pictures = []
+            for cycle in ("2026122806", STEADY_LEGEND_CUTOVER):
+                encode(panels[0], Path(folder) / "x.webp", palette=True, cycle=cycle)
+                with Image.open(Path(folder) / "x.webp") as image:
+                    pictures.append(np.asarray(image.convert("RGB")))
+        np.testing.assert_array_equal(pictures[0], np.asarray(palette_quantize(panels[0])))
+        np.testing.assert_array_equal(pictures[1], np.asarray(palette_quantize(panels[0], legends=[box])))
 
 
 class PaletteQuantizeTests(unittest.TestCase):

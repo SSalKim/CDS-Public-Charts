@@ -317,7 +317,9 @@ def draw_chart(field, theta, cycle, hour, model_name, source_note, *, scale=1):
     image = Image.fromarray(np.asarray(figure.canvas.buffer_rgba())).convert("RGB")
     plt.close(figure)
     size = canvas[0]*scale, canvas[1]*scale
-    return image if image.size == size else image.resize(size, Image.Resampling.LANCZOS)
+    image = image if image.size == size else image.resize(size, Image.Resampling.LANCZOS)
+    image.info["legends"] = [S.legend_box(layout, scale)]
+    return image
 
 
 def samples(files, cycle, leads, thetas, folder, emit):
