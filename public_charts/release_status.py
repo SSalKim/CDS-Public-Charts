@@ -4,8 +4,8 @@ The viewer's timetable cannot read KMA response headers from the browser, so a b
 thread reads the Last-Modified time of each recent run's first and last lead image and keeps
 ``status/releases.json`` on R2 current. Runs already known to be complete are not asked again.
 While a run is being published, ``latest`` holds the furthest lead out so far, found by a binary
-search over leads every model publishes (12-hourly, 6-hourly for KIM LDAPS); KMA publishes leads
-in order, so a few image requests per run and check are enough. ``latest_at`` is when that lead
+search over the leads KMA draws (``_leads``; until 12-29 only every 12 h, so the timetable stood at
++60 h while +69 h was out); KMA publishes leads in order, so a few image requests per run and check are enough. ``latest_at`` is when that lead
 appeared (its Last-Modified), so the viewer can tell a slow run that is still advancing from a
 stalled one.
 
@@ -53,18 +53,27 @@ LOOKBACK_HOURS = 36
 # KMA's earliest chart arrives about 3 h after the cycle time.
 MIN_AGE_HOURS = 2
 PROBE_WORKERS = 2
-# model: (KMA folder, file name, {cycle hour: (first lead, last lead)}, progress step). The leads
-# are the ones the viewer shows from KMA: UKUM 156/168 h and ECMWF 252-360 h come from R2 instead.
-# The progress step divides every lead KMA publishes for that chart, so each probed lead exists.
+
+
+def _leads(last, step=None):
+    """Leads KMA draws up to ``last`` (read from dmdw 12-29): every ``step`` h, or for the global models
+    3-hourly to 84 h, 90 h, then 12-hourly. Only leads that exist may be listed: the search stops at a gap."""
+    if step:
+        return tuple(range(0, last + 1, step))
+    return tuple(hour for hour in range(0, last + 1, 3) if hour <= 84 or hour == 90 or hour % 12 == 0)
+
+
+# model: (KMA folder, file name, {cycle hour: (first lead, last lead)}, leads asked for the progress). The
+# leads are the ones the viewer shows from KMA: UKUM 156/168 h and ECMWF 252-360 h come from R2 instead.
 STREAMS = {
     "kim_gdps": ("KIMG", "kim_gdps_erly_asia_gph500_ft06_pa4_s{hour:03}_{cycle}.png",
-                 {0: (0, 288), 6: (0, 84), 12: (0, 288), 18: (0, 84)}, 12),
+                 {0: (0, 288), 6: (0, 84), 12: (0, 288), 18: (0, 84)}, _leads(288)),
     "kim_rdps": ("KIMR1", "kim_rdps_erly_asia_gph500_s{hour:03}_{cycle}.png",
-                 {0: (0, 120), 6: (0, 72), 12: (0, 120), 18: (0, 72)}, 12),
+                 {0: (0, 120), 6: (0, 72), 12: (0, 120), 18: (0, 72)}, _leads(120, 3)),
     "kim_ldps": ("KIML", "kim_ldps_erly_hkor_gph500_s{hour:03}_{cycle}.png",
-                 {0: (0, 48), 6: (0, 48), 12: (0, 48), 18: (0, 48)}, 6),
-    "ukmo": ("GDPS", "ukum_erly_asia_gph500_s{hour:03}_{cycle}.png", {0: (0, 144), 12: (0, 144)}, 12),
-    "ecmwf": ("ECMW", "ecmw_lc40_asia_gph500_s{hour:03}_{cycle}.gif", {0: (0, 240), 12: (0, 240)}, 12),
+                 {0: (0, 48), 6: (0, 48), 12: (0, 48), 18: (0, 48)}, _leads(48, 1)),
+    "ukmo": ("GDPS", "ukum_erly_asia_gph500_s{hour:03}_{cycle}.png", {0: (0, 144), 12: (0, 144)}, _leads(144)),
+    "ecmwf": ("ECMW", "ecmw_lc40_asia_gph500_s{hour:03}_{cycle}.gif", {0: (0, 240), 12: (0, 240)}, _leads(240)),
 }
 
 
@@ -309,8 +318,7 @@ class ReleaseStatus:
         ``probe`` answers None both for a missing lead and for one that did not answer, so a lead
         that did not answer only ends this search early: the next check asks again from ``known``."""
         probe = probe or self.probe
-        step = STREAMS[model][3]
-        rungs = sorted({known} | {hour for hour in range(first, last, step) if hour > known})
+        rungs = sorted({known} | {hour for hour in STREAMS[model][3] if known < hour < last})
         low, high, found_at = 0, len(rungs) - 1, known_at
         while low < high:
             middle = (low + high + 1) // 2
