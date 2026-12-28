@@ -1,5 +1,4 @@
 """Lightweight rendering contract, shared with the image cache."""
-import numpy as np
 
 STYLE_VERSION = 17
 PUBLIC_PROFILE = "cds-public-v6"
@@ -195,6 +194,7 @@ LABEL_MIN_AREA = 1200
 
 def roomy(line, scale=1.):
     """Whether a contour line (screen points, ``scale`` of them to a canvas pixel) has room for a number."""
+    import numpy as np  # here only: policy imports this module before the run has installed numpy
     points = np.asarray(line, float)/scale
     if len(points) < 3:
         return False

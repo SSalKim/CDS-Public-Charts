@@ -12,7 +12,7 @@ import requests
 
 from . import policy
 from .dates import parse_cycle
-from .diagnostics import snow_ratio,wet_bulb_psychrometric
+from .diagnostics import pure_snow_share,snow_ratio,wet_bulb_psychrometric
 from .chart_style import SNOW_THRESHOLD
 from .extended_sources import ExtraFields,DiagnosticDeferred
 from .sources import NotReady,SourceDeferred,atomic_json
@@ -29,6 +29,8 @@ BELOW_GROUND_DIAGNOSTIC_VERSION="ukmo-winter-v4-below-ground"
 RAIN_SPLIT_DIAGNOSTIC_VERSION="ukmo-winter-v5-rain-split"
 # policy.kma_snow_window: SR depth settled at the ends of the display windows.
 KMA_WINDOW_DIAGNOSTIC_VERSION="ukmo-winter-v6-kma-window"
+# From policy.PURE_SNOW_CUTOVER the snowfall is split in every cell (split_snowfall).
+PURE_SNOW_DIAGNOSTIC_VERSION="ukmo-winter-v7-split"
 FREEZING_K=273.15
 # One slow answer among the hundreds of range requests of a lead is asked again in place; until 12-28 it sent the
 # whole lead back to the queue (4-8 min, five or so leads a cycle).
@@ -47,6 +49,22 @@ def snowfall_amount(rate_mm,precipitation,large_scale_rain,interval_max_temperat
     frozen=interval_max_temperature<=FREEZING_K
     split=np.clip(precipitation-large_scale_rain,0,None)
     return bounded_swe(np.where(frozen,split,rate_mm),precipitation)
+
+
+def split_snowfall(precipitation,large_scale_rain,convective_snow,large_scale_snow,convective_rain,temperature_k):
+    """Snowfall (mm) for one native interval at any temperature, never above total precipitation.
+
+    Precipitation, large-scale rain and convective snow are accumulations or interval means. What is left
+    is large-scale snow plus convective rain, published only as instant rates, so it is shared out in the
+    proportion of those two rates (where both are zero, all snow up to 1 C). snowfall_amount used the
+    large-scale snow rate alone in cells above freezing at any time of the interval: on 2026122800 +72..78 h
+    it gave 0.65-0.77 of the model's own snowpack growth on land at 0-1 C; this split gives 1.06-1.27.
+    """
+    rest=np.clip(precipitation-large_scale_rain-convective_snow,0,None)
+    large_scale_snow,convective_rain=np.clip(large_scale_snow,0,None),np.clip(convective_rain,0,None)
+    rates=large_scale_snow+convective_rain
+    share=np.where(rates>1e-3,large_scale_snow/np.maximum(rates,1e-3),temperature_k<=FREEZING_K+1)
+    return bounded_swe(convective_snow+rest*share,precipitation)
 
 
 def source_open_error(error):
@@ -464,7 +482,9 @@ class WinterDiagnostics(ExtraFields):
         self.rain_split=policy.ukmo_snow_rain_split(cycle)
         from .sources import snow_window_ends
         self.windows=set(snow_window_ends("ukmo",hour)) if policy.kma_snow_window(cycle) else None
-        self.version=(KMA_WINDOW_DIAGNOSTIC_VERSION if self.windows is not None else
+        self.split=policy.pure_snow(cycle)
+        self.version=(PURE_SNOW_DIAGNOSTIC_VERSION if self.split else
+                      KMA_WINDOW_DIAGNOSTIC_VERSION if self.windows is not None else
                       RAIN_SPLIT_DIAGNOSTIC_VERSION if self.rain_split else
                       BELOW_GROUND_DIAGNOSTIC_VERSION if self.below_ground else DIAGNOSTIC_VERSION)
 
@@ -484,7 +504,13 @@ class WinterDiagnostics(ExtraFields):
                                               duration=duration)*1000,"precipitation")
             s=((before+now)/2+conv)*duration*3600000
             rain+=q
-            if self.rain_split:
+            if self.split:
+                large_scale=source.value(hour,f"rainfall_accumulation-PT{duration:02}H","m",duration=duration)*1000
+                rates=[source.value(at,"rainfall_rate_from_convection","m s-1") for at in (hour-duration,hour)]
+                scale=duration*3600000
+                snow+=split_snowfall(q,large_scale,conv*scale,(before+now)/2*scale,(rates[0]+rates[1])/2*scale,
+                                     source.value(hour,"temperature_at_screen_level","K"))
+            elif self.rain_split:
                 large_scale=source.value(hour,f"rainfall_accumulation-PT{duration:02}H","m",duration=duration)*1000
                 tmax=source.value(hour,f"temperature_at_screen_level_max-PT{duration:02}H","K",duration=duration)
                 snow+=snowfall_amount(s,q,large_scale,tmax)
@@ -561,6 +587,8 @@ class WinterDiagnostics(ExtraFields):
                 "snowfall_water_equivalent":window["swe"],"snowfall_depth_diagnostic":window["depth"],
                 "total_snowfall_water_equivalent":total["swe"],"total_snowfall_depth_diagnostic":total["depth"],
                 "wet_bulb_2m":wet}
+        if self.split:
+            arrays["pure_snow_share"]=pure_snow_share(window["swe"],window["rain"])
         # Steps and totals saved before the cap reached their cycle still carry the humidity mask.
         # Their depth was already computed at no more than 100%, so the mask is simply dropped.
         capped=np.isinf(self.rh_limit)

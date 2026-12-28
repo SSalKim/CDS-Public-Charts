@@ -37,6 +37,7 @@ from metpy.units import units
 from pyproj import CRS
 from scipy.ndimage import maximum_filter, minimum_filter, label, find_objects, binary_erosion
 
+from .diagnostics import PURE_SNOW_SHARE
 from .chart_style import (map_spec, heading_style, source_note_alpha, STYLE_VERSION, CENTER_MARKER_SIZE, CENTER_MARKER_WIDTH, UPPER_CENTER_COLORS, BARB_LENGTH,
                          ISOTACH_LEVELS, ISOTACH_COLORS, THETA_LEVELS, THETA_COLORS, barb_stride,
                          center_parameters, numeric_extrema_parameters, BARB_WIDTH, BARB_SIZES, contour_steps, surface_steps, upper_level,
@@ -1610,6 +1611,12 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
                         hatch(snow,SNOW_THRESHOLD,max(float(np.max(snow))+1,1),KMA_SNOW_HATCH,
                               gid="snow-area-hatch",valid_mask=field_masks.get(snow_key),
                               clip_to=precipitation_region() if shared_rain_boundary else None)
+                        if "pure_snow_share" in arrays:
+                            # KMA's green lines (KIM, 2026122800 on): nearly pure snow within the magenta area.
+                            hatch(np.minimum(snow,arrays["pure_snow_share"]*(SNOW_THRESHOLD/PURE_SNOW_SHARE)),SNOW_THRESHOLD,
+                                  max(float(np.max(snow))+1,1),WINTER_HATCH_COLOR,gid="pure-snow-hatch",pattern="---",
+                                  valid_mask=field_masks.get(snow_key),
+                                  clip_to=precipitation_region() if shared_rain_boundary else None)
                 elif not public and product=="acptot" and "snow_expected" in arrays:
                     hatch(arrays["snow_expected"],.5,1.5,KMA_SNOW_HATCH,gid="snow-area-hatch")
             elif product=="acptot_snow":

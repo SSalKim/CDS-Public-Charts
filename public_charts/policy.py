@@ -188,6 +188,21 @@ def kma_snow_window(cycle):
     return cycle>=KMA_SNOW_WINDOW_CUTOVER and (KMA_SNOW_WINDOW_END is None or cycle<KMA_SNOW_WINDOW_END)
 
 
+# Green horizontal hatch on the winter acptot charts from this cycle (12-28, user): nearly pure snow inside
+# the magenta snow area, as KMA's KIM global charts show since 2026122800. KMA has not described it; against
+# the KIM output files it marks window snowfall of about 95% or more of the window's precipitation.
+# From the same cycle UKMO snowfall is split in every cell (ukmo.split_snowfall), not only below freezing.
+# and AIGFS snowfall is its rain times a chance of snow (extended_sources.aigfs_snow_chance).
+# User rule: the magenta area of the first panel is always the snowfall area of the second (> 0.25 mm of the
+# same field); the KMA surface rule only decides where the SR depth may be computed.
+PURE_SNOW_CUTOVER = "2026122812"
+PURE_SNOW_RENDER_STEP = 3200
+
+
+def pure_snow(cycle):
+    return cycle>=PURE_SNOW_CUTOVER
+
+
 def render_version(cycle,model=None,product=None,domain=None):
     base=_layout_render_version(cycle,model,product,domain)
     return (base+(PALETTE_RENDER_STEP if palette_enabled(cycle) else 0)
@@ -195,6 +210,8 @@ def render_version(cycle,model=None,product=None,domain=None):
             +(SMOOTHING_RENDER_STEP if model_smoothing(cycle) else 0)
             +(UKMO_BELOW_GROUND_RENDER_STEP if model=="ukmo" and ukmo_below_ground(cycle) else 0)
             +(KMA_SNOW_WINDOW_RENDER_STEP if kma_snow_window(cycle) and product!="surfce"
+              and winter_composite(cycle,model,product,domain) else 0)
+            +(PURE_SNOW_RENDER_STEP if pure_snow(cycle) and product!="surfce"
               and winter_composite(cycle,model,product,domain) else 0))
 
 
