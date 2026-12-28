@@ -1,4 +1,5 @@
 """Shared KIM-style charts from native public model fields."""
+from contextlib import contextmanager
 from datetime import timedelta
 from collections import OrderedDict
 from contextlib import nullcontext
@@ -951,6 +952,24 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
             ax.text(120, 70, "70N", transform=plate, fontsize=fs(5.4), color="#555555", ha="center", va="bottom",
                     bbox={"facecolor":"white", "edgecolor":"none", "alpha":.65, "pad":.3}, zorder=7)
 
+        @contextmanager
+        def coarse_fields():
+            """Draw from ``arrays["coarse"]`` on its own grid: the fields (MSLP, pressure levels) a model has
+            only on a coarser grid than its surface fields (policy.gfs_own_grids)."""
+            nonlocal arrays,base_grid,projected,visible,sigma
+            if "coarse" not in arrays:
+                yield
+                return
+            kept=arrays,base_grid,projected,visible,sigma
+            arrays=arrays["coarse"]
+            base_grid=map_grid(arrays["latitude"],arrays["longitude"])
+            projected,visible=base_grid["projected"],base_grid["visible"]
+            sigma=contour_sigma(arrays["latitude"],arrays["longitude"],CONTOUR_SMOOTH_KM[domain],spec["center"][1])
+            try:
+                yield
+            finally:
+                arrays,base_grid,projected,visible,sigma=kept
+
         def contour(value, levels, color="black", width=.55, text_size=7.7, smooth=True, label_levels=None, label_color=None,valid_mask=None,quality_kind=None,sparse_zero=False,zorder=5,label_spacing=None,dense_labels=False):
             if look and np.ndim(width):
                 weights=KIM_LOOK_CONTOURS[domain]
@@ -1581,16 +1600,18 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
                 rain_valid=precipitation_region().contains_points(projected[:,:,:2].reshape(-1,2)).reshape(visible.shape)
                 numeric_valid=rain_valid if numeric_valid is None else numeric_valid&rain_valid
             if product in {"surfce","acptot","acptot_snowdepth"} or (public and product in {"acrain","acrain_snow","acrain_snowdepth"}):
-                pressure = arrays["pressure_msl"] / 100
                 steps = surface_steps(domain,profile)
                 levels = np.arange(880, 1083, steps["minor"])
-                obj = contour(pressure, levels, KMA_BLACK, width=np.where((levels-steps.get("anchor",0)) % steps["major"] == 0, LINE_THICK, line_thin if korea else ISOBAR_THIN_ASIA*thin_scale),
-                              label_levels=levels[levels % steps["label"] == 0],valid_mask=field_masks.get("pressure_msl"),quality_kind="pressure",
-                              dense_labels=style3 and layout is not None)
+                with coarse_fields():
+                    pressure = arrays["pressure_msl"] / 100
+                    obj = contour(pressure, levels, KMA_BLACK, width=np.where((levels-steps.get("anchor",0)) % steps["major"] == 0, LINE_THICK, line_thin if korea else ISOBAR_THIN_ASIA*thin_scale),
+                                  label_levels=levels[levels % steps["label"] == 0],valid_mask=field_masks.get("pressure_msl"),quality_kind="pressure",
+                                  dense_labels=style3 and layout is not None)
                 obj.set_gid("pressure-contours")
                 if not pressure_only:
                     numeric_extrema(np.maximum(precip, 0), "precipitation", threshold,grid=rain_grid,valid_mask=numeric_valid)
-                pressure_centers()
+                with coarse_fields():
+                    pressure_centers()
                 title = "MSLP(hPa)" if pressure_only else f"MSLP(hPa) and Accum. Precip(mm)[{hour-precipitation_hours:03}-{hour:03}]"
                 if product=="acrain":
                     title=f"MSLP(hPa) and Total Accum. Precip(mm)[000-{hour:03}]"
@@ -1622,16 +1643,18 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
             elif product=="acptot_snow":
                 numeric_extrema(np.maximum(precip, 0), "precipitation", threshold, grid=rain_grid,valid_mask=numeric_valid)
                 heights=np.arange(0,4501,30)
-                obj=contour(arrays["geopotential_925"]/9.80665,heights,KMA_BLACK,np.where((heights-810)%60==0,LINE_THICK,line_thin),quality_kind=925)
-                obj.set_gid("snow-height-contours")
                 temperatures=np.arange(-60,4,3)
-                obj=contour(arrays["temperature_925"]-273.15,temperatures,KMA_RED,np.where(temperatures%6==0,LINE_THICK,line_thin),dense_labels=style3 and layout is not None)
-                obj.set_gid("snow-temperature-contours")
+                with coarse_fields():
+                    obj=contour(arrays["geopotential_925"]/9.80665,heights,KMA_BLACK,np.where((heights-810)%60==0,LINE_THICK,line_thin),quality_kind=925)
+                    obj.set_gid("snow-height-contours")
+                    obj=contour(arrays["temperature_925"]-273.15,temperatures,KMA_RED,np.where(temperatures%6==0,LINE_THICK,line_thin),dense_labels=style3 and layout is not None)
+                    obj.set_gid("snow-temperature-contours")
                 obj=contour(arrays["wet_bulb_2m"],[1.2],KMA_WET_BULB,WET_BULB_WIDTH[kma_refine],label_levels=[],valid_mask=field_masks.get("wet_bulb_2m"))
                 obj.set_gid("wet-bulb-contour")
-                thickness=(arrays["geopotential_850"]-arrays["geopotential_1000"])/9.80665
-                hatch(thickness,1281,1297,WINTER_HATCH_COLOR,gid="thickness-hatch")
-                obj=contour(thickness,[1281,1297],WINTER_HATCH_COLOR,.4,smooth=False,text_size=7,label_levels=[])
+                with coarse_fields():
+                    thickness=(arrays["geopotential_850"]-arrays["geopotential_1000"])/9.80665
+                    hatch(thickness,1281,1297,WINTER_HATCH_COLOR,gid="thickness-hatch")
+                    obj=contour(thickness,[1281,1297],WINTER_HATCH_COLOR,.4,smooth=False,text_size=7,label_levels=[])
                 obj.set_gid("snow-thickness-boundaries")
                 label_points=[]
                 for level,segments in zip(obj.levels,obj.allsegs):
@@ -1684,14 +1707,15 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
                         # Over the pale hatch a white halo vanished; a dark green rim keeps the label readable.
                         halo=THICKNESS_LABEL_HALO if kma_refine else "white"
                         text.set_path_effects([effects.withStroke(linewidth=1. if kma_refine else 1.5,foreground=halo)])
-                barbs(925,5)
-                if style3:
-                    # 925 hPa H/L and W/C found as on the ept925 Korea chart, in KMA's winter-panel colours.
-                    colors925=WINTER_925_CENTER_COLORS
-                    centers(arrays["geopotential_925"]/9.80665,(("H",True,colors925["H"]),("L",False,colors925["L"])),
-                            "height",field_masks.get(925),level=925)
-                    centers(arrays["temperature_925"]-273.15,(("W",True,colors925["W"]),("C",False,colors925["C"])),
-                            "temperature",field_masks.get(925))
+                with coarse_fields():
+                    barbs(925,5)
+                    if style3:
+                        # 925 hPa H/L and W/C found as on the ept925 Korea chart, in KMA's winter-panel colours.
+                        colors925=WINTER_925_CENTER_COLORS
+                        centers(arrays["geopotential_925"]/9.80665,(("H",True,colors925["H"]),("L",False,colors925["L"])),
+                                "height",field_masks.get(925),level=925)
+                        centers(arrays["temperature_925"]-273.15,(("W",True,colors925["W"]),("C",False,colors925["C"])),
+                                "temperature",field_masks.get(925))
                 title=f"925hPa CHT, 1000-850 Thick.(m), sfc_Tw(1.2C) and Accum.Snow(kg/m2)[{hour-precipitation_hours:03}-{hour:03}]"
             else:
                 title = f"Total Accumulated Precip(mm)[000-{hour:03}]"
@@ -1811,7 +1835,8 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
                 obj=contour(dew_lines,levels,KMA_RED,np.where(levels%lines["major"]==0,LINE_THICK,line_thin),
                             smooth=not smoothing,label_levels=levels[levels%lines["label"]==0],label_color=KMA_RED)
                 obj.set_gid("dewpoint-contours")
-                isobars()
+                with coarse_fields():
+                    isobars()
                 centers(dew-273.15,(("W",True,KMA_RED),("C",False,KMA_BLUE)),"temperature",strict=True)
                 barbs("10m",5 if korea else 15)
                 title=f"Surface T-Td(C), Td(C) and Wind(>{5 if korea else 15}kt)"
@@ -1824,9 +1849,11 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
                 shade.set_gid("precipitable-water-shading")
                 obj=contour(drawn,np.array(PW_LINE_LEVELS),KMA_RED,line_thin,smooth=False,label_color=KMA_RED)
                 obj.set_gid("precipitable-water-contours")
-                isobars()
+                with coarse_fields():
+                    isobars()
                 numeric_extrema(water,"precipitable_water",color=PW_EXTREMA_COLOR)
-                barbs(500,5 if korea else 25)
+                with coarse_fields():
+                    barbs(500,5 if korea else 25)
                 title=f"Precipitation Water(mm), MSLP and 500hPa Wind(>{5 if korea else 25}kt)"
         elif product in {"ttd700","anl850","anl925","anlsfc"}:
             level={"ttd700":700,"anl850":850,"anl925":925,"anlsfc":"sfc"}[product]

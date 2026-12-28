@@ -48,6 +48,13 @@ def surface_specific_humidity(dewpoint, surface_pressure):
     return .622 * vapour / (pressure - .378 * vapour)
 
 
+def dewpoint_from_specific_humidity(humidity, surface_pressure):
+    """2 m dewpoint (K), the inverse of ``surface_specific_humidity``."""
+    q = np.maximum(np.asarray(humidity, dtype=np.float64), 1e-8)
+    gamma = np.log(q * np.asarray(surface_pressure, dtype=np.float64) / (.622 + .378 * q) / 611.2)
+    return (243.5 * gamma / (17.67 - gamma) + 273.15).astype(np.float32)
+
+
 def below_ground_water(dewpoint, surface_pressure):
     """mm of a column from the surface down to PW_REFERENCE_PRESSURE at the 2 m specific humidity."""
     pressure = np.asarray(surface_pressure, dtype=np.float64)

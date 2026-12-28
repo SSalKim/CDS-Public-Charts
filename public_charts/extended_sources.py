@@ -219,38 +219,39 @@ def regional(field):
     return Decoded(field.values[np.ix_(rows,cols)],field.latitude[rows],field.longitude[cols],field.metadata)
 
 
-def surface_moisture_fields(extra,base,hour):
-    """Own-model near-surface humidity; retain GFS's native Gaussian sampling."""
-    if extra.model=="aigfs":
-        raise NotReady("AIGFS publishes no near-surface humidity; no 1000hPa proxy is used")
-    sflux=extra.model=="gfs"
-    temperature=extra.get(hour,"temperature_2m",sflux=sflux)
-    lat,lon=temperature.latitude,temperature.longitude
-    def values(key):
-        field=extra.get(hour,key,sflux=sflux)
-        if not np.array_equal(field.latitude,lat) or not np.array_equal(field.longitude,lon):
-            raise ValueError(f"Near-surface {key} differs from the native temperature grid")
-        return field.values
-    if sflux:
-        q=values("specific_humidity_2m")
-        pressure=values("surface_pressure")
-        dew=mpcalc.dewpoint_from_specific_humidity(pressure*units.Pa,np.maximum(q,1e-9)*units("kg/kg")).to("K").m
-    elif extra.model in ECMWF_OPEN:
-        dew=values("dewpoint_2m")
-    else:
-        rh=values("relative_humidity_2m")
-        dew=mpcalc.dewpoint_from_relative_humidity(temperature.values*units.K,np.clip(rh,.01,100)/100).to("K").m
-    result={"latitude":lat,"longitude":lon,"temperature_2m":temperature.values,
-            "dewpoint_2m":np.minimum(dew,temperature.values).astype(np.float32),
-            "wind_u_10m":values("wind_u_10m"),"wind_v_10m":values("wind_v_10m")}
-    # Only buffered outer source rows may fall beyond the coarser model grid.
-    rows=np.flatnonzero((lat>=base["latitude"].min())&(lat<=base["latitude"].max()))
-    cols=np.flatnonzero((lon>=base["longitude"].min())&(lon<=base["longitude"].max()))
-    result={key:value[rows] if key=="latitude" else value[cols] if key=="longitude"
-            else value[np.ix_(rows,cols)] for key,value in result.items()}
-    for key in ("pressure_msl","terrain_height"):
-        result[key]=interpolate(Decoded(base[key],base["latitude"],base["longitude"],{}),result["latitude"],result["longitude"])
+GFS_PRODUCT_KEYS=("temperature_2m","specific_humidity_2m","surface_pressure","wind_u_10m","wind_v_10m","precipitable_water")
+
+
+def gfs_product_fields(extra,base,hour):
+    """Inputs of GFS's anltpw/anlsfc on the native sflux Gaussian grid (policy.gfs_own_grids).
+
+    sflux has no 2 m dewpoint: it follows from its specific humidity and surface pressure. MSLP and the
+    500 hPa wind exist only at 0.25 deg; they stay on that grid under "coarse", where the renderer draws
+    them. Interpolated onto the Gaussian grid, MSLP centres moved and lost up to 1 hPa.
+    """
+    from .moisture import dewpoint_from_specific_humidity
+    extra.prefetch(hour,GFS_PRODUCT_KEYS,sflux=True)
+    fields={key:extra.get(hour,key,sflux=True) for key in GFS_PRODUCT_KEYS}
+    lat,lon=fields["temperature_2m"].latitude,fields["temperature_2m"].longitude
+    if any(not np.array_equal(field.latitude,lat) or not np.array_equal(field.longitude,lon) for field in fields.values()):
+        raise ValueError("GFS sflux surface fields differ in grid")
+    result={"latitude":lat,"longitude":lon,**{key:field.values for key,field in fields.items()}}
+    result["dewpoint_2m"]=dewpoint_from_specific_humidity(result.pop("specific_humidity_2m"),result["surface_pressure"])
+    result["coarse"]={key:base[key] for key in ("latitude","longitude","pressure_msl","terrain_height","wind_u_500","wind_v_500")}
     return result
+
+
+WINTER_COARSE_KEYS=("latitude","longitude","pressure_msl","terrain_height","geopotential_925","geopotential_850",
+                    "temperature_925","wind_u_925","wind_v_925")
+
+
+def gfs_winter_coarse(extra,base,hour):
+    """What the winter panels draw from 0.25 deg pgrb2 only: MSLP, the 925 hPa fields and the thickness.
+    The snow diagnostics need every input on one grid and keep winter_fields's interpolated values."""
+    field=extra.get(hour,"geopotential_1000")
+    if not np.array_equal(field.latitude,base["latitude"]) or not np.array_equal(field.longitude,base["longitude"]):
+        raise ValueError("GFS pressure levels differ in grid")
+    return {**{key:base[key] for key in WINTER_COARSE_KEYS},"geopotential_1000":field.values}
 
 
 def current_snowfall(extra,base,hour,interval):
