@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 import test from "node:test";
 
 const source = await readFile(new URL("../cloudflare/worker.js", import.meta.url), "utf8");
-const { createDispatcher, weathernextTargets } = await import(`data:text/javascript;base64,${Buffer.from(source).toString("base64")}`);
+const { createDispatcher, inEnsembleWindow, weathernextTargets } = await import(`data:text/javascript;base64,${Buffer.from(source).toString("base64")}`);
 const env = { GITHUB_TOKEN: "private-github-token", MANUAL_TRIGGER_TOKEN: "private-trigger-token" };
 
 function fixture(handler = () => null) {
@@ -327,7 +327,7 @@ test("health endpoint and retired manual URLs never call GitHub", async () => {
   const health = await dispatcher.fetch(new Request("https://worker.example/"), env);
   assert.equal(health.status, 200);
   const status=await health.json();
-  assert.equal(status.version, "20261224-weathernext-v9");
+  assert.equal(status.version, "20261229-ensemble-v10");
   assert.deepEqual(status.crons,{charts:"*/1 * * * *",vtg:"9,19,29,39,49,59 * * * *",meteogram:"4,14,24,34,44,54 * * * *"});
   for (const target of ["gdm", "gdm-check", "dmdw"]) {
     assert.equal((await dispatcher.fetch(new Request(`https://worker.example/?target=${target}`), env)).status, 410);
@@ -503,7 +503,8 @@ test("verify obs rides the meteogram trigger once an hour, at minute 14", async 
     dispatcher.scheduled({ cron: "4,14,24,34,44,54 * * * *", scheduledTime: Date.UTC(2026, 11, 19, 5, minute) },
       env, { waitUntil: task => pending.push(task) });
     await Promise.all(pending);
-    const posts = calls.filter(call => call.method === "POST" && !call.body.includes("weathernext"));
+    const posts = calls.filter(call => call.method === "POST" && !call.body.includes("weathernext")
+      && !call.url.includes("ensemble.yml"));
     assert.deepEqual(posts.map(post => post.url.match(/workflows\/([^/]+)\/dispatches$/)[1]), expected);
     if (minute === 14) {
       assert.deepEqual(JSON.parse(posts[1].body), { ref: "main", inputs: { command: "obs", dry_run: false } });
@@ -530,7 +531,8 @@ test("ecmwf ingest rides the meteogram trigger only in the APIHUB publication wi
     dispatcher.scheduled({ cron: "4,14,24,34,44,54 * * * *", scheduledTime: Date.UTC(2026, 11, 19, hour, minute) },
       env, { waitUntil: task => pending.push(task) });
     await Promise.all(pending);
-    const posts = calls.filter(call => call.method === "POST" && !call.body.includes("weathernext"));
+    const posts = calls.filter(call => call.method === "POST" && !call.body.includes("weathernext")
+      && !call.url.includes("ensemble.yml"));
     assert.deepEqual(posts.map(post => post.url.match(/workflows\/([^/]+)\/dispatches$/)[1]), expected, `${hour}:${minute}`);
     if (expected.length > 1) {
       assert.deepEqual(JSON.parse(posts[1].body), { ref: "main", inputs: { dry_run: false, minutes: "55" } });
@@ -551,6 +553,29 @@ test("a waiting ecmwf ingest run prevents another and a running one gets one que
   assert.equal(result.behind_run_id, 4);
 });
 
+test("the ensemble charts ride the meteogram trigger from 5 h 50 to 10 h after 00/12 UTC", async () => {
+  for (const [hour, minute, expected] of [[5, 44, false], [5, 54, true], [9, 54, true], [10, 4, false], [17, 44, false],
+    [17, 54, true], [21, 54, true], [22, 4, false], [0, 14, false]]) {
+    assert.equal(inEnsembleWindow(Date.UTC(2026, 11, 29, hour, minute)), expected, `${hour}:${minute}`);
+    const { dispatcher, calls } = fixture();
+    const pending = [];
+    dispatcher.scheduled({ cron: "4,14,24,34,44,54 * * * *", scheduledTime: Date.UTC(2026, 11, 29, hour, minute) },
+      env, { waitUntil: task => pending.push(task) });
+    await Promise.all(pending);
+    const posts = calls.filter(call => call.method === "POST" && call.url.includes("ensemble.yml"));
+    assert.deepEqual(posts.map(post => JSON.parse(post.body)), expected ? [{ ref: "main", inputs: { dry_run: false } }] : []);
+  }
+  assert.equal(inEnsembleWindow(undefined), false);
+});
+
+test("an unfinished ensemble run prevents another", async () => {
+  const { dispatcher, calls } = fixture((url, options) => options.method === "POST" ? null
+    : Response.json({ workflow_runs: [{ id: 8, status: "in_progress", created_at: new Date().toISOString() }] }));
+  const result = await dispatcher.runTarget("ensemble", env);
+  assert.equal(result.reason, "An ensemble run is already active or waiting");
+  assert(!calls.some(call => call.method === "POST"));
+});
+
 test("weathernext rides every meteogram tick while a run is due and one an hour otherwise", async () => {
   const both = ["weathernext", "weathernext-daily"];
   for (const [hour, minute, expected] of [[6, 24, []], [6, 34, both], [7, 4, both], [9, 54, both], [10, 4, []],
@@ -564,7 +589,7 @@ test("weathernext rides every meteogram tick while a run is due and one an hour 
   dispatcher.scheduled({ cron: "4,14,24,34,44,54 * * * *", scheduledTime: Date.UTC(2026, 11, 24, 9, 4) },
     env, { waitUntil: task => pending.push(task) });
   await Promise.all(pending);
-  const bodies = calls.filter(call => call.method === "POST").map(call => JSON.parse(call.body).inputs);
+  const bodies = calls.filter(call => call.method === "POST" && !call.url.includes("ensemble.yml")).map(call => JSON.parse(call.body).inputs);
   assert.deepEqual(bodies, [{ command: "collect", dry_run: false },
     ...both.map(command => ({ command, dry_run: false, minutes: "50" }))]);
 });
