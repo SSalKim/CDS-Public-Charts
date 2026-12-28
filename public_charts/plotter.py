@@ -39,6 +39,7 @@ from pyproj import CRS
 from scipy.ndimage import maximum_filter, minimum_filter, label, find_objects, binary_erosion
 
 from .diagnostics import PURE_SNOW_SHARE
+from .hatching import STRANDS, even_hatches
 from .chart_style import (legend_box, map_spec, heading_style, source_note_alpha, STYLE_VERSION, CENTER_MARKER_SIZE, CENTER_MARKER_WIDTH, UPPER_CENTER_COLORS, BARB_LENGTH,
                          ISOTACH_LEVELS, ISOTACH_COLORS, THETA_LEVELS, THETA_COLORS, barb_stride,
                          center_parameters, numeric_extrema_parameters, BARB_WIDTH, BARB_SIZES, contour_steps, surface_steps, upper_level,
@@ -1256,7 +1257,7 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
         def hatch(value,low,high,color,*,clip_to=None,gid="hatched-field",pattern="|||",valid_mask=None):
             allowed=visible if valid_mask is None else visible&valid_mask
             # KMA's hatching is a thin 1 px line; matplotlib's default 1 pt hatch drew it twice as dark.
-            weight=KIM_LOOK_HATCH_WIDTH if look else HATCH_WIDTH
+            weight=KIM_LOOK_HATCH_WIDTH/STRANDS if look else HATCH_WIDTH
             with matplotlib.rc_context({"hatch.linewidth":weight if layout else 1.}):
                 artist=ax.contourf(*on_map(base_grid,np.ma.masked_where(~allowed,value)),
                                    levels=[low,high],colors="none",hatches=[pattern],transform=projection,zorder=3,
@@ -2041,7 +2042,8 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
                     bbox={"facecolor":"white","edgecolor":"none","alpha":source_note_alpha(cycle,profile),"pad":1})
         from PIL import Image
         figure.set_dpi(160)
-        figure.canvas.draw()
+        with even_hatches() if look else nullcontext():
+            figure.canvas.draw()
         frame=Image.fromarray(np.asarray(figure.canvas.buffer_rgba())).convert("RGB")
         if layout:
             frame=frame.resize(canvas,Image.Resampling.LANCZOS)
