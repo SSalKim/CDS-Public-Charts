@@ -21,7 +21,7 @@ on:
         type: string
         default: '20'
       cycle:
-        description: weathernext-upper / -charts / -daily and isentropic-sample only, the run (YYYYMMDDHH); weathernext-past, FIRST-LAST
+        description: collect = this missed run only; weathernext-upper / -charts / -daily and isentropic-sample, the run (YYYYMMDDHH); weathernext-past, FIRST-LAST
         type: string
         default: ''
       leads:

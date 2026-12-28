@@ -18,7 +18,7 @@ Without --dry-run objects go to the R2 bucket named by PUBLIC_CHARTS_R2_* (the c
 with it they are written under --out so the workflow can upload them as an artifact.
 """
 import argparse
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import os
@@ -29,7 +29,7 @@ import requests
 
 from public_charts import apihub_aux, r2, r2_keys
 from public_charts.meteogram import collector, dem, ecmwf_probe, grid, kim_api_probe, kma_probe, stations
-from public_charts.meteogram.sources import MODELS
+from public_charts.meteogram.sources import CYCLE_HOURS, MODELS
 
 
 def emit(event):
@@ -47,11 +47,25 @@ def float_env(name, default):
     return float(value) if value else default
 
 
+def check_missed_cycle(cycle, models, keep_days, now):
+    """Stops ``collect --cycle`` for a run no model has, one still to come, or one retention would drop at once."""
+    try:
+        start = collector.parse_cycle(cycle)
+    except ValueError:
+        start = None
+    if (start is None or len(cycle) != 10 or not start < now < start + timedelta(days=keep_days)
+            or any(start.hour not in CYCLE_HOURS[model] for model in models)):
+        raise SystemExit(f"collect cannot take the cycle {cycle}")
+
+
 def run_collect(args, storage):
     models = [model.strip() for model in args.models.split(",") if model.strip()]
     unknown = set(models) - set(MODELS)
     if unknown:
         raise SystemExit(f"Unsupported meteogram models: {sorted(unknown)}")
+    keep_days = int(float_env("METEOGRAM_KEEP_DAYS", collector.KEEP_DAYS))
+    if args.cycle:
+        check_missed_cycle(args.cycle, models, keep_days, datetime.now(timezone.utc))
     from public_charts import grib_stage, sources as chart_sources
     if grib_stage.enabled():
         # Charts -> meteogram (12-21): take the GRIB messages the chart runner already decoded from R2
@@ -60,9 +74,9 @@ def run_collect(args, storage):
         grib_stage.READER = grib_stage.Reader(storage.get)
     job = collector.Collector(storage, source_factory=collector.http_source_factory(args.work, storage),
                               deadline=time.monotonic() + args.minutes * 60, workers=args.workers,
-                              keep_days=int(float_env("METEOGRAM_KEEP_DAYS", collector.KEEP_DAYS)),
+                              keep_days=keep_days, only_cycle=args.cycle or None,
                               tie_m=float_env("METEOGRAM_TIE_M", grid.TIE_TOLERANCE_M), emit=emit,
-                              poll_seconds=None if args.no_poll else args.poll_seconds)
+                              poll_seconds=None if args.no_poll or args.cycle else args.poll_seconds)
     job.run(models)
     if grib_stage.READER is not None:
         emit({"event": "meteogram_grib_stage", "hits": grib_stage.READER.hits, "misses": grib_stage.READER.misses})
@@ -214,7 +228,7 @@ def main(argv=None):
     parser.add_argument("--poll-seconds", type=float, default=collector.POLL_SECONDS,
                         help="collect: wait this long and look again when a pass found no new lead")
     parser.add_argument("--no-poll", action="store_true", help="collect: one pass, then exit")
-    parser.add_argument("--cycle", default="", help="weathernext-upper: the run to average, YYYYMMDDHH")
+    parser.add_argument("--cycle", default="", help="weathernext-upper: the run to average, YYYYMMDDHH; collect: this missed run only")
     parser.add_argument("--leads", default="", help="weathernext-upper: only these leads, comma separated")
     parser.add_argument("--thetas", default="285,280,275", help="isentropic-sample: surfaces in K, comma separated")
     args = parser.parse_args(argv)
