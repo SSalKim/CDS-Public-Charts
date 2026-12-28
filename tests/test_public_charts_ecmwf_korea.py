@@ -109,7 +109,7 @@ class RenderTests(unittest.TestCase):
                 mock.patch.object(producer, "collect", side_effect=collect), \
                 mock.patch.object(producer, "prepare_diagnostic", return_value=(base, base["pressure_msl"])), \
                 mock.patch.object(producer, "interpolate", side_effect=lambda value, *axes: value), \
-                mock.patch("public_charts.moisture.product_arrays", side_effect=lambda model, cycle, arrays: arrays), \
+                mock.patch("public_charts.moisture.product_arrays", side_effect=lambda model, cycle, arrays, hour=None: arrays), \
                 mock.patch.object(producer, "render", side_effect=lambda *args, **kwargs: Image.fromarray(
                     np.tile(np.array([0, 255], dtype=np.uint8), (16, 8))).convert("RGB")):
             result = producer.produce_lead("ecmwf", CYCLE, 48, folder, set(),

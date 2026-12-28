@@ -14,7 +14,7 @@ from metpy.units import units
 from .sources import Decoded,HttpCache,Provider,NotReady,SnowfallUnavailable,MODELS,atomic_json,collect_rainfall,native_steps,rainfall_interval,snow_window_ends
 from .diagnostics import PURE_SNOW_SHARE,interpolate,pure_snow_share,snow_ratio,surface_snow_possible,wet_bulb_psychrometric
 from .chart_style import precipitation_threshold,SNOW_THRESHOLD
-from . import policy
+from . import aigfs_snow,policy
 from . import npz
 
 ECMWF_OPEN=frozenset({"aifs","ecmwf",policy.ECMWF_FINE})   # sf and ptype, 2 m dewpoint
@@ -349,6 +349,8 @@ def snow_checkpoint_name(extra,name):
         name="kma-window-v1/"+name
     if policy.pure_snow(extra.cycle):
         name="pure-snow-v1/"+name
+    if extra.model=="aigfs" and policy.aigfs_learned(extra.cycle):
+        return "aigfs-learned-v1/"+name
     if extra.model=="aigfs" and policy.aigfs_sea_full(extra.cycle):
         return "aigfs-sea-v3/"+name
     if extra.model=="aigfs" and policy.aigfs_sea_ramp(extra.cycle):
@@ -421,24 +423,32 @@ def aigfs_carried_rh(cycle,temperature_2m,pressure_msl,terrain,temperature,humid
 
 
 def aigfs_surface_fields(extra,end):
-    """AIGFS has no 2 m humidity: see aigfs_carried_rh."""
+    """AIGFS has no 2 m humidity: see aigfs_humidity (from policy.AIGFS_LEARNED_CUTOVER) and aigfs_carried_rh."""
+    learned=policy.aigfs_learned(extra.cycle)
     keys=("temperature_2m","pressure_msl")+tuple(f"{name}_{level}" for level in AIGFS_PROXY_LEVELS
                                                   for name in ("temperature","specific_humidity"))
     full=policy.aigfs_sea_full(extra.cycle)
     if full:
-        keys+=("temperature_700","wind_u_925","wind_v_925")
+        keys+=("wind_u_925","wind_v_925")+(("wind_u_10m","wind_v_10m") if learned else ("temperature_700",))
     extra.prefetch(end,keys)
     surface=regional(extra.get(end,"temperature_2m"))
     lat,lon=surface.latitude,surface.longitude
     t=surface.values.astype(np.float64)
     def at(field):
         return interpolate(field,lat,lon)
-    temperature={level:at(extra.get(end,f"temperature_{level}")) for level in AIGFS_PROXY_LEVELS+((700,) if full else ())}
+    levels=AIGFS_PROXY_LEVELS+((700,) if full and not learned else ())
+    temperature={level:at(extra.get(end,f"temperature_{level}")) for level in levels}
     humidity={level:at(extra.get(end,f"specific_humidity_{level}")) for level in AIGFS_PROXY_LEVELS}
-    sea=interpolate(extra.reference_land,lat,lon,nearest=True)<.5 if policy.aigfs_sea_rh(extra.cycle) else None
     wind=np.hypot(at(extra.get(end,"wind_u_925")),at(extra.get(end,"wind_v_925"))) if full else None
-    rh,pressure=aigfs_carried_rh(extra.cycle,t,at(extra.get(end,"pressure_msl")),at(extra.reference_terrain),
-                                 temperature,humidity,sea=sea,wind_925=wind)
+    if learned:
+        from .aigfs_humidity import surface_humidity
+        rh,pressure=surface_humidity(extra.cycle,end,lat,lon,t,at(extra.get(end,"pressure_msl")),at(extra.reference_terrain),
+                                     interpolate(extra.reference_land,lat,lon,nearest=True),temperature,humidity,
+                                     np.hypot(at(extra.get(end,"wind_u_10m")),at(extra.get(end,"wind_v_10m"))),wind)
+    else:
+        sea=interpolate(extra.reference_land,lat,lon,nearest=True)<.5 if policy.aigfs_sea_rh(extra.cycle) else None
+        rh,pressure=aigfs_carried_rh(extra.cycle,t,at(extra.get(end,"pressure_msl")),at(extra.reference_terrain),
+                                     temperature,humidity,sea=sea,wind_925=wind)
     return {"latitude":lat,"longitude":lon,"temperature_2m":t,
             "relative_humidity_2m":rh,"surface_pressure":pressure}
 
@@ -532,12 +542,40 @@ AIGFS_SNOW_CHANCE=(-.606,-.753,-.714)  # intercept, 2 m wet bulb (C), 925 hPa te
 AIGFS_PURE_SNOW_CHANCE=.93
 
 
-def aigfs_snow_chance(surface,temperature_925_c):
+# The same for the learned share of snow (aigfs_snow.py, from policy.AIGFS_LEARNED_CUTOVER).
+AIGFS_LEARNED_PURE_SNOW_SHARE=.92
+
+
+def aigfs_wet_bulb(surface):
     dew=mpcalc.dewpoint_from_relative_humidity(surface["temperature_2m"]*units.K,
                                                np.clip(surface["relative_humidity_2m"],.01,100)/100).to("K").m
-    wet=wet_bulb_psychrometric(surface["temperature_2m"],dew,surface["surface_pressure"])
+    return wet_bulb_psychrometric(surface["temperature_2m"],dew,surface["surface_pressure"])
+
+
+def aigfs_level_wet_bulb(level,temperature,humidity):
+    """Wet bulb (C) on a pressure level (hPa) from K and kg/kg."""
+    pressure=np.full_like(temperature,level*100.,dtype=np.float64)
+    rh=mpcalc.relative_humidity_from_specific_humidity(pressure*units.Pa,temperature*units.K,
+                                                       np.maximum(humidity,1e-9)*units("kg/kg")).m
+    dew=mpcalc.dewpoint_from_relative_humidity(temperature*units.K,np.clip(rh,.01,1)).to("K").m
+    return wet_bulb_psychrometric(temperature,dew,pressure)
+
+
+def aigfs_snow_chance(surface,temperature_925_c):
     a,b,c=AIGFS_SNOW_CHANCE
-    return 1/(1+np.exp(-np.clip(a+b*wet+c*temperature_925_c,-30,30)))
+    return 1/(1+np.exp(-np.clip(a+b*aigfs_wet_bulb(surface)+c*temperature_925_c,-30,30)))
+
+
+def aigfs_snow_profile(extra,step,surface):
+    """What the learned share of snow reads at one end of a step (aigfs_snow.profile)."""
+    temperature,wet_bulb={},{}
+    for level in aigfs_snow.LEVELS:
+        kelvin,humidity=(interpolate(extra.get(step,f"{name}_{level}"),surface["latitude"],surface["longitude"])
+                         for name in ("temperature","specific_humidity"))
+        temperature[level]=kelvin-273.15
+        wet_bulb[level]=aigfs_level_wet_bulb(level,kelvin,humidity)
+    return aigfs_snow.profile(surface["temperature_2m"]-273.15,aigfs_wet_bulb(surface),surface["surface_pressure"],
+                              temperature,wet_bulb)
 
 
 def packing_error(*fields):
@@ -580,15 +618,18 @@ def snow_step(extra,end,cadence):
             frozen=gfs_frozen_rain(extra,end,cadence,lat,lon)
     elif extra.model=="aigfs":
         if pure:
-            def chance(step,fields):
+            learned=policy.aigfs_learned(extra.cycle)
+            def state(step,fields):   # a chance of snow; from AIGFS_LEARNED_CUTOVER the profile the network reads
+                if learned:
+                    return aigfs_snow_profile(extra,step,fields)
                 return aigfs_snow_chance(fields,interpolate(extra.get(step,"temperature_925"),lat,lon)-273.15)
             start=end-cadence
             before=extra.checkpoint(snow_checkpoint_name(extra,f"steps/{start:03}.npz")) if start else None
-            here=chance(end,surface)
-            there=before["snow_chance"] if before is not None else chance(start,near_surface_fields(extra,start))
-            mean=(here+there)/2
-            snow=rain*mean
-            frozen=rain*np.minimum(mean*(PURE_SNOW_SHARE/AIGFS_PURE_SNOW_CHANCE),1)
+            here=state(end,surface)
+            there=before["snow_chance"] if before is not None else state(start,near_surface_fields(extra,start))
+            share=aigfs_snow.snow_share(rain,there,here) if learned else (here+there)/2
+            snow=rain*share
+            frozen=rain*np.minimum(share*(PURE_SNOW_SHARE/(AIGFS_LEARNED_PURE_SNOW_SHARE if learned else AIGFS_PURE_SNOW_CHANCE)),1)
         else:
             # No native snowfall or precipitation type: interval rain where the KMA surface rule allows snow.
             snow=rain*surface_snow_possible(rain,t-273.15,rh,cap_humidity=cap)
@@ -621,7 +662,8 @@ def snow_step(extra,end,cadence):
     if pure:
         result.update(phase_rain=rain,phase_snow=frozen,phase_error=np.array(phase_error))
         if extra.model=="aigfs":
-            result["snow_chance"]=here
+            # Cycles under way keep this name across a deployment; the learned share stores its profile here.
+            result["snow_chance"]=np.asarray(here,dtype=np.float32) if policy.aigfs_learned(extra.cycle) else here
     if policy.kma_snow_window(extra.cycle):
         # The depth is settled where a display window ends (window_snow_depth), from these.
         result.update(interval_rain=rain,temperature_850_c=t850)
@@ -662,7 +704,7 @@ def winter_fields(extra,base,hour,interval,*,cumulative=True):
         extra.reference_terrain=Decoded(base["terrain_height"],base["latitude"],base["longitude"],{})
         if policy.aigfs_sea_rh(extra.cycle):
             extra.reference_land=Provider("gfs",extra.client).fetch(extra.cycle,0,{"land_mask"})["land_mask"]
-    version=("v4-rhproxy-sea-full" if policy.aigfs_sea_full(extra.cycle) else "v3-rhproxy-sea-ramp" if policy.aigfs_sea_ramp(extra.cycle) else "v2-rhproxy-sea" if policy.aigfs_sea_rh(extra.cycle)
+    version=("v5-learned" if policy.aigfs_learned(extra.cycle) else "v4-rhproxy-sea-full" if policy.aigfs_sea_full(extra.cycle) else "v3-rhproxy-sea-ramp" if policy.aigfs_sea_ramp(extra.cycle) else "v2-rhproxy-sea" if policy.aigfs_sea_rh(extra.cycle)
              else "v1-rhproxy") if extra.model=="aigfs" else (("v4-gapfill" if policy.gfs_snow_gapfill(extra.cycle) else "v3-hourly")
              if extra.model=="gfs" and policy.hourly_gfs_snow(extra.cycle) else "v2")
     if extra.tag!=extra.model:
@@ -773,6 +815,8 @@ def winter_fields(extra,base,hour,interval,*,cumulative=True):
                                   "3h thereafter; not native snowfall mass" if policy.gfs_snow_gapfill(extra.cycle) else
                                   "native endpoint GFS CSNOW: hourly through f120, 3h thereafter; not native snowfall mass"
                                   if policy.hourly_gfs_snow(extra.cycle) else "endpoint GFS CSNOW categorical diagnostic, not native snowfall mass") if extra.model=="gfs" else
+                                 "interval tp x share of snow from a network trained on AIFS and IFS snowfall; 2 m RH from a network trained on models with their own"
+                                 if extra.model=="aigfs" and policy.aigfs_learned(extra.cycle) else
                                  (("interval tp x chance of snow from the 2 m wet bulb and 925 hPa temperature (fitted to ASOS)"
                                    if policy.pure_snow(extra.cycle) else "interval tp x KMA surface rule")+"; 2 m RH carried down from 1000/925/850 hPa"
                                   +(", GFS-fitted sea correction"+(" (700 hPa, level RH, 925 hPa wind)" if policy.aigfs_sea_full(extra.cycle) else "")

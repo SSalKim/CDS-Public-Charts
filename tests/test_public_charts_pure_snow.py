@@ -5,7 +5,7 @@ from unittest.mock import patch
 
 import numpy as np
 
-from public_charts import extended_sources, policy
+from public_charts import aigfs_snow, extended_sources, policy
 from public_charts.diagnostics import PURE_SNOW_SHARE, pure_snow_share
 from public_charts.extended_sources import ExtraFields, snow_checkpoint_name, winter_fields
 from public_charts.sources import Decoded, ncep_field
@@ -131,6 +131,44 @@ class Models(unittest.TestCase):
         self.assertGreater(chance(275., -5.), .5)    # a mild surface under cold air, as on the islands
         self.assertLess(chance(275., 0.), .2)
         self.assertLess(chance(273., 3.), .2)        # a warm layer above a cold surface
+
+    def test_aigfs_level_wet_bulb(self):
+        from public_charts.moisture import surface_specific_humidity
+        humidity = surface_specific_humidity(ONES * 272.15, ONES * 92500)
+        wet = extended_sources.aigfs_level_wet_bulb(925, ONES * 274.65, humidity)
+        self.assertTrue(((wet > -1.) & (wet < 1.5)).all())
+        saturated = extended_sources.aigfs_level_wet_bulb(925, ONES * 274.65, surface_specific_humidity(ONES * 274.65, ONES * 92500))
+        np.testing.assert_allclose(saturated, 1.5, atol=.1)
+
+    def test_aigfs_chance_changes_at_its_cutover_only(self):
+        surface = {"latitude": LAT, "longitude": LON, "temperature_2m": 272.85 * ONES, "relative_humidity_2m": 95 * ONES,
+                   "surface_pressure": 100000 * ONES}
+        class Extra:
+            model, provider = "aigfs", None
+            def prefetch(self, *_, **__): pass
+            def checkpoint(self, name): return None
+            def get(self, step, key, **_):
+                value = {"temperature_850": 270., "temperature_925": 275. if step == 90 else 270.,
+                         "temperature_1000": 272., "specific_humidity_1000": .0033, "specific_humidity_850": .003, "specific_humidity_925": .0045 if step == 90 else .003}[key]
+                return Decoded(ONES * value, LAT, LON, {})
+        rain = lambda provider, cycle, end, duration: (ONES * 4., Decoded(ONES, LAT, LON, {}), [])
+        def step(cycle):
+            extra = Extra(); extra.cycle = cycle
+            with patch.object(extended_sources, "collect_rainfall", rain), \
+                    patch.object(extended_sources, "near_surface_fields", lambda extra, step: dict(surface)):
+                return extended_sources.snow_step(extra, 90, 6)
+        old = [extended_sources.aigfs_snow_chance(surface, ONES * (value - 273.15)) for value in (275., 270.)]
+        wet = extended_sources.aigfs_level_wet_bulb
+        def profile(*level_925):
+            air = {1000: (272., .0033), 925: level_925, 850: (270., .003)}
+            return aigfs_snow.profile(surface["temperature_2m"] - 273.15, extended_sources.aigfs_wet_bulb(surface),
+                                      surface["surface_pressure"], {level: (t - 273.15) * ONES for level, (t, _) in air.items()},
+                                      {level: wet(level, t * ONES, q * ONES) for level, (t, q) in air.items()})
+        end, start = profile(275., .0045), profile(270., .003)
+        before, after = step("2026122912"), step(policy.AIGFS_LEARNED_CUTOVER)
+        np.testing.assert_allclose(before["snowfall_water_equivalent"], 4 * (old[0] + old[1]) / 2, rtol=1e-5)
+        np.testing.assert_allclose(after["snowfall_water_equivalent"], 4 * aigfs_snow.snow_share(4 * ONES, start, end), rtol=1e-5)
+        np.testing.assert_allclose(after["snow_chance"], end, rtol=1e-5)   # the next step takes it as its start
 
     def test_aigfs_snowfall_is_the_rain_times_the_mean_chance_of_both_ends(self):
         surface = {"latitude": LAT, "longitude": LON, "temperature_2m": 274.5 * ONES, "relative_humidity_2m": 95 * ONES,
