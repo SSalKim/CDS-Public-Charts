@@ -80,8 +80,17 @@ class Models(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             for cycle, inside in ((NEW, True), (OLD, False)):
                 self.assertEqual("pure-snow-v1/" in snow_checkpoint_name(ExtraFields(root, "icon", cycle), "steps/003.npz"), inside)
-        self.assertEqual(policy.render_version(NEW, "icon", "acptot", "hkor") - policy.render_version(OLD, "icon", "acptot", "hkor"),
-                         policy.PURE_SNOW_RENDER_STEP)
+        step = lambda product: (policy.render_version(NEW, "icon", product, "hkor")
+                                - policy.render_version(OLD, "icon", product, "hkor"))
+        self.assertEqual(step("acrain"), policy.PURE_SNOW_RENDER_STEP)
+        # Only acptot carries the hatch, so only its charts drawn before #226 are drawn again.
+        for product in ("acptot", "acptot1"):
+            self.assertEqual(step(product), policy.PURE_SNOW_RENDER_STEP + policy.PURE_SNOW_EDGE_RENDER_STEP)
+        drawn = {"model": "icon", "cycle": NEW, "domain": "hkor"}
+        before = policy.render_version(NEW, "icon", "acptot", "hkor") - policy.PURE_SNOW_EDGE_RENDER_STEP
+        self.assertFalse(policy.render_is_current({**drawn, "product": "acptot", "render_version": before}))
+        self.assertTrue(policy.render_is_current({**drawn, "product": "acrain",
+                                                  "render_version": policy.render_version(NEW, "icon", "acrain", "hkor")}))
         self.assertEqual(policy.render_version(NEW, "icon", "gph500", "asia"), policy.render_version(OLD, "icon", "gph500", "asia"))
         self.assertEqual(ncep_field({"parameter": "CPOFP", "level": "surface", "description": ""}), "frozen_precipitation_percent")
 

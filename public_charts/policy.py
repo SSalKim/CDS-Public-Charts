@@ -202,6 +202,8 @@ def kma_snow_window(cycle):
 # same field); the KMA surface rule only decides where the SR depth may be computed.
 PURE_SNOW_CUTOVER = "2026122812"
 PURE_SNOW_RENDER_STEP = 3200
+# The hatch ends on the magenta edge since #226; acptot charts of 2026122812 drawn before it are drawn again.
+PURE_SNOW_EDGE_RENDER_STEP = 12800
 
 
 def pure_snow(cycle):
@@ -219,6 +221,8 @@ def render_version(cycle,model=None,product=None,domain=None):
             +(KMA_SNOW_WINDOW_RENDER_STEP if kma_snow_window(cycle) and product!="surfce"
               and winter_composite(cycle,model,product,domain) else 0)
             +(PURE_SNOW_RENDER_STEP if pure_snow(cycle) and product!="surfce"
+              and winter_composite(cycle,model,product,domain) else 0)
+            +(PURE_SNOW_EDGE_RENDER_STEP if pure_snow(cycle) and product in {"acptot","acptot1"}
               and winter_composite(cycle,model,product,domain) else 0))
 
 
