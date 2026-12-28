@@ -78,10 +78,18 @@ def dewpoint_from_rh(temperature, relative_humidity):
                                                   rh).to("K").m
 
 
-def aigfs_surface(cycle, arrays):
-    """(2 m RH %, estimated surface pressure Pa) for AIGFS; see extended_sources.aigfs_carried_rh."""
+def aigfs_surface(cycle, arrays, hour):
+    """(2 m RH %, estimated surface pressure Pa) for AIGFS; see aigfs_humidity and extended_sources.aigfs_carried_rh."""
     from .extended_sources import AIGFS_PROXY_LEVELS, aigfs_carried_rh
     from . import policy
+    if policy.aigfs_learned(cycle):
+        from .aigfs_humidity import surface_humidity
+        return surface_humidity(cycle, hour, arrays["latitude"], arrays["longitude"], arrays["temperature_2m"],
+                                arrays["pressure_msl"], arrays["terrain_height"], arrays["land_mask"],
+                                {level: arrays[f"temperature_{level}"] for level in AIGFS_PROXY_LEVELS},
+                                {level: arrays[f"specific_humidity_{level}"] for level in AIGFS_PROXY_LEVELS},
+                                np.hypot(arrays["wind_u_10m"], arrays["wind_v_10m"]),
+                                np.hypot(arrays["wind_u_925"], arrays["wind_v_925"]))
     full = policy.aigfs_sea_full(cycle)
     levels = AIGFS_PROXY_LEVELS + ((700,) if full else ())
     return aigfs_carried_rh(cycle, arrays["temperature_2m"], arrays["pressure_msl"], arrays["terrain_height"],
@@ -108,10 +116,11 @@ def surface_dewpoint(arrays, relative_humidity=None):
     return np.minimum(dew, temperature).astype(np.float32)
 
 
-def product_arrays(model, cycle, arrays):
-    """The base arrays plus ``precipitable_water`` and ``dewpoint_2m`` as the renderer reads them."""
+def product_arrays(model, cycle, arrays, hour=None):
+    """The base arrays plus ``precipitable_water`` and ``dewpoint_2m`` as the renderer reads them. AIGFS needs
+    ``hour``: its 2 m humidity depends on the time of day."""
     if model == "aigfs":
-        rh, pressure = aigfs_surface(cycle, arrays)
+        rh, pressure = aigfs_surface(cycle, arrays, hour)
         dew = surface_dewpoint(arrays, np.maximum(rh, PROXY_RH_FLOOR))
         water = precipitable_water(model, arrays, pressure)
     else:

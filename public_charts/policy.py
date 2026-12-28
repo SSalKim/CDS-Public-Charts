@@ -210,6 +210,15 @@ def pure_snow(cycle):
     return cycle>=PURE_SNOW_CUTOVER
 
 
+# From this cycle (12-29, user) the AIGFS 2 m humidity comes from a small network (public_charts/aigfs_humidity.py)
+# and its chance of snow also sees a warm layer above the surface (extended_sources.aigfs_profile_snow_chance).
+AIGFS_LEARNED_CUTOVER = "2026122918"
+
+
+def aigfs_learned(cycle):
+    return cycle>=AIGFS_LEARNED_CUTOVER
+
+
 def render_version(cycle,model=None,product=None,domain=None):
     base=_layout_render_version(cycle,model,product,domain)
     return (base+(PALETTE_RENDER_STEP if palette_enabled(cycle) else 0)

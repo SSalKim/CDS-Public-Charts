@@ -345,7 +345,8 @@ def prefetch_surface(model, cycle, hour, root, base, checkpoint_root):
             hour, GFS_PRODUCT_KEYS, sflux=True)
 
 
-def draw_surface_products(model, cycle, base, done, emit, draw, korea=None, domains=("asia", "hkor"), fields=None):
+def draw_surface_products(model, cycle, base, done, emit, draw, korea=None, domains=("asia", "hkor"), fields=None,
+                          hour=None):
     """anltpw and anlsfc on both maps, after every other chart of the lead (policy.surface_products).
     ``korea``: the Korea map's own fields (korea_fields) when they are not cut from ``base``.
     ``fields()`` gives the inputs instead of ``base`` when they are on a grid of their own."""
@@ -359,7 +360,7 @@ def draw_surface_products(model, cycle, base, done, emit, draw, korea=None, doma
         if all(done(product, domain) for product in names):
             continue
         source = korea if domain == "hkor" and korea is not None else base
-        selected = crop(product_arrays(model, cycle, source), domain)
+        selected = crop(product_arrays(model, cycle, source, hour), domain)
         for product in names:
             if not done(product, domain):
                 emit(product, domain, draw(selected, product, domain))
@@ -545,7 +546,7 @@ def produce_charts(model, cycle, hour, root, existing, publish, *, force=False, 
         if not done("surfce", "asia"):
             emit("surfce", "asia", draw(base, "surfce", "asia"))
         if waiting is not None:
-            draw_surface_products(model, cycle, base, done, emit, draw, domains=("asia",))
+            draw_surface_products(model, cycle, base, done, emit, draw, domains=("asia",), hour=hour)
             raise waiting
         winter = policy.winter(model, cycle)
         winter_done = False
@@ -598,7 +599,7 @@ def produce_charts(model, cycle, hour, root, existing, publish, *, force=False, 
                 emit("acrain1", "hkor", alias_of=("acrain", "hkor"))
         draw_surface_products(model, cycle, base, done, emit, draw,
                               korea=None if korea_grid(model, cycle, root) is None else korea_surface,
-                              fields=sflux_fields if policy.gfs_own_grids(model, cycle) else None)
+                              fields=sflux_fields if policy.gfs_own_grids(model, cycle) else None, hour=hour)
     except NotReady as error:
         return {"complete": False, "pending": str(error), "pending_reason": getattr(error, "reason", None)}
     return {"complete": expected <= completed,

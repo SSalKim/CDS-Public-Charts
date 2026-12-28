@@ -132,6 +132,68 @@ class Models(unittest.TestCase):
         self.assertLess(chance(275., 0.), .2)
         self.assertLess(chance(273., 3.), .2)        # a warm layer above a cold surface
 
+    def test_aigfs_profile_chance_of_snow(self):
+        def chance(t, wet925, wet850, rh=95, pressure=101500, wet1000=-9.):
+            return float(extended_sources.aigfs_profile_snow_chance(
+                {"temperature_2m": ONES * t, "relative_humidity_2m": ONES * rh, "surface_pressure": ONES * pressure},
+                {1000: ONES * wet1000, 925: ONES * wet925, 850: ONES * wet850})[0, 0])
+        self.assertGreater(chance(271., -5., -10.), extended_sources.AIGFS_PURE_SNOW_CHANCE)
+        self.assertGreater(chance(275., -5., -12., 70), .5)     # a mild surface under cold air
+        self.assertLess(chance(276., -1., -5.), .2)
+        self.assertGreater(chance(276., -1., -5., 40), .5)      # dry air below: evaporation cools it
+        # The surface and 850 hPa just below 0 C with a warm 925 hPa between them: rain or freezing rain.
+        self.assertGreater(chance(272.85, -.5, -.5), .5)
+        self.assertLess(chance(272.85, 1., -.5), .15)
+        self.assertLess(chance(272.85, 2., -.5), .03)
+        self.assertLess(chance(272., -2., 2.), .1)              # the warm layer at 850 hPa
+        # A shallow cold layer: only 1000 hPa is above 0 C.
+        self.assertGreater(chance(272.85, -.5, -3., wet1000=-.3), .6)
+        self.assertLess(chance(272.85, -.5, -3., wet1000=1.), .2)
+        self.assertLess(chance(272.85, -.5, -3., wet1000=2.), .03)
+        self.assertEqual(chance(272.85, -.5, -3., wet1000=2., pressure=100500), chance(272.85, -.5, -3., pressure=100500))
+        # A mountain whose surface is above 925 hPa: the extrapolated warm air under the ground does not count.
+        self.assertGreater(chance(272., 3., -2., pressure=88000), .6)
+        self.assertGreater(chance(271., 6., 3., pressure=83000), .8)
+        rising = [chance(272.85, value, -.5) for value in (-1., 0., .5, 1., 2.)]
+        self.assertEqual(rising, sorted(rising, reverse=True))
+        self.assertAlmostEqual(chance(272.85, -1e-6, -.5), chance(272.85, 1e-6, -.5), places=4)   # no step at 0 C
+
+    def test_aigfs_level_wet_bulb(self):
+        from public_charts.moisture import surface_specific_humidity
+        humidity = surface_specific_humidity(ONES * 272.15, ONES * 92500)
+        wet = extended_sources.aigfs_level_wet_bulb(925, ONES * 274.65, humidity)
+        self.assertTrue(((wet > -1.) & (wet < 1.5)).all())
+        saturated = extended_sources.aigfs_level_wet_bulb(925, ONES * 274.65, surface_specific_humidity(ONES * 274.65, ONES * 92500))
+        np.testing.assert_allclose(saturated, 1.5, atol=.1)
+
+    def test_aigfs_chance_changes_at_its_cutover_only(self):
+        surface = {"latitude": LAT, "longitude": LON, "temperature_2m": 272.85 * ONES, "relative_humidity_2m": 95 * ONES,
+                   "surface_pressure": 100000 * ONES}
+        class Extra:
+            model, provider = "aigfs", None
+            def prefetch(self, *_, **__): pass
+            def checkpoint(self, name): return None
+            def get(self, step, key, **_):
+                value = {"temperature_850": 270., "temperature_925": 275. if step == 90 else 270.,
+                         "temperature_1000": 272., "specific_humidity_1000": .0033, "specific_humidity_850": .003, "specific_humidity_925": .0045 if step == 90 else .003}[key]
+                return Decoded(ONES * value, LAT, LON, {})
+        rain = lambda provider, cycle, end, duration: (ONES * 4., Decoded(ONES, LAT, LON, {}), [])
+        def step(cycle):
+            extra = Extra(); extra.cycle = cycle
+            with patch.object(extended_sources, "collect_rainfall", rain), \
+                    patch.object(extended_sources, "near_surface_fields", lambda extra, step: dict(surface)):
+                return extended_sources.snow_step(extra, 90, 6)
+        old = [extended_sources.aigfs_snow_chance(surface, ONES * (value - 273.15)) for value in (275., 270.)]
+        wet = extended_sources.aigfs_level_wet_bulb
+        same = {850: wet(850, 270. * ONES, .003 * ONES), 1000: wet(1000, 272. * ONES, .0033 * ONES)}
+        ends = [extended_sources.aigfs_profile_snow_chance(surface, {**same, 925: wet(925, t * ONES, q * ONES)})
+                for t, q in ((275., .0045), (270., .003))]
+        before, after = step("2026122912"), step(policy.AIGFS_LEARNED_CUTOVER)
+        np.testing.assert_allclose(before["snowfall_water_equivalent"], 4 * (old[0] + old[1]) / 2, rtol=1e-5)
+        np.testing.assert_allclose(after["snowfall_water_equivalent"], 4 * (ends[0] + ends[1]) / 2, rtol=1e-5)
+        np.testing.assert_allclose(after["snow_chance"], ends[0], rtol=1e-5)
+        self.assertLess(float(ends[0].max()), .3)
+
     def test_aigfs_snowfall_is_the_rain_times_the_mean_chance_of_both_ends(self):
         surface = {"latitude": LAT, "longitude": LON, "temperature_2m": 274.5 * ONES, "relative_humidity_2m": 95 * ONES,
                    "surface_pressure": 100000 * ONES}   # the KMA rule says rain here

@@ -349,6 +349,8 @@ def snow_checkpoint_name(extra,name):
         name="kma-window-v1/"+name
     if policy.pure_snow(extra.cycle):
         name="pure-snow-v1/"+name
+    if extra.model=="aigfs" and policy.aigfs_learned(extra.cycle):
+        return "aigfs-learned-v1/"+name
     if extra.model=="aigfs" and policy.aigfs_sea_full(extra.cycle):
         return "aigfs-sea-v3/"+name
     if extra.model=="aigfs" and policy.aigfs_sea_ramp(extra.cycle):
@@ -421,24 +423,32 @@ def aigfs_carried_rh(cycle,temperature_2m,pressure_msl,terrain,temperature,humid
 
 
 def aigfs_surface_fields(extra,end):
-    """AIGFS has no 2 m humidity: see aigfs_carried_rh."""
+    """AIGFS has no 2 m humidity: see aigfs_humidity (from policy.AIGFS_LEARNED_CUTOVER) and aigfs_carried_rh."""
+    learned=policy.aigfs_learned(extra.cycle)
     keys=("temperature_2m","pressure_msl")+tuple(f"{name}_{level}" for level in AIGFS_PROXY_LEVELS
                                                   for name in ("temperature","specific_humidity"))
     full=policy.aigfs_sea_full(extra.cycle)
     if full:
-        keys+=("temperature_700","wind_u_925","wind_v_925")
+        keys+=("wind_u_925","wind_v_925")+(("wind_u_10m","wind_v_10m") if learned else ("temperature_700",))
     extra.prefetch(end,keys)
     surface=regional(extra.get(end,"temperature_2m"))
     lat,lon=surface.latitude,surface.longitude
     t=surface.values.astype(np.float64)
     def at(field):
         return interpolate(field,lat,lon)
-    temperature={level:at(extra.get(end,f"temperature_{level}")) for level in AIGFS_PROXY_LEVELS+((700,) if full else ())}
+    levels=AIGFS_PROXY_LEVELS+((700,) if full and not learned else ())
+    temperature={level:at(extra.get(end,f"temperature_{level}")) for level in levels}
     humidity={level:at(extra.get(end,f"specific_humidity_{level}")) for level in AIGFS_PROXY_LEVELS}
-    sea=interpolate(extra.reference_land,lat,lon,nearest=True)<.5 if policy.aigfs_sea_rh(extra.cycle) else None
     wind=np.hypot(at(extra.get(end,"wind_u_925")),at(extra.get(end,"wind_v_925"))) if full else None
-    rh,pressure=aigfs_carried_rh(extra.cycle,t,at(extra.get(end,"pressure_msl")),at(extra.reference_terrain),
-                                 temperature,humidity,sea=sea,wind_925=wind)
+    if learned:
+        from .aigfs_humidity import surface_humidity
+        rh,pressure=surface_humidity(extra.cycle,end,lat,lon,t,at(extra.get(end,"pressure_msl")),at(extra.reference_terrain),
+                                     interpolate(extra.reference_land,lat,lon,nearest=True),temperature,humidity,
+                                     np.hypot(at(extra.get(end,"wind_u_10m")),at(extra.get(end,"wind_v_10m"))),wind)
+    else:
+        sea=interpolate(extra.reference_land,lat,lon,nearest=True)<.5 if policy.aigfs_sea_rh(extra.cycle) else None
+        rh,pressure=aigfs_carried_rh(extra.cycle,t,at(extra.get(end,"pressure_msl")),at(extra.reference_terrain),
+                                     temperature,humidity,sea=sea,wind_925=wind)
     return {"latitude":lat,"longitude":lon,"temperature_2m":t,
             "relative_humidity_2m":rh,"surface_pressure":pressure}
 
@@ -532,12 +542,47 @@ AIGFS_SNOW_CHANCE=(-.606,-.753,-.714)  # intercept, 2 m wet bulb (C), 925 hPa te
 AIGFS_PURE_SNOW_CHANCE=.93
 
 
-def aigfs_snow_chance(surface,temperature_925_c):
+# From policy.AIGFS_LEARNED_CUTOVER: intercept, 2 m wet bulb (C), 850 hPa wet bulb below 0 C, and the warm layer aloft
+# (how far the warmest of the 1000/925/850 hPa wet bulbs exceeds the 2 m wet bulb, counted from 0 C). Fitted to AIFS's own
+# share of snow over East Asia (36 cycles, winter 2025-26 and Nov-Dec 2026), not to stations: even model analyses are 2 C
+# off there. Snow that melts in a layer above 0 C falls as rain or freezing rain on a surface below 0 C. Where that layer
+# is 0.5-2.5 C warmer than such a surface AIFS has 8-28 % snow, the 2 m and 925 hPa formula above 42-46 %, this 13-35 %.
+# 1000 hPa changes nothing on average but halves the error under a shallow cold layer (checked on AIFS over North America
+# and Europe). The .93 above still fits best.
+# Levels under the ground, whose extrapolated values are warm, do not count: they would take the CSI over land from
+# 0.88 to 0.79.
+AIGFS_LEVEL_CLEARANCE_PA=1000.
+AIGFS_PROFILE_SNOW_CHANCE=(0.,-1.03,-.21,-2.62)
+
+
+def aigfs_wet_bulb(surface):
     dew=mpcalc.dewpoint_from_relative_humidity(surface["temperature_2m"]*units.K,
                                                np.clip(surface["relative_humidity_2m"],.01,100)/100).to("K").m
-    wet=wet_bulb_psychrometric(surface["temperature_2m"],dew,surface["surface_pressure"])
+    return wet_bulb_psychrometric(surface["temperature_2m"],dew,surface["surface_pressure"])
+
+
+def aigfs_level_wet_bulb(level,temperature,humidity):
+    """Wet bulb (C) on a pressure level (hPa) from K and kg/kg."""
+    pressure=np.full_like(temperature,level*100.,dtype=np.float64)
+    rh=mpcalc.relative_humidity_from_specific_humidity(pressure*units.Pa,temperature*units.K,
+                                                       np.maximum(humidity,1e-9)*units("kg/kg")).m
+    dew=mpcalc.dewpoint_from_relative_humidity(temperature*units.K,np.clip(rh,.01,1)).to("K").m
+    return wet_bulb_psychrometric(temperature,dew,pressure)
+
+
+def aigfs_snow_chance(surface,temperature_925_c):
     a,b,c=AIGFS_SNOW_CHANCE
-    return 1/(1+np.exp(-np.clip(a+b*wet+c*temperature_925_c,-30,30)))
+    return 1/(1+np.exp(-np.clip(a+b*aigfs_wet_bulb(surface)+c*temperature_925_c,-30,30)))
+
+
+def aigfs_profile_snow_chance(surface,wet_bulb):
+    """``wet_bulb`` maps 1000, 925 and 850 hPa to wet bulbs (C) on the surface's grid."""
+    a,b,cold,warm=AIGFS_PROFILE_SNOW_CHANCE
+    ground=aigfs_wet_bulb(surface)
+    warmest=np.max([np.where(surface["surface_pressure"]>level*100+AIGFS_LEVEL_CLEARANCE_PA,wet_bulb[level],-np.inf)
+                    for level in AIGFS_PROXY_LEVELS],axis=0)
+    aloft=np.maximum(warmest-np.maximum(ground,0),0)
+    return 1/(1+np.exp(-np.clip(a+b*ground+cold*np.minimum(wet_bulb[850],0)+warm*aloft,-30,30)))
 
 
 def packing_error(*fields):
@@ -581,6 +626,10 @@ def snow_step(extra,end,cadence):
     elif extra.model=="aigfs":
         if pure:
             def chance(step,fields):
+                if policy.aigfs_learned(extra.cycle):
+                    return aigfs_profile_snow_chance(fields,{level:aigfs_level_wet_bulb(level,*(
+                        interpolate(extra.get(step,f"{name}_{level}"),lat,lon) for name in ("temperature","specific_humidity")))
+                        for level in AIGFS_PROXY_LEVELS})
                 return aigfs_snow_chance(fields,interpolate(extra.get(step,"temperature_925"),lat,lon)-273.15)
             start=end-cadence
             before=extra.checkpoint(snow_checkpoint_name(extra,f"steps/{start:03}.npz")) if start else None
@@ -662,7 +711,7 @@ def winter_fields(extra,base,hour,interval,*,cumulative=True):
         extra.reference_terrain=Decoded(base["terrain_height"],base["latitude"],base["longitude"],{})
         if policy.aigfs_sea_rh(extra.cycle):
             extra.reference_land=Provider("gfs",extra.client).fetch(extra.cycle,0,{"land_mask"})["land_mask"]
-    version=("v4-rhproxy-sea-full" if policy.aigfs_sea_full(extra.cycle) else "v3-rhproxy-sea-ramp" if policy.aigfs_sea_ramp(extra.cycle) else "v2-rhproxy-sea" if policy.aigfs_sea_rh(extra.cycle)
+    version=("v5-learned" if policy.aigfs_learned(extra.cycle) else "v4-rhproxy-sea-full" if policy.aigfs_sea_full(extra.cycle) else "v3-rhproxy-sea-ramp" if policy.aigfs_sea_ramp(extra.cycle) else "v2-rhproxy-sea" if policy.aigfs_sea_rh(extra.cycle)
              else "v1-rhproxy") if extra.model=="aigfs" else (("v4-gapfill" if policy.gfs_snow_gapfill(extra.cycle) else "v3-hourly")
              if extra.model=="gfs" and policy.hourly_gfs_snow(extra.cycle) else "v2")
     if extra.tag!=extra.model:
@@ -773,6 +822,8 @@ def winter_fields(extra,base,hour,interval,*,cumulative=True):
                                   "3h thereafter; not native snowfall mass" if policy.gfs_snow_gapfill(extra.cycle) else
                                   "native endpoint GFS CSNOW: hourly through f120, 3h thereafter; not native snowfall mass"
                                   if policy.hourly_gfs_snow(extra.cycle) else "endpoint GFS CSNOW categorical diagnostic, not native snowfall mass") if extra.model=="gfs" else
+                                 "interval tp x chance of snow from the 2 m, 1000, 925 and 850 hPa wet bulbs (fitted to AIFS snowfall); 2 m RH from a network trained on models with their own"
+                                 if extra.model=="aigfs" and policy.aigfs_learned(extra.cycle) else
                                  (("interval tp x chance of snow from the 2 m wet bulb and 925 hPa temperature (fitted to ASOS)"
                                    if policy.pure_snow(extra.cycle) else "interval tp x KMA surface rule")+"; 2 m RH carried down from 1000/925/850 hPa"
                                   +(", GFS-fitted sea correction"+(" (700 hPa, level RH, 925 hPa wind)" if policy.aigfs_sea_full(extra.cycle) else "")
