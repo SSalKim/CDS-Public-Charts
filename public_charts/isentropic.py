@@ -246,7 +246,7 @@ def draw_chart(field, theta, cycle, hour, model_name, source_note, *, scale=1):
     pressure = gaussian_filter(np.where(valid, field["pressure"], 0), sigma)/share
     if valid.any():
         step, thick, labelled = contour_steps(theta, look)
-        weights = {name: width*pixel for name, width in S.KIM_LOOK_CONTOURS["hkor"].items()} if look else {"thick": 1.2, "thin": .55}
+        weights = {name: width*pixel for name, width in S.KIM_LOOK_CONTOURS["hkor_light"].items()} if look else {"thick": 1.2, "thin": .55}
         shown = np.ma.masked_where(~valid, pressure)
         lines = ax.contour(x, y, shown, levels=range(100, 1100, step), colors="black", zorder=5,
                            linewidths=[weights["thick" if level % thick == 0 else "thin"] for level in range(100, 1100, step)])

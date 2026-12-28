@@ -972,7 +972,7 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
 
         def contour(value, levels, color="black", width=.55, text_size=7.7, smooth=True, label_levels=None, label_color=None,valid_mask=None,quality_kind=None,sparse_zero=False,zorder=5,label_spacing=None,dense_labels=False):
             if look and np.ndim(width):
-                weights=KIM_LOOK_CONTOURS[domain]
+                weights=KIM_LOOK_CONTOURS["hkor_light" if korea and (panel or product=="anlsfc") else domain]
                 width=np.where(np.asarray(width)>=LINE_THICK,weights["thick"],weights["thin"])*pixel
             values = smooth_valid(value,sigma,valid_mask) if smooth else value
             allowed = visible if valid_mask is None else visible & valid_mask
