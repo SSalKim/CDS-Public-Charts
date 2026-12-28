@@ -11,7 +11,7 @@ from PIL import Image
 
 from . import policy
 from .apihub_ecmwf import stage_only
-from .chart_style import KIM_LAYOUT_COLORS, PUBLIC_PROFILE, kim_layout_enabled, winter_composite_size
+from .chart_style import KIM_LAYOUT_COLORS, PUBLIC_PROFILE, kim_layout_enabled, kim_look_enabled, winter_composite_size
 from .diagnostics import interpolate
 from .extended_sources import ExtraFields, winter_fields
 from .fast_paths import spread_colours
@@ -98,8 +98,9 @@ def _rgb(keys):
     return np.stack([(keys >> 16) & 255, (keys >> 8) & 255, keys & 255], 1)
 
 
-def _style_keys():
-    """Every #rrggbb colour of chart_style's tables: shading levels, legends, lines and labels."""
+def _style_keys(look=True):
+    """Every #rrggbb colour of chart_style's tables: shading levels, legends, lines and labels (without ``look``,
+    not those of KMA's KIM look)."""
     import re
     from . import chart_style
     found = set()
@@ -114,17 +115,21 @@ def _style_keys():
             for item in value.values():
                 walk(item)
     for name, value in vars(chart_style).items():
-        if name.isupper():
+        if name.isupper() and (look or not name.startswith("KIM_LOOK_")):
             walk(value)
     return np.array(sorted(found), dtype=np.int64)
 
 
 STYLE_KEYS = _style_keys()
-LEGACY_STYLE_KEYS = np.setdiff1d(STYLE_KEYS, [int(colour[1:], 16) for colour in KIM_LAYOUT_COLORS])
+# Earlier cycles keep the palette they were published with.
+PLAIN_STYLE_KEYS = _style_keys(look=False)
+LEGACY_STYLE_KEYS = np.setdiff1d(PLAIN_STYLE_KEYS, [int(colour[1:], 16) for colour in KIM_LAYOUT_COLORS])
 
 
 def style_keys(cycle=None):
-    return LEGACY_STYLE_KEYS if cycle is not None and not kim_layout_enabled(cycle) else STYLE_KEYS
+    if cycle is None or kim_look_enabled(cycle):
+        return STYLE_KEYS
+    return PLAIN_STYLE_KEYS if kim_layout_enabled(cycle) else LEGACY_STYLE_KEYS
 
 
 def _solid_keys(keys):

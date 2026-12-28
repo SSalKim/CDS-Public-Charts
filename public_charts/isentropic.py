@@ -27,6 +27,9 @@ BARB_COLOR = "#8b0000"
 # Pressure contours by surface (lowest theta: line step, bold step, label step in hPa). The upper surfaces are
 # nearly level, so KMA draws them more closely; read off its KIM charts (265-300 K and 345 K).
 CONTOURS = ((330, (4, 16, 8)), (315, (10, 40, 20)), (0, (20, 80, 40)))
+# KIM charts of 2026122700: 320 K still has the wider step.
+KIM_LOOK_CONTOURS = ((330, (4, 16, 8)), (325, (10, 40, 20)), (0, (20, 80, 40)))
+KIM_LOOK_CANVAS = (648, 735)
 # H and L: highest and lowest pressure within the radius, standing out by this share of the line step.
 CENTER_RADIUS_KM, CENTER_PROMINENCE, CENTER_SPACING_KM, CENTER_LIMIT = 110, .3, 200, 5
 PV_LEVELS = np.arange(0, 10.01, .5)
@@ -160,8 +163,8 @@ def on_surface(latitude, longitude, fields, surface_pressure, theta):
             "valid": valid}
 
 
-def contour_steps(theta):
-    return next(steps for lowest, steps in CONTOURS if theta >= lowest)
+def contour_steps(theta, look=False):
+    return next(steps for lowest, steps in (KIM_LOOK_CONTOURS if look else CONTOURS) if theta >= lowest)
 
 
 def centers(field, pressure, step, high):
@@ -172,9 +175,16 @@ def centers(field, pressure, step, high):
     return P.spaced_centers(found, field["latitude"], field["longitude"], CENTER_SPACING_KM, CENTER_LIMIT)
 
 
-def draw(field, theta, cycle, hour, model_name, source_note, *, scale=1):
+def draw(field, theta, cycle, *arguments, **options):
+    """One Korea chart; see ``draw_chart``."""
+    from .plotter import PUBLIC_PROFILE, chart_settings
+    with chart_settings(cycle, PUBLIC_PROFILE):
+        return draw_chart(field, theta, cycle, *arguments, **options)
+
+
+def draw_chart(field, theta, cycle, hour, model_name, source_note, *, scale=1):
     """One Korea chart (RGB image), ``scale`` times the size of the public charts."""
-    from . import plotter as P, chart_style as S
+    from . import kim_map, plotter as P, chart_style as S
     from .dates import parse_cycle
     import cartopy.crs as ccrs
     import cartopy.feature as cfeature
@@ -187,7 +197,10 @@ def draw(field, theta, cycle, hour, model_name, source_note, *, scale=1):
     from PIL import Image
     from scipy.interpolate import RegularGridInterpolator    # not installed where the ingest runs
     from scipy.ndimage import gaussian_filter
-    spec, layout = S.map_spec("hkor", cycle, S.PUBLIC_PROFILE), S.kim_layout("hkor", "gph500")
+    look, spec = S.kim_look_enabled(cycle), S.map_spec("hkor", cycle, S.PUBLIC_PROFILE)
+    layout = {**S.kim_layout("hkor", "ept850", look=True), "canvas": KIM_LOOK_CANVAS} if look else S.kim_layout("hkor", "gph500")
+    pixel = 72/layout["dpi"]        # points per canvas pixel
+    shore = S.KIM_LOOK_COASTS["hkor"]["shore"]*pixel if look else .5
     canvas, plate, projection = layout["canvas"], ccrs.PlateCarree(), P.map_projection(spec)
     dpi = 160*scale
     figure = plt.figure(figsize=tuple(round(size*dpi/layout["dpi"])/dpi for size in canvas), dpi=dpi)
@@ -201,17 +214,27 @@ def draw(field, theta, cycle, hour, model_name, source_note, *, scale=1):
     ax.set_facecolor("white")
     def line_feature(category, name, resolution):
         ax.add_feature(cfeature.NaturalEarthFeature(category, name, resolution, edgecolor="black", facecolor="none"),
-                       linewidth=.5, zorder=4)
+                       linewidth=shore, zorder=4)
     line_feature("physical", "coastline", "10m")
     line_feature("cultural", "admin_0_boundary_lines_land", "50m")
-    ax.add_geometries(P.korean_admin_boundaries(), crs=plate, edgecolor="black", facecolor="none", linewidth=.45, zorder=4.2)
-    grid = ax.gridlines(crs=plate, draw_labels={"top": "x", "bottom": "x", "left": "y", "right": "y"}, linewidth=S.GRID_WIDTH,
-                        color=S.GRID_COLOR, linestyle=S.GRID_DASHES, x_inline=False, y_inline=False)
+    ax.add_geometries(P.korean_admin_boundaries(), crs=plate, edgecolor="black", facecolor="none",
+                      linewidth=shore if look else .45, zorder=4.2)
+    sides = {"top": "x", "bottom": "x", "left": "y", "right": "y"}
+    grid = ax.gridlines(crs=plate, draw_labels=False if look else sides, linewidth=S.GRID_WIDTH,
+                        color=S.GRID_COLOR, linestyle=S.KIM_LOOK_GRID_DASHES if look else S.GRID_DASHES, x_inline=False, y_inline=False)
     grid.xlocator, grid.ylocator = FixedLocator(np.arange(100, 160, 5)), FixedLocator(np.arange(20, 60, 5))
     grid.xpadding = grid.ypadding = -3
     grid.rotate_labels = False
     grid.xlabel_style = grid.ylabel_style = {"size": 6.7, "color": "#555555"}
+    if look:
+        for spine in ax.spines.values():
+            spine.set_snap(False)
+            spine.set_zorder(50)
+            spine.set_color(S.KIM_LOOK_FRAME)
+            spine.set_linewidth(pixel)
+        kim_map.draw_edge_names(figure, projection, spec, layout, step=5, size=S.KIM_LOOK_EDGE_NAMES["hkor"], above=ax.get_zorder())
 
+    marks = S.KIM_LOOK_MARKS["hkor"]
     latitude, longitude, valid = field["latitude"], field["longitude"], field["valid"]
     points = projection.transform_points(plate, *np.meshgrid(longitude, latitude))
     x, y = points[..., 0], points[..., 1]
@@ -222,11 +245,16 @@ def draw(field, theta, cycle, hour, model_name, source_note, *, scale=1):
     share = np.maximum(gaussian_filter(valid.astype(float), sigma), 1e-6)
     pressure = gaussian_filter(np.where(valid, field["pressure"], 0), sigma)/share
     if valid.any():
-        step, thick, labelled = contour_steps(theta)
+        step, thick, labelled = contour_steps(theta, look)
+        weights = {name: width*pixel for name, width in S.KIM_LOOK_CONTOURS["hkor"].items()} if look else {"thick": 1.2, "thin": .55}
         shown = np.ma.masked_where(~valid, pressure)
         lines = ax.contour(x, y, shown, levels=range(100, 1100, step), colors="black", zorder=5,
-                           linewidths=[1.2 if level % thick == 0 else .55 for level in range(100, 1100, step)])
-        ax.clabel(lines, [level for level in lines.levels if level % labelled == 0], fmt="%.0f", fontsize=8.5,
+                           linewidths=[weights["thick" if level % thick == 0 else "thin"] for level in range(100, 1100, step)])
+        if look:
+            fits = lines.print_label
+            lines.print_label = lambda line, width: fits(line, width) and S.roomy(line, figure.dpi/layout["dpi"])
+        ax.clabel(lines, [level for level in lines.levels if level % labelled == 0], fmt="%.0f",
+                  fontsize=marks["contour"]*pixel if look else 8.5,
                   inline=True, inline_spacing=2)
 
     row_degrees, column_degrees = S.barb_spacing("hkor", cycle)
@@ -244,8 +272,18 @@ def draw(field, theta, cycle, hour, model_name, source_note, *, scale=1):
     # The mark, letter and value of plotter's centers (its fs() is 1.25 on the Korea map), in the MSLP chart's colours.
     halo = [withStroke(linewidth=1.2, foreground=(1, 1, 1, .7))]
     for letter, color, high in (("H", "blue", True), ("L", "red", False)):
-        for _, j, i, value in centers(field, pressure, contour_steps(theta)[0], high):
+        for _, j, i, value in centers(field, pressure, contour_steps(theta, look)[0], high):
             if spec["xlim"][0] < x[j, i] < spec["xlim"][1] and spec["ylim"][0] < y[j, i] < spec["ylim"][1]:
+                if look:
+                    for size, face, edge in ((marks["ring"], "none", .5), (marks["dot"], color, 0)):
+                        ax.add_artist(Line2D([x[j, i]], [y[j, i]], color=color, marker="o", markersize=size*pixel,
+                                             markerfacecolor=face, markeredgewidth=edge*pixel, zorder=9))
+                    for text, offset, size, family in ((letter, marks["mark_up"], marks["mark"], S.KMA_SERIF),
+                                                       (f"{value:.0f}", -marks["value_down"], marks["value"], S.KIM_LOOK_SANS)):
+                        ax.annotate(text, (x[j, i], y[j, i]), xytext=(0, offset*pixel), textcoords="offset points", color=color,
+                                    family=family, fontsize=size*pixel, ha="center", va="baseline", zorder=9,
+                                    annotation_clip=False, clip_on=True).set_clip_box(ax.bbox)
+                    continue
                 for marker, size in (("o", S.CENTER_MARKER_SIZE), ("x", S.CENTER_MARKER_SIZE*.7)):
                     ax.add_artist(Line2D([x[j, i]], [y[j, i]], color=color, marker=marker, markersize=size, markerfacecolor="none",
                                          markeredgewidth=S.CENTER_MARKER_WIDTH, zorder=9))
@@ -257,19 +295,23 @@ def draw(field, theta, cycle, hour, model_name, source_note, *, scale=1):
     bar_axes = figure.add_axes(axes_box(layout["bar"]))
     colors = ScalarMappable(BoundaryNorm(PV_LEVELS, len(PV_COLORS)), ListedColormap(PV_COLORS))
     bar = figure.colorbar(colors, cax=bar_axes, ticks=PV_LEVELS, drawedges=True)
-    bar.dividers.set_linewidth(.4)
-    bar.outline.set_linewidth(.4)
-    bar_axes.tick_params(length=0, pad=1.5)
-    bar_axes.set_yticks(PV_LEVELS, [f"{level:.1f}" if level < 10 else "10" for level in PV_LEVELS], size=7.2, weight="bold",
+    bar.dividers.set_linewidth(pixel if look else .4)
+    bar.outline.set_linewidth(pixel if look else .4)
+    if look:
+        bar.dividers.set_color(S.KIM_LOOK_DIVIDER)
+        bar.outline.set_edgecolor(S.KIM_LOOK_FRAME)
+    bar_axes.tick_params(length=0, pad=pixel if look else 1.5)
+    bar_axes.set_yticks(PV_LEVELS, [f"{level:.1f}" if look or level < 10 else "10" for level in PV_LEVELS],
+                        size=S.KIM_TYPE["hkor"]["bar"]*pixel if look else 7.2, weight="bold",
                         family=P.KMA_SERIF)
-    style = S.KIM_TYPE["hkor"]
+    style = (S.KIM_LOOK_TYPE if look else S.KIM_TYPE)["hkor"]
     for text, part, color in ((model_name, "model", "#0000ff"),
                               (f"PV and Pressure at Isentropic Field ({theta} K)", "title", "black")):
         P.kma_text(figure, canvas, text, style[part], P.KMA_SERIF, weight="bold", x=style[part]["x"],
                    baseline=style[part]["baseline"], color=color, gid=part, limit=canvas[0]-2)
-    P.kma_time_footer(figure, canvas, style, parse_cycle(cycle), hour)
+    (P.kim_time_footer if look else P.kma_time_footer)(figure, canvas, style, parse_cycle(cycle), hour)
     for place, align, text in ((.01, "left", "Plotted by WooJin Kim\n"+source_note), (.99, "right", "Chart style inspired by KMA")):
-        ax.text(place, .008, text, transform=ax.transAxes, fontsize=5.9, color="#333333", ha=align, va="bottom", zorder=10,
+        ax.text(place, .008, text, transform=ax.transAxes, fontsize=5.9, family="DejaVu Sans", color="#333333", ha=align, va="bottom", zorder=10,
                 bbox={"facecolor": "white", "edgecolor": "none", "alpha": .65, "pad": 1})
     figure.canvas.draw()
     image = Image.fromarray(np.asarray(figure.canvas.buffer_rgba())).convert("RGB")

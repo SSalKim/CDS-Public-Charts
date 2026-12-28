@@ -1,4 +1,6 @@
 """Lightweight rendering contract, shared with the image cache."""
+import numpy as np
+
 STYLE_VERSION = 17
 PUBLIC_PROFILE = "cds-public-v6"
 ASIA_LAYOUT_CUTOVER = "2026111606"
@@ -89,10 +91,9 @@ LEGACY_MAP_AXES = {"hkor": (.004, .052, .926, .896)}
 LEGACY_WINTER_COMPOSITE_SIZES = {False: (1750, 660), True: (600, 2000)}
 
 
-def kim_layout(domain, product, panel=False):
-    if panel:
-        return KIM_LAYOUT["panel"]
-    return {**KIM_LAYOUT[domain], **KIM_PRODUCT_LAYOUT.get((domain, product), {})}
+def kim_layout(domain, product, panel=False, look=False):
+    layout = KIM_LAYOUT["panel"] if panel else {**KIM_LAYOUT[domain], **KIM_PRODUCT_LAYOUT.get((domain, product), {})}
+    return {**layout, "bar": KIM_LOOK_BARS[layout["bar"]]} if look else layout
 
 
 def public_image_size(domain, product=None, cycle=KIM_LAYOUT_CUTOVER):
@@ -133,6 +134,74 @@ KIM_TYPE = {
               "footer": {"size": 15.09, "xscale": .752, "baselines": (645, 660), "x": 3, "date_x": 47, "right": 546},
               "bar": 13.3, "note": {"size": 11., "xscale": 1., "yscale": .88, "x": 307, "line": 10}},
 }
+
+
+# KMA's KIM look (user, 2026-12-28), whole cycles only: measured on KMA's KIM charts of 2026122700, all sizes in
+# canvas pixels. Wind barbs and the streamline method stay as they were, and so does the last dark green of the
+# snow panels (user).
+KIM_LOOK_CUTOVER = "2026123000"
+
+
+def kim_look_enabled(cycle, profile=PUBLIC_PROFILE):
+    return profile == PUBLIC_PROFILE and cycle is not None and cycle >= KIM_LOOK_CUTOVER
+
+
+# Helvetica's metrics, as KMA's footer and numbers (bundled in public_charts/fonts, GUST Font License).
+KIM_LOOK_SANS = "TeX Gyre Heros"
+# Colour bars: KMA's outline is one gray pixel and its divisions one black pixel, so the boxes sit on pixel centres.
+KIM_LOOK_BARS = {(867, 22, 881, 618): (867.5, 23.1, 880.5, 617.2), (870, 22, 885, 618): (871.5, 23.1, 883.5, 617.4),
+                 (870, 21, 885, 617): (871.5, 22.1, 883.5, 616.4), (874, 21, 887, 617): (874.5, 22.1, 887.5, 616.5),
+                 (611, 35, 621, 697): (611.5, 35.5, 620.5, 696.7), (612, 35, 622, 697): (612.5, 35.7, 621.5, 696.7),
+                 (553, 33, 561, 630): (552.5, 33.5, 560.5, 629.2)}
+KIM_LOOK_FRAME, KIM_LOOK_DIVIDER = "#7e7e7e", "#202020"
+# Footer: each block is one string that ends at a fixed column ("valid_right", "right"), as KMA's.
+# "short" replaces the baselines on 660 px canvases; "up" lifts the threshold note above the first footer row.
+KIM_LOOK_TYPE = {
+    "hkor": {**KIM_TYPE["hkor"], "footer": {"size": 16.6, "xscale": .8308, "baselines": (714, 731), "x": 1,
+                                            "valid_right": 229, "right": 603}},
+    "asia": {**KIM_TYPE["asia"], "footer": {"size": 19., "xscale": .8351, "baselines": (638, 657), "short": (637, 656),
+                                            "x": 2, "valid_right": 263, "right": 856},
+             "note": {**KIM_TYPE["asia"]["note"], "x": 448, "up": 8}},
+    "panel": {**KIM_TYPE["panel"], "footer": {"size": 15.4, "xscale": .8113, "baselines": (645, 660), "x": 3,
+                                              "valid_right": 208, "right": 545},
+              "note": {**KIM_TYPE["panel"]["note"], "up": 5}},
+}
+# Centres (letter above, value below a ring with a dot), extreme values and contour numbers.
+KIM_LOOK_MARKS = {
+    "asia": {"mark": 25.7, "mark_up": 3.6, "value": 19.5, "value_down": 22.5, "number": 19.5, "number_down": 19.,
+             "contour": 15.5, "ring": 4., "dot": 1.2},
+    "hkor": {"mark": 18., "mark_up": 2.3, "value": 16., "value_down": 19.2, "number": 16., "number_down": 19.2,
+             "contour": 14., "ring": 3., "dot": .9},
+    "panel": {"mark": 16.2, "mark_up": 2., "value": 14.4, "value_down": 17., "number": 14.4, "number_down": 17.,
+              "contour": 12.6, "ring": 2.7, "dot": .8},
+}
+KIM_LOOK_CONTOURS = {"asia": {"thin": .75, "thick": 1.35}, "hkor": {"thin": .9, "thick": 1.75}}
+KIM_LOOK_COASTS = {"asia": {"shore": 1.75, "border": .85}, "hkor": {"shore": .8}, "panel": {"shore": 1.}}
+KIM_LOOK_EDGE_NAMES = {"asia": 9.5, "hkor": 9.5, "panel": 8.8}
+KIM_LOOK_GRID_DASHES = (0, (3., 4.2))
+KIM_LOOK_HATCH_WIDTH = .4
+# Korea streamlines: line density, and spacing of their heads (Asia keeps both).
+KIM_LOOK_STREAM_DENSITY = 2.8
+KIM_LOOK_ARROW_LATTICE = 24
+# Theta-e colour bar, averaged over six KIM charts.
+KIM_LOOK_THETA_COLORS = (
+    "#8166ff", "#9981ff", "#b39bff", "#cdb5ff", "#e5cbff", "#5ae54c", "#66f366", "#9bff81", "#cdffb3", "#4cb5ff",
+    "#66cdff", "#99e5ff", "#cdf3ff", "#99b3f9", "#b2c6ff", "#c7d9ff", "#d9ebff", "#b5e581", "#cff38d", "#e5ff99",
+    "#ffff91", "#ffef90", "#fbdd83", "#fdd482", "#fec483", "#ffaf6b", "#ff8b4d", "#fe883f", "#fe6222")
+# No number on a contour that rings a smaller area than this (square pixels, about 35 x 35), nor on an open one
+# shorter than the ring around such an area (user, 2026-12-28: every labelled field).
+LABEL_MIN_AREA = 1200
+
+
+def roomy(line, scale=1.):
+    """Whether a contour line (screen points, ``scale`` of them to a canvas pixel) has room for a number."""
+    points = np.asarray(line, float)/scale
+    if len(points) < 3:
+        return False
+    x, y = (points-points[0]).T
+    if np.hypot(x[-1], y[-1]) > 1.:
+        return bool(np.hypot(np.diff(x), np.diff(y)).sum() >= 2*np.sqrt(np.pi*LABEL_MIN_AREA))
+    return bool(abs(np.dot(x[:-1], y[1:])-np.dot(x[1:], y[:-1]))/2 >= LABEL_MIN_AREA)
 
 
 def precipitation_threshold(cycle,hours=3):
@@ -389,8 +458,10 @@ def kma_center_rule(domain, kind):
     return KMA_CENTER_RULES[domain][kind]
 
 
-def kma_numeric_rule(domain, kind):
-    return KMA_NUMERIC_RULES[domain][kind]
+def kma_numeric_rule(domain, kind, look=False):
+    rule = KMA_NUMERIC_RULES[domain][kind]
+    # KMA's Korea vorticity values have no lower limit.
+    return {**rule, "minimum": 0} if look and (domain, kind) == ("hkor", "vorticity") else rule
 
 
 def numeric_extrema_parameters(domain, kind, model_id=None):
@@ -454,7 +525,7 @@ def seasonal_products(products,cycle):
 KIM_HEIGHT_ANCHORS = {700: 3000, 850: 1500, 925: 810}
 
 
-def contour_steps(domain, level, profile=None, kma=False, refine=False):
+def contour_steps(domain, level, profile=None, kma=False, refine=False, look=False):
     korea = domain == "hkor"
     height = (30 if korea else 60) if level == 500 else (60 if level in (200, 300) else 30)
     steps = {"height": height,
@@ -490,4 +561,6 @@ def contour_steps(domain, level, profile=None, kma=False, refine=False):
         elif level==500 and korea:
             # KIM Korea 500 hPa: 30 m contours bold every 120 m from 5580 m; isotherms bold every 4 C.
             steps.update(height_major=120,temperature_major=4,temperature_anchor=0)
+            if look:        # KIM 2026122700: bold every 60 m and 2 C
+                steps.update(height_major=60,height_anchor=5580,temperature_major=2)
     return steps
