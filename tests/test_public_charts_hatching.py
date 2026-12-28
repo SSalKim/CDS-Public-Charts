@@ -73,6 +73,20 @@ class PaletteTests(unittest.TestCase):
         self.assertLessEqual(abs(kept[rows]-line).max(), 6)
         self.assertTrue((kept[203] == SHADE).all())
 
+    def test_hatch_colours_do_not_depend_on_the_rest_of_the_chart(self):
+        square = np.asarray(hatched("---", True))
+        centre = np.array([103, 193, 143])          # 44% of the green on the lightest rain shade
+        for seed in range(3):
+            random = np.random.default_rng(seed)
+            around = random.integers(0, 256, (150, 270, 3))
+            around[:60] = centre+random.integers(-12, 13, (60, 270, 3))     # near misses must not take the lines
+            chart = Image.fromarray(np.vstack([around.clip(0, 255).astype(np.uint8), square]))
+            kept = np.asarray(producer.palette_quantize(chart, common=producer.PANEL_COMMON_COLORS)).astype(int)
+            self.assertLessEqual(len(np.unique(kept.reshape(-1, 3), axis=0)), producer.PALETTE_COLORS)
+            green = lines(Image.fromarray(kept[150:].astype(np.uint8)), "---")
+            self.assertEqual(len(green), 46)
+            self.assertTrue((green == centre).all())
+
     def test_only_joined_panels_ask_for_common_colours(self):
         panels = [Image.new("RGB", (20, 20))]*3
         self.assertEqual(producer.compose(panels, False, S.KIM_LOOK_CUTOVER).info["panels"], 3)

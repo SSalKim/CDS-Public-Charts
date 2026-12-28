@@ -98,7 +98,9 @@ PALETTE_COLORS = 256
 PALETTE_FIXED = 128  # colours kept exactly: reserved ones first, then the most frequent
 # Never more reserved colours than this, so anti-aliased edges keep at least 64 entries.
 PALETTE_RESERVED_MAX = 192
-PANEL_COMMON_COLORS = 24  # palette entries for the hatch lines and other thin lines of the winter panels
+PANEL_COMMON_COLORS = 24  # palette entries for the thin lines of the winter panels
+HATCH_COLORS_MAX = 40  # palette entries for hatch lines, at most
+HATCH_SHARE = .44  # of the hatch colour in the centre pixel of a hatch line, the same on every shade (hatching.py)
 LEGEND_SOFT_COLORS = 32  # palette entries for the soft edges of the colour bars and their numbers
 _RGB_KEY = np.array([65536, 256, 1], dtype=np.int64)
 
@@ -195,6 +197,28 @@ def common_colours(colours, counts, size):
     return np.rint(means[np.argsort(-weight, kind="stable")[:size]]).astype(np.int64)
 
 
+def _near(colours, look, reach):
+    """Indices of the colours within ``reach`` levels of ``look`` in every channel; ``colours`` are sorted by red."""
+    start, stop = np.searchsorted(colours[:, 0], (look[0] - reach, look[0] + reach + 1))
+    return start + np.flatnonzero((np.abs(colours[start:stop] - look) <= reach).all(1))
+
+
+def hatch_colours(colours, counts, size=HATCH_COLORS_MAX):
+    """What the hatch lines, and the crossings of the green ones over the magenta ones, look like on each shade of
+    the chart (``colours``, sorted, used ``counts`` times): computed, so they are the same in every lead time (12-29, user)."""
+    from . import chart_style as style
+    shades = [int(shade[1:], 16) for shade in ("#ffffff", *style.PUBLIC_RAIN_COLORS, *style.PUBLIC_SNOW_COLORS,
+                                               style.PUBLIC_SNOW_OVER)]
+    shades = _rgb(np.array(list(dict.fromkeys(shades)), dtype=np.int64)).astype(float)
+    magenta, green = _rgb(np.array([int(line[1:], 16) for line in (style.KMA_SNOW_HATCH, style.WINTER_HATCH_COLOR)]))
+    crossed = shades + HATCH_SHARE*(magenta - shades)
+    looks = np.vstack([crossed, *(under + HATCH_SHARE*(green - under) for under in (shades, crossed))])
+    looks = np.rint(looks).astype(np.int64)
+    used = np.array([counts[_near(colours, look, 6)].sum() for look in looks])
+    order = np.argsort(-used, kind="stable")[:size]
+    return looks[order[used[order] >= 60]]
+
+
 def palette_quantize(frame, reserved_keys=None, legends=(), common=0):
     """Reduce a chart to 256 colours without changing any designed colour.
 
@@ -214,8 +238,9 @@ def palette_quantize(frame, reserved_keys=None, legends=(), common=0):
     ``legends`` (left, top, right, bottom) are the colour bars: they take their colours from ``legend_keys``
     only, so they do not change with the map (12-29: their edges changed by up to 66/255 between lead times).
 
-    ``common`` entries go to the most used groups of leftover colours. Without them the hatch lines of the winter
-    panels fell to whatever entry was nearest, up to 40/255 away, sometimes two different ones in one hatch (12-29).
+    ``common`` (winter panels): the hatch lines get their computed colours, and this many entries go to the most used
+    groups of leftover colours. Before, the hatch lines fell to whatever entry was nearest, up to 40/255 away,
+    sometimes two different ones in one hatch (12-29).
     """
     pixels = np.asarray(frame.convert("RGB"))
     keys = pixels.reshape(-1, 3).astype(np.int64) @ _RGB_KEY
@@ -231,9 +256,20 @@ def palette_quantize(frame, reserved_keys=None, legends=(), common=0):
     order = np.argsort(-counts, kind="stable")
     first = order[reserved[order]][:max(0, PALETTE_RESERVED_MAX - len(legend))]
     others = order[~np.isin(order, first)]
-    kept = np.concatenate([first, others[:max(0, PALETTE_FIXED - len(first))]])
-    leftover = others[max(0, PALETTE_FIXED - len(first)):]
+    hatched = np.empty((0, 3), dtype=np.int64)
+    if common:
+        colours = _rgb(unique)
+        hatched = hatch_colours(colours, counts, min(HATCH_COLORS_MAX, PALETTE_COLORS - len(first) - len(legend)))
+        # No other entry next to a hatch colour, or one hatch would again show two.
+        close = np.zeros(len(unique), dtype=bool)
+        for look in hatched:
+            close[_near(colours, look, 10)] = True
+        others = others[~close[others]]
+    frequent = max(0, PALETTE_FIXED - len(first) - len(hatched))
+    kept = np.concatenate([first, others[:frequent]])
+    leftover = others[frequent:]
     fixed = _rgb(np.union1d(unique[kept], legend) if boxes else unique[kept])
+    fixed = np.vstack([fixed, hatched])
     rest = _rgb(unique[leftover])
     # Weight leftover colours by area, capped so a large near-fill cannot take every slot.
     # Pillow's MAXCOVERAGE palette of those colours, computed without building and mapping the image.
