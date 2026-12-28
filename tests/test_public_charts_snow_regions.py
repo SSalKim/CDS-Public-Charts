@@ -116,7 +116,7 @@ class SnowRegionTests(unittest.TestCase):
         def capture(figure):
             if hasattr(figure,"axes"):
                 for artist in figure.axes[0].collections:
-                    if artist.get_gid() in {"snow-area-hatch","shaded-field"}:
+                    if artist.get_gid() in {"snow-area-hatch","shaded-field","pure-snow-hatch"}:
                         paths[artist.get_gid()]=[p.deepcopy() for p in artist.get_paths()]
             close(figure)
         # User rule (12-28): the magenta area of panel 1 is always the snowfall area of panel 2, in every look.
@@ -139,6 +139,22 @@ class SnowRegionTests(unittest.TestCase):
                 self.assertGreater(len(hatch.vertices),0)
                 np.testing.assert_array_equal(hatch.vertices,shaded.vertices)
                 np.testing.assert_array_equal(hatch.codes,shaded.codes)
+        # As on KMA's charts (user, 12-28): where the snow is pure, the green hatch ends on the magenta edge, even if
+        # the light snow or the dry cell just outside counts as mixed. Mixed cells inside are left out.
+        def hatches(share):
+            paths.clear()
+            with patch("cartopy.mpl.geoaxes.GeoAxes.add_feature"), \
+                 patch.object(plotter,"korean_admin_boundaries",return_value=[]), \
+                 patch.object(plotter.plt,"close",side_effect=capture):
+                plotter.render({**arrays,"pure_snow_share":share},policy.PURE_SNOW_CUTOVER,24,"acptot","hkor",None,
+                               accumulation=arrays["precipitation"],precipitation_field="precipitation",
+                               profile=PUBLIC_PROFILE,return_frame=True)
+            return paths["pure-snow-hatch"][0],paths["snow-area-hatch"][0]
+        green,magenta=hatches(np.where(snow>=.25,1.,.5))
+        np.testing.assert_array_equal(green.vertices,magenta.vertices)
+        self.assertEqual(len(hatches(np.full_like(snow,.9))[0].vertices),0)
+        green,magenta=hatches(np.where(y>38,1.,.5))
+        self.assertTrue(0<np.ptp(green.vertices[:,1])<np.ptp(magenta.vertices[:,1]))
 
     def test_snow_cut_by_the_rain_area_is_outlined_only_where_shaded(self):
         latitude,longitude=np.linspace(29,45,35),np.linspace(115,138,45)
