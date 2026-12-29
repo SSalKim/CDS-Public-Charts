@@ -196,9 +196,10 @@ class ThreeHourly(unittest.TestCase):
     def test_label(self):
         def label(cycle, hour, product):
             return policy.interpolated_label("aifs", cycle, hour, product)
-        self.assertEqual(label(START, 3, "gph500"), "3h interpolated")
+        self.assertEqual(label(START, 3, "gph500"), ai3h.LABEL)
+        self.assertEqual(label(START, 3, "surfce"), ai3h.LABEL)
         self.assertIsNone(label(START, 6, "gph500"))
-        self.assertEqual(label(START, 6, "surfce"), "3h interpolated")
+        self.assertEqual(label(START, 6, "surfce"), ai3h.LABEL+" (precip. only)")
         self.assertIsNone(label(START, 90, "surfce"))
         self.assertIsNone(label(BEFORE, 6, "surfce"))
 

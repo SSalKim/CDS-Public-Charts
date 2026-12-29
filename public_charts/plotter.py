@@ -1997,12 +1997,6 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
                 if diagnostic_label and product in snow_products:
                     kma_text(figure,canvas,diagnostic_label,note,KMA_SERIF,weight="bold",center=note["x"],
                              baseline=top_row+note["line"],color="navy",gid="diagnostic-snow-note")
-            if interpolated_label:
-                # Always the third row, under the threshold note and "Diagnostic" (user, 12-28).
-                note=type_style["note"]
-                kma_text(figure,canvas,interpolated_label,note,KMA_SERIF,weight="bold",center=note["x"],
-                         baseline=type_style["footer"]["baselines"][0]-note.get("up",0)+2*note["line"],color="navy",
-                         gid="interpolated-note")
         else:
             title_y = pos.y1 + .005
             typography = heading_style(domain, cycle, profile)
@@ -2040,6 +2034,8 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
         if source_note:
             note_y=.008 if korea else .012
             source_note="Plotted by WooJin Kim\n"+source_note.replace("Data Sourced from","Data sourced from",1)
+            if interpolated_label:
+                source_note+="\n"+interpolated_label      # one place for every product (user, 12-29)
             ax.text(.01, note_y, source_note, transform=ax.transAxes, family="DejaVu Sans", fontsize=fs(4.7 if korea else 5.6),
                     color="#333333", ha="left", va="bottom", zorder=10, gid="source-note",
                     bbox={"facecolor":"white", "edgecolor":"none", "alpha":source_note_alpha(cycle,profile), "pad":1})
