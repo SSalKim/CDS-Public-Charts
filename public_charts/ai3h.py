@@ -10,6 +10,7 @@ same result, so the Asia and Korea maps agree. The chart runs hand the Korea par
 between two hours stays for display only. After the charts' 84 h the guidance runs the network itself, to 240 h
 (policy.ai_3h_long).
 """
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta
 import json
@@ -29,6 +30,7 @@ LAST_HOUR = 84          # the last 3-hourly lead's window ends here
 GUIDANCE_LAST_HOUR = 240    # the same for the weekly guidance
 GIVE_UP_SECONDS = 600       # the guidance's own window fails this long although its source is there: NotStaged
 STEP = 6
+AIFS_READERS = 4
 SHARED_ENV = "PUBLIC_CHARTS_AI3H_DIR"     # one directory of results for every lead a machine draws
 GRAVITY = 9.80665        # the charts' geopotential is in m2/s2, the network's height in m
 ROWS, COLUMNS = 304, 672
@@ -361,7 +363,13 @@ class Interpolator:
         """{network name: field on the area} of one published hour."""
         from . import grib_stage
         def read():
-            found = self.native(cycle, hour, {chart_name(name) for name in names})
+            wanted = sorted(chart_name(name) for name in names)
+            found = self.native(cycle, hour, set(wanted if self.provider.model != "aifs" else wanted[:1]))
+            if self.provider.model == "aifs":       # one request a field from open data, which has no request limit
+                with ThreadPoolExecutor(AIFS_READERS) as pool:
+                    for part in pool.map(lambda i: self.native(cycle, hour, set(wanted[1+i::AIFS_READERS])),
+                                         range(AIFS_READERS)):
+                        found.update(part)
             return {name: cut(found[chart_name(name)])/(GRAVITY if name.startswith("gh") else 1) for name in names}
         shared = os.environ.get(SHARED_ENV) if grib_stage.READER is None else None
         if shared:      # a file serves four windows; one lead after another would read it again for each
