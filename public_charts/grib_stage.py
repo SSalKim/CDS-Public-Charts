@@ -294,7 +294,7 @@ class Reader:
         """True when the charts have staged anything for this hour."""
         return bool(self.load(model, cycle, hour))
 
-    def lookup(self, url, byte_range, cycle, hour, key):
+    def lookup(self, url, byte_range, cycle, hour, key, count=True):
         path = relative(url)
         model = path and model_of(path)
         if not model or not wanted(key):
@@ -302,7 +302,9 @@ class Reader:
         entries = self.load(model, cycle, hour)
         field = entries.get(entry_id(path, byte_range, key)) if entries else None
         with self.lock:
-            if field is None:
+            if not count:
+                pass
+            elif field is None:
                 self.misses += 1
             else:
                 self.hits += 1
@@ -315,6 +317,11 @@ class Reader:
 
 RECORDER = None
 READER = None
+
+
+def held(url, byte_range, cycle, hour, key):
+    """True when ``decode_message`` will take this field from the stage, not from its source."""
+    return READER is not None and READER.lookup(url, byte_range, cycle, hour, key, count=False) is not None
 
 
 def _inside(bounds, box=BOX):
@@ -351,15 +358,21 @@ def icon_lookup(url, cycle, hour, parameter, level, bounds):
 def recorder_from_env(env=None):
     """The chart processes' recorder, when R2 is configured and staging is on (else None)."""
     global RECORDER
+    if RECORDER is None:
+        RECORDER = new_recorder(env)
+    return RECORDER
+
+
+def new_recorder(env=None):
+    """A recorder of its own (the coordinator stages what the helper sends), or None as above."""
     env = os.environ if env is None else env
-    if RECORDER is not None or not enabled(env):
-        return RECORDER
+    if not enabled(env):
+        return None
     if not all(env.get("PUBLIC_CHARTS_R2_" + name) for name in ("ACCOUNT_ID", "ACCESS_KEY_ID", "SECRET_ACCESS_KEY", "BUCKET")):
         return None
     from . import r2
     from .meteogram.collector import R2Storage
-    RECORDER = Recorder(R2Storage(r2.client_from_env(env)))
-    return RECORDER
+    return Recorder(R2Storage(r2.client_from_env(env)))
 
 
 def flush():

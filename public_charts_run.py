@@ -747,6 +747,7 @@ def run(args, store=None):
 
     if getattr(args,"remote_helper",False) and not local:
         from public_charts.artifacts import ArtifactError, GitHubArtifacts
+        from public_charts.grib_stage import new_recorder
         from public_charts.remote import RemoteCoordinator, helper_model_config
         try:
             session = os.environ["GITHUB_RUN_ID"]+"-"+os.environ.get("GITHUB_RUN_ATTEMPT","1")
@@ -760,6 +761,7 @@ def run(args, store=None):
                                   "trial_models":sorted(trial_models-helper_models)}),flush=True)
             remote = RemoteCoordinator(GitHubArtifacts(),session,code_sha,queue,work,consume,minutes=minutes,background=True,
                                        runner=runner,models=helper_models,trial_models=trial_models,relaunches=2,
+                                       stage=new_recorder(),
                                        can_assign=lambda:not budget_blocked and acquired and
                                        (batch_window.deadline is None or time.monotonic()<batch_window.deadline))
             remote.start()

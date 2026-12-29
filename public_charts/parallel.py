@@ -341,6 +341,18 @@ def prefetch_or_defer(fetch, wait_seconds):
     raise error
 
 
+def hand_over(target, raw, staged):
+    """The interpolation (ai3h) the weekly guidance needs from this lead, kept beside the images: a process
+    without R2 access sends both to the coordinator."""
+    from . import ai3h
+    found = ai3h.hand_over(raw/"grib-cache", target["model"], target["cycle"], target["hour"])
+    if found is None:
+        return None
+    path = child_path(staged, "interpolation.npz")
+    shutil.copyfile(found[1], path)
+    return {"hour": found[0], "path": str(path)}
+
+
 def stage_lead(target, work, existing, force=False, raw_override=None, renderer=None, preparation=None):
     """Keep validated WebPs until the coordinator uploads them; never write Drive."""
     from .producer import produce_lead
@@ -402,7 +414,7 @@ def stage_lead(target, work, existing, force=False, raw_override=None, renderer=
         artifacts.append(artifact)
         send("artifact", artifact)
 
-    result, error = {}, None
+    result, error, handed = {}, None, None
     try:
         kwargs = {"force": force, "checkpoint_root": checkpoints}
         if renderer is None:
@@ -422,12 +434,14 @@ def stage_lead(target, work, existing, force=False, raw_override=None, renderer=
         error = error_record(exception)
     finally:
         grib_stage.flush()
+        if grib_stage.RECORDER is None:
+            handed = hand_over(target, raw, staged)
         if not raw_override:
             input_cache.save(work,target,raw)
             if error is None:
                 cleanup_raw(workspace)
         gc.collect()
-    return {"artifacts": artifacts, "result": result, "error": error,
+    return {"artifacts": artifacts, "result": result, "error": error, **({"hand_over": handed} if handed else {}),
             "render_seconds": round(time.monotonic() - started, 3), "pid": os.getpid(),
             "prefetch_seconds": preparation["inputs"]["seconds"] if preparation else 0}
 
