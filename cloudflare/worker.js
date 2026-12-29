@@ -2,7 +2,7 @@ const GITHUB_API = "https://api.github.com";
 const OWNER = "SSalKim";
 const REF = "main";
 const USER_AGENT = "cds-cloudflare-scheduler";
-const SCHEDULER_VERSION = "20261224-weathernext-v9";
+const SCHEDULER_VERSION = "20261229-ensemble-v10";
 const ACTIVE_STATUSES = ["in_progress", "queued", "waiting", "pending", "requested"];
 // Once the production run has been going this long, one more run is dispatched to wait behind
 // it in the workflow's concurrency group, so GitHub starts it as soon as the slot frees instead
@@ -75,6 +75,12 @@ const TARGETS = {
     repo: "CDS-Public-Charts",
     workflow: "meteogram.yml",
     inputs: { command: "weathernext-daily", dry_run: false, minutes: "50" }
+  },
+  // AIFS-ENS charts (12-29), 00/12 UTC only (user). A start with nothing left to draw ends in about a minute.
+  ensemble: {
+    repo: "CDS-Public-Charts",
+    workflow: "ensemble.yml",
+    inputs: { dry_run: false }
   }
 };
 const VERIFY_OBS_MINUTE = 14;
@@ -106,6 +112,15 @@ export function weathernextTargets(scheduledTime) {
     return at.getUTCMinutes() === WEATHERNEXT_HOURLY_MINUTE;
   };
   return [...(due(6) ? ["weathernext"] : []), ...(due(12) ? ["weathernext-daily"] : [])];
+}
+// ECMWF completes a run's AIFS-ENS files 5.9 to 6.6 hours after 00/12 UTC. The ticks after that go on with a run
+// that broke off.
+const ENSEMBLE_WINDOW_MIN = [5 * 60 + 50, 10 * 60];
+export function inEnsembleWindow(scheduledTime) {
+  if (!Number.isFinite(scheduledTime)) return false;
+  const at = new Date(scheduledTime);
+  const age = (at.getUTCHours() * 60 + at.getUTCMinutes()) % (12 * 60);
+  return age >= ENSEMBLE_WINDOW_MIN[0] && age < ENSEMBLE_WINDOW_MIN[1];
 }
 // meteogram.yml's run-name is "Meteogram <command>". The WeatherNext commands have concurrency groups of their
 // own there, so they neither hold up the collector nor wait for it.
@@ -225,7 +240,7 @@ export function createDispatcher(fetcher = fetch, now = () => Date.now()) {
       }
     }
     const weathernext = target.startsWith("weathernext");
-    if (target === "meteogram" || target === "verify-obs" || target === "ecmwf-ingest" || weathernext) {
+    if (target === "meteogram" || target === "verify-obs" || target === "ecmwf-ingest" || target === "ensemble" || weathernext) {
       const recent = await githubRequest(`${base}/runs?per_page=10`, env.GITHUB_TOKEN);
       if (!recent.ok || !Array.isArray(recent.data?.workflow_runs)) {
         return { ok: false, target, skipped: true, status: recent.status,
@@ -233,12 +248,12 @@ export function createDispatcher(fetcher = fetch, now = () => Date.now()) {
       }
       const runs = recent.data.workflow_runs.filter(run => run.status !== "completed" &&
         (weathernext ? runTitle(run) === `Meteogram ${target}` : !runTitle(run).startsWith("Meteogram weathernext")));
-      if (target === "verify-obs" || weathernext) {
+      if (target === "verify-obs" || target === "ensemble" || weathernext) {
         const active = runs.find(run =>
           run.status === "in_progress" || !(now() - Date.parse(run.created_at ?? "") >= STALE_UNSTARTED_MS));
         if (active) {
           return { ok: true, target, skipped: true, run_id: active.id, run_status: active.status,
-            reason: `A ${weathernext ? target : "verify"} run is already active or waiting` };
+            reason: `${target === "verify-obs" ? "A verify" : target === "ensemble" ? "An ensemble" : `A ${target}`} run is already active or waiting` };
         }
       } else {
         const waiting = runs.find(run => run.status !== "in_progress" &&
@@ -280,13 +295,13 @@ export function createDispatcher(fetcher = fetch, now = () => Date.now()) {
     if (!target && request.method === "GET") {
       return Response.json({ ok: true, service: USER_AGENT, version: SCHEDULER_VERSION, crons: CRONS,
         allowedTargets: ["vtg", "cds", "charts", "meteogram", "verify-obs", "ecmwf-ingest",
-          "weathernext", "weathernext-daily", "both", "all"] });
+          "weathernext", "weathernext-daily", "ensemble", "both", "all"] });
     }
     const targets = target === "all" || target === "both" ? ["vtg", "charts"]
       : target === "cds" || target === "vtg" ? ["vtg"] : target === "charts" ? ["charts"]
       : target === "meteogram" ? ["meteogram"] : target === "verify-obs" ? ["verify-obs"]
       : target === "ecmwf-ingest" ? ["ecmwf-ingest"]
-      : target === "weathernext" || target === "weathernext-daily" ? [target] : [];
+      : target === "weathernext" || target === "weathernext-daily" || target === "ensemble" ? [target] : [];
     if (!targets.length) return Response.json({ ok: false, reason: "Unknown target" }, { status: 400 });
     if (request.method !== "POST") {
       return Response.json({ ok: false, reason: "Manual dispatch requires authenticated POST" },
@@ -321,6 +336,7 @@ export function createDispatcher(fetcher = fetch, now = () => Date.now()) {
     if (target === "meteogram" && minute === VERIFY_OBS_MINUTE) items.push("verify-obs");
     if (target === "meteogram" && inIngestWindow(event.scheduledTime)) items.push("ecmwf-ingest");
     if (target === "meteogram") items.push(...weathernextTargets(event.scheduledTime));
+    if (target === "meteogram" && inEnsembleWindow(event.scheduledTime)) items.push("ensemble");
     for (const item of items) {
       ctx.waitUntil(runTarget(item, env).then(result => {
         console.log(JSON.stringify({ event: "scheduler_result", version: SCHEDULER_VERSION, cron: event.cron, ...result }));

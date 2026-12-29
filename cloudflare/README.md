@@ -72,6 +72,8 @@ See [Cloudflare Cron Triggers](https://developers.cloudflare.com/workers/configu
   run is unfinished is skipped. A start without new data ends in about a minute and costs nothing: the
   averages of a run are paid for once, whoever starts the job. No Cron Trigger has to be added.
   Nothing else starts them: GitHub's own schedule ran hours late or not at all.
+- Since `20261229-ensemble-v10` the meteogram trigger also starts `ensemble.yml` (AIFS-ENS charts) on every tick from
+  5 h 50 to 10 h after 00/12 UTC, unless one is unfinished. A start with nothing left to draw ends in about a minute.
 - A queued, waiting, pending or requested run created two or more hours ago is
   treated as a stuck GitHub record and does not block dispatch.
 - One verified empty benchmark record, run `43883299059` (#87), is ignored only
