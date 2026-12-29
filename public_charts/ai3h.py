@@ -150,9 +150,12 @@ def run(values):
     runner, 12-29); the worker budget then found no room for any new lead, and both runners stood idle for 30 min.
     Without it 0.4 GB stay and one run needs 1.3 GB for 3.5 s; the values are the same.
     Freed pages go back before and after the run, not only at the end of the task: reading and decoding the
-    source files leaves about 1 GB of them, and a late lead's snow total runs the network for every step."""
+    source files leaves about 1 GB of them, and a late lead's snow total runs the network for every step.
+    The chart workers of a machine take turns too: one run keeps every core busy, so four at once were no faster
+    (11 s each) and held 6.8 GB together instead of 4.7."""
     from .resources import trim_memory
-    with _run_lock:
+    shared = os.environ.get(SHARED_ENV)
+    with _run_lock, _machine_lock(Path(shared)/"network", None) if shared else nullcontext():
         trim_memory()
         try:
             return network().run(None, {"x": values})[0]
@@ -504,6 +507,24 @@ def _machine_lock(path, client):
                     raise SourceDeferred() from None
                 time.sleep(.1)
         yield                # closing the file releases it, also when the process dies
+
+
+@contextmanager
+def claim(path):
+    """Whether this process may do the work ``path`` stands for: False while another one of this machine does it."""
+    try:
+        import fcntl
+    except ImportError:      # Windows: no lock between processes, everyone does all of it
+        yield True
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a+b") as handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield False
+            return
+        yield True           # closing the file releases it, also when the process dies
 
 
 def _keep(path, arrays):

@@ -65,11 +65,13 @@ def leads(cycle):
 
 
 class KimApi:
-    def __init__(self, session, auth_key, *, sleep=None):
-        """``auth_key``: one key, or several in the order they are used (``apihub_aux.small_keys``)."""
+    def __init__(self, session, auth_key, *, sleep=None, reach=None):
+        """``auth_key``: one key, or several in the order they are used (``apihub_aux.small_keys``). ``reach``: an
+        ``apihub_aux.Reach``, for a caller that has other work while the hub cannot be reached."""
         import time
         self.session, self.keys = session, apihub_aux.key_list(auth_key)
         self.sleep = sleep or time.sleep
+        self.fetch = session.get if reach is None else lambda url, **request: reach.get(session, url, **request)
         self.requests = self.retries = 0
 
     def get(self, cycle, lead, name, *, data="U", area=AREA, reader=None, extra=None):
@@ -80,8 +82,8 @@ class KimApi:
         params = {"group": "KIMG", "data": data, "vars": name, "tmfc": cycle, "hf": str(lead), "dataType": "NC",
                   **area, **(extra or {})}
         reader = reader or read
-        ask = lambda key: self.session.get(apihub_aux.rehost(BASE, key), params={**params, "authKey": key},
-                                           timeout=(10, 40))
+        ask = lambda key: self.fetch(apihub_aux.rehost(BASE, key), params={**params, "authKey": key},
+                                     timeout=(10, 40))
         for attempt in range(ATTEMPTS):
             last = attempt == ATTEMPTS - 1
             try:
