@@ -238,10 +238,16 @@ def grid_note(model, variant=None):
 
 
 def three_hourly(model, cycle):
-    """True where AIFS and AIGFS come 3-hourly to 84 h: the charts' interpolation (ai3h), taken over from their
-    stage so that both show the same values (user, 12-29). Without the stage they stay 6-hourly."""
+    """True where AIFS and AIGFS come 3-hourly (``last_interpolated``): to 84 h the charts' interpolation (ai3h),
+    taken over from their stage so that both show the same values (user, 12-29). Without the stage they stay 6-hourly."""
     from .. import grib_stage
     return policy.ai_3h(model, cycle) and grib_stage.READER is not None
+
+
+def last_interpolated(model, cycle):
+    """End of the 3-hourly AIFS and AIGFS leads. After the charts' 84 h the guidance runs the network itself."""
+    from .. import ai3h
+    return ai3h.GUIDANCE_LAST_HOUR if policy.ai_3h_long(model, cycle) else ai3h.LAST_HOUR
 
 
 def leads(model, cycle, variant=None):
@@ -259,8 +265,8 @@ def leads(model, cycle, variant=None):
         return list(range(0, 145, 3))
     if model in ("aifs", "aigfs"):
         if three_hourly(model, cycle):
-            from ..ai3h import LAST_HOUR
-            return list(range(0, LAST_HOUR, 3)) + list(range(LAST_HOUR, 361, 6))
+            last = last_interpolated(model, cycle)
+            return list(range(0, last, 3)) + list(range(last, 361, 6))
         return list(range(0, 361, 6))
     if model == "gfs":
         # sflux and pgrb2 are hourly to 120 h, then 3-hourly.
@@ -495,7 +501,10 @@ class MeteogramSource:
     def follow(self, plan):
         """Fill a grid with these leads: an AIFS or AIGFS grid may be 3-hourly or 6-hourly (``three_hourly``)."""
         if self.model in ("aifs", "aigfs"):
-            self.leads, self.provider.interpolate = list(plan), any(lead % 6 for lead in plan)
+            between = [lead for lead in plan if lead % 6]
+            self.leads, self.provider.interpolate = list(plan), bool(between)
+            if between:
+                self.provider.interpolate_to = max(between) + 3
 
     def previous(self, cycle, lead):
         """The lead at which the precipitation of ``lead`` starts, None at the first one."""

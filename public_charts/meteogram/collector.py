@@ -20,7 +20,7 @@ import time
 import numpy as np
 
 from .. import apihub_aux, r2_keys, r2_refusals, sources as base
-from ..ai3h import NotStaged
+from ..ai3h import LAST_HOUR, NotStaged
 from .grid import BOX, FIELD_NAMES, FIELDS, GridSeries, TIE_TOLERANCE_M, select_point
 from .stations import inside
 from . import sources as mg
@@ -175,7 +175,7 @@ class Collector:
         self.deadline, self.clock = deadline, clock
         self.workers, self.keep_days, self.tie_m = workers, keep_days, tie_m
         self.slice_seconds, self.sliced = slice_seconds, False
-        self.unstaged = set()   # (model, cycle) whose interpolation the charts have not handed over
+        self.unstaged = {}      # (model, cycle) -> first lead whose interpolation is missing (NotStaged)
         self.published_at, self.backlog = {}, set()  # (model, cycle) -> clock; cut short with leads left
         self.emit = emit or (lambda event: print(json.dumps(event, ensure_ascii=False), flush=True))
         self.summary = {"published": [], "added_leads": 0, "errors": []}
@@ -478,25 +478,28 @@ class Collector:
         self.emit({"event": "meteogram_failed", **record})
 
     def interpolation_lost(self, grid):
-        """True when the charts never handed over an interpolation (ai3h) whose source files have long been there."""
+        """True when an interpolation (ai3h) whose source files have long been there never came: handed over by the
+        charts to LAST_HOUR, computed by the guidance after it."""
         return ((grid.model, grid.cycle) in self.unstaged and self.now - parse_cycle(grid.cycle)
                 > timedelta(hours=mg.FIRST_FILE_DELAY_HOURS[grid.model] + INTERPOLATION_WAIT_HOURS))
 
     def six_hourly(self, grid):
-        """The grid with the leads the model publishes. A 6 h rain is the sum of its two halves; a lead without
-        both is read again."""
-        keep = [lead for lead in grid.leads if lead % 6 == 0]
+        """The grid with the leads the model publishes from the lost interpolation on: all of them when the charts'
+        is missing, those after LAST_HOUR when the guidance's own is. A 6 h rain is the sum of its two halves; a lead
+        without both is read again."""
+        first = LAST_HOUR if self.unstaged[grid.model, grid.cycle] > LAST_HOUR else 0
+        keep = [lead for lead in grid.leads if lead % 6 == 0 or lead <= first]
         at = {lead: k for k, lead in enumerate(grid.leads)}
         data = grid.data[:, [at[lead] for lead in keep]].copy()
         rain = FIELD_NAMES.index("precip")
         filled = set(grid.filled())
         for k, lead in enumerate(keep):
-            if lead - 3 in at:
+            if lead > first and lead % 6 == 0 and lead - 3 in at:
                 data[rain, k] += grid.data[rain, at[lead - 3]]
                 if lead - 3 not in filled:
                     data[:, k] = np.nan
-        self.unstaged.discard((grid.model, grid.cycle))
-        self.emit({"event": "meteogram_six_hourly", "model": grid.model, "cycle": grid.cycle})
+        del self.unstaged[grid.model, grid.cycle]
+        self.emit({"event": "meteogram_six_hourly", "model": grid.model, "cycle": grid.cycle, "after": first})
         return GridSeries(grid.model, grid.cycle, grid.latitude, grid.longitude, keep, grid.terrain, grid.land,
                           data=data, meta=grid.meta)
 
@@ -522,7 +525,7 @@ class Collector:
                         fields = future.result()
                     except base.NotReady as error:
                         if isinstance(error, NotStaged):
-                            self.unstaged.add((grid.model, grid.cycle))
+                            self.unstaged.setdefault((grid.model, grid.cycle), lead)
                         if not waiting:
                             self.emit({"event": "meteogram_waiting", "model": grid.model, "cycle": grid.cycle,
                                        "lead": lead, "reason": str(error)[:120]})

@@ -1,4 +1,5 @@
 """Native public GRIB grids, with explicit cycles, units and accumulation windows."""
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
@@ -512,12 +513,30 @@ def decode(message, cycle, hour, key):
         if meta["numberOfMissing"] or not np.isfinite(values).all() or np.any(np.abs(values) >= 1e15):
             raise ValueError(f"Missing or invalid data in {key}")
         result = Decoded(values, lat[yi], lon[xi], meta)
-        if DECODE_BOX is not None:
+        if DECODE_BOX is not None and not reading_whole():
             from .grib_stage import crop
             result = crop(result, DECODE_BOX)
         return result
     finally:
         ec.codes_release(handle)
+
+
+_whole = threading.local()
+
+
+@contextmanager
+def whole_fields():
+    """In this thread, GRIB messages are read from their source and stay whole in the meteogram process too, which
+    otherwise takes the charts' Korea part (grib_stage) or cuts to it (``DECODE_BOX``): ai3h needs the whole area."""
+    _whole.on = True
+    try:
+        yield
+    finally:
+        _whole.on = False
+
+
+def reading_whole():
+    return getattr(_whole, "on", False)
 
 
 def decode_message(client, url, byte_range, cycle, hour, key):
@@ -526,7 +545,7 @@ def decode_message(client, url, byte_range, cycle, hour, key):
     what they decode for it."""
     from . import grib_stage
     reader = grib_stage.READER
-    if reader is not None:
+    if reader is not None and not reading_whole():
         hit = reader.lookup(url, byte_range, cycle, hour, key)
         if hit is not None:
             return Decoded(np.array(hit.values, dtype=np.float32), np.array(hit.latitude), np.array(hit.longitude),
@@ -729,7 +748,7 @@ class Provider:
             from . import grib_stage
             ranges = {key: (item["offset"], item["offset"]+item["length"]-1) for key, item in selected.items()}
             self.client.get_joined(url, [span for key, span in ranges.items()
-                                         if not grib_stage.held(url, span, cycle, hour, key)])
+                                         if reading_whole() or not grib_stage.held(url, span, cycle, hour, key)])
         for key, item in selected.items():
             first, length = item["offset"], item["length"]
             result[key] = decode_message(self.client, url, (first, first+length-1), cycle, hour, key)
