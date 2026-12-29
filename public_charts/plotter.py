@@ -2034,17 +2034,13 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
         if source_note:
             note_y=.008 if korea else .012
             source_note="Plotted by WooJin Kim\n"+source_note.replace("Data Sourced from","Data sourced from",1)
+            if interpolated_label:
+                source_note=interpolated_label+"\n"+source_note      # first line of the box (user, 12-29)
             ax.text(.01, note_y, source_note, transform=ax.transAxes, family="DejaVu Sans", fontsize=fs(4.7 if korea else 5.6),
                     color="#333333", ha="left", va="bottom", zorder=10, gid="source-note",
                     bbox={"facecolor":"white", "edgecolor":"none", "alpha":source_note_alpha(cycle,profile), "pad":1})
             ax.text(.99,note_y,"Chart style inspired by KMA",transform=ax.transAxes,family="DejaVu Sans",fontsize=fs(4.7 if korea else 5.6),
                     color="#333333",ha="right",va="bottom",zorder=10,gid="style-inspiration-note",
-                    bbox={"facecolor":"white","edgecolor":"none","alpha":source_note_alpha(cycle,profile),"pad":1})
-        if interpolated_label:
-            # Upper left (user, 12-29), clear of the longitudes along the top edge.
-            ax.text(.01,.976 if korea else .970,interpolated_label,transform=ax.transAxes,family="DejaVu Sans",
-                    fontsize=fs(4.7 if korea else 5.6),color="#333333",ha="left",va="top",zorder=10,
-                    gid="interpolated-note",
                     bbox={"facecolor":"white","edgecolor":"none","alpha":source_note_alpha(cycle,profile),"pad":1})
         from PIL import Image
         figure.set_dpi(160)
