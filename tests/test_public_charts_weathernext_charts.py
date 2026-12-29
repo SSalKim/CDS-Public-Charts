@@ -26,7 +26,20 @@ class WeatherNextChartsTest(unittest.TestCase):
         self.assertEqual(fetch.call_count, len(charts.MAPS))
 
     def test_windows_follow_the_chart_leads(self):
-        self.assertEqual([charts.window(lead) for lead in (6, 84, 96, 108, 360)], [6, 6, 6, 12, 12])
+        leads = (6, 84, 96, 108, 360)
+        self.assertEqual([charts.window("2026122900", lead) for lead in leads], [6, 6, 6, 12, 12])
+        self.assertEqual([charts.window("2026122912", lead) for lead in leads], [6, 3, 6, 12, 12])
+        self.assertEqual(charts.chart_leads("2026122912"), [*range(6, 85, 3), 90, 96, *range(108, 361, 12)])
+
+    def test_the_note_is_for_charts_with_pressure_levels_only(self):
+        note = lambda lead, product, cycle="2026122912": charts.interpolated_label(cycle, lead, product) is not None
+        self.assertEqual([note(9, name) for name in ("acptot", "acrain", "surfce", "anlsfc")], [False] * 4)
+        self.assertEqual([note(9, name) for name in ("gph500", "acptot_snow", "acrain_snowdepth", "anltpw")], [True] * 4)
+        self.assertEqual([note(12, "gph500"), note(90, "gph500"), note(9, "gph500", "2026122900")], [True, False, False])
+
+    def test_months_with_the_200_hpa_chart_stay_six_hourly(self):
+        self.assertFalse(policy.wn3_3h("2027050100"))
+        self.assertTrue(policy.wn3_3h("2027110100"))
 
     def test_interpolation_and_pressure(self):
         latitude, longitude = np.arange(30, 33.), np.arange(120, 124.)
@@ -90,8 +103,13 @@ class WeatherNextChartsTest(unittest.TestCase):
         def lead(upper, surface, rain, terrain, axes):
             return mock.Mock(fields={**upper, **surface, "surface_pressure": column["surface_pressure"], "precipitation": rain})
 
-        def totals(cycle):
+        between = {**upper, "latitude": 0, "longitude": 0}
+        middle = mock.Mock(pack=lambda lead: between, upper=lambda lead: between)
+
+        def totals(cycle, three_hourly=False):
             with mock.patch.multiple(charts, Surface=Surface, Lead=lead), \
+                    mock.patch.object(policy, "wn3_3h", lambda cycle: three_hourly), \
+                    mock.patch.object(charts.weathernext_middle, "Middle", lambda *arguments: middle), \
                     mock.patch.object(charts.weathernext_upper, "unpack", lambda body: ({**upper, "latitude": 0, "longitude": 0}, None)):
                 ground = mock.Mock(values=0, latitude=0, longitude=0)
                 return [out[-1] for out in charts.lead_fields(mock.Mock(), mock.Mock(bytes=0), ground, cycle, [12, 18], lambda event: None)]
@@ -101,6 +119,11 @@ class WeatherNextChartsTest(unittest.TestCase):
         self.assertLess(first["pure"].max(), .95)
         self.assertTrue(np.all((first["snow"] > .3) & (first["snow"] < 2.9)))
         np.testing.assert_allclose(second["total_snow"], 3 * second["snow"], rtol=1e-5)     # +6, +12 and +18 h
+        # 3 mm in each 3 h window are read at their rate, and the hours between count in the totals.
+        first, second = totals(policy.WEATHERNEXT_SNOW_CUTOVER, three_hourly=True)
+        profile = charts.snow_profile({**upper, **{name: column[name] for name in ("temperature_2m", "dewpoint_2m", "surface_pressure")}})
+        np.testing.assert_allclose(first["snow"], charts.snowfall(np.full((1, 2), 3.), 3, profile, profile)[0])
+        np.testing.assert_allclose(second["total_rain"], 15)     # +6, +9, +12, +15 and +18 h
 
 
 if __name__ == "__main__":
