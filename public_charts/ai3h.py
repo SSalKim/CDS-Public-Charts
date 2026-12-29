@@ -152,7 +152,7 @@ def run(values):
     Freed pages go back before and after the run, not only at the end of the task: reading and decoding the
     source files leaves about 1 GB of them, and a late lead's snow total runs the network for every step.
     The chart workers of a machine take turns too: one run keeps every core busy, so four at once were no faster
-    (11 s each) and held 6.8 GB together instead of 3.9."""
+    (11 s each) and held 6.8 GB together instead of 4.7."""
     from .resources import trim_memory
     shared = os.environ.get(SHARED_ENV)
     with _run_lock, _machine_lock(Path(shared)/"network", None) if shared else nullcontext():
