@@ -284,11 +284,7 @@ class Interpolator:
             values = self._read(path)
             if values is None:
                 values = self._compute(cycle, start) if grib_stage.READER is None else self._own(cycle, start)
-                path.parent.mkdir(parents=True, exist_ok=True)
-                temporary = path.with_name(path.name+f".{uuid.uuid4().hex}.tmp")
-                with temporary.open("wb") as stream:
-                    npz.save(stream, **values)
-                temporary.replace(path)
+                _keep(path, values)
                 if shared:
                     _drop_old(path.parent, self.provider.model)
                 fresh = True
@@ -367,6 +363,15 @@ class Interpolator:
         def read():
             found = self.native(cycle, hour, {chart_name(name) for name in names})
             return {name: cut(found[chart_name(name)])/(GRAVITY if name.startswith("gh") else 1) for name in names}
+        shared = os.environ.get(SHARED_ENV) if grib_stage.READER is None else None
+        if shared:      # a file serves four windows; one lead after another would read it again for each
+            path = Path(shared)/f"{self.provider.model}_{cycle}_{hour:03}_inputs_v{VERSION}.npz"
+            with _lock_for(path), _machine_lock(path, self.provider.client):
+                fields = self._read(path, names)
+                if fields is None:
+                    fields = read()
+                    _keep(path, fields)
+            return fields
         if grib_stage.READER is None:
             return read()
         with _lock_for(f"{id(self)} {cycle} {hour}"):
@@ -380,10 +385,10 @@ class Interpolator:
             return fields
 
     @staticmethod
-    def _read(path):
+    def _read(path, keys=("share", "correction")):
         try:
             with np.load(path, allow_pickle=False) as data:
-                return {key: data[key] for key in ("share", "correction")}
+                return {key: data[key] for key in keys}
         except (OSError, ValueError, KeyError):
             return None
 
@@ -499,6 +504,14 @@ def _machine_lock(path, client):
                     raise SourceDeferred() from None
                 time.sleep(.1)
         yield                # closing the file releases it, also when the process dies
+
+
+def _keep(path, arrays):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(path.name+f".{uuid.uuid4().hex}.tmp")
+    with temporary.open("wb") as stream:
+        npz.save(stream, **arrays)
+    temporary.replace(path)
 
 
 def _drop_old(directory, model, keep=2):

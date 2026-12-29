@@ -137,6 +137,7 @@ class ThreeHourly(unittest.TestCase):
             same.fetch(START, 27, {"temperature_2m"})       # from this process's memory
             ai3h._loaded.pop("result")
             second = middle.fetch(START, 27, {"temperature_2m"})["temperature_2m"].values   # from the directory
+            self.assertEqual({hour for hour, _ in middle.asked}, {24, 30}, "only the two hours it is drawn from")
             self.assertEqual(self.network.runs, 1)
             np.testing.assert_array_equal(first, second)
             for name in ("late", "middle", "same"):          # each lead still hands its own part over
@@ -144,6 +145,7 @@ class ThreeHourly(unittest.TestCase):
             for cycle in ("2020010100", "2020010106"):
                 (shared/f"aifs_{cycle}_000_v1.npz").write_bytes(b"old")
             middle.fetch(START, 33, {"temperature_2m"})
+            self.assertEqual([hour for hour, wanted in middle.asked if len(wanted) > 3], [42], "one new source file for the next window")
             self.assertEqual(sorted({path.name.split("_")[1] for path in shared.glob("*.npz")}), ["2020010106", START])
 
     def test_a_lead_waits_for_the_process_that_computes_its_window(self):
