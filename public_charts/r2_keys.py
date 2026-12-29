@@ -100,6 +100,8 @@ STATE_CHART_USAGE = Kind("state/charts/{model}/usage.json", model=MODEL)
 # Ensemble charts (ensemble/daily.py): the runs, and one run's charts with their places in CHART_PACK objects.
 ENSEMBLE_INDEX = "ensemble/index.json"
 ENSEMBLE_RUN = Kind("ensemble/{model}/{cycle}.{rev}.json", model=MODEL, cycle=CYCLE, rev=Field(r"[a-f0-9]{16}"))
+# The members' mean over Korea (ensemble/mean.py), read once by the guidance; the four-day rule for charts/ removes it.
+ENSEMBLE_MEAN = Kind("charts/mean/{model}/{cycle}.npz", model=MODEL, cycle=CYCLE)
 
 # Small status files the viewer and the Worker poll.
 STATUS_RELEASES = "status/releases.json"

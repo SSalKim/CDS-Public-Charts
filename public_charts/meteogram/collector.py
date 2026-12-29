@@ -64,6 +64,7 @@ PUBLISH_GAP_SECONDS = 180
 # levels do not grow it. The viewer reads one point by Range, so the size does not reach the reader.
 MAX_GRID_BYTES = 96 * 1024 * 1024
 ATTRIBUTION = {"ecmwf": "Data Sourced from ECMWF (CC BY 4.0)", "aifs": "Data Sourced from ECMWF (CC BY 4.0)",
+               "aifsens": "Data Sourced from ECMWF (CC BY 4.0)",
                "gfs": "Data Sourced from NOAA NCEP", "cmc": "Data Sourced from ECCC MSC",
                "icon": "Data sourced from DWD (CC BY 4.0)", "ukmo": "Data sourced from UK Met Office (CC BY-SA 4.0)",
                "aigfs": "Data Sourced from NOAA NCEP", "kim": "Data sourced from KMA (KIM)"}
@@ -690,7 +691,11 @@ def http_source_factory(work, storage=None):
                 shutil.rmtree(root, ignore_errors=True)
             source.cleanup = cleanup
             return source
-        source = mg.MeteogramSource(model, base.HttpCache(root), variant)
+        if model == "aifsens":
+            from .ensemble_mean import EnsembleMeanSource
+            source = EnsembleMeanSource(storage.get if storage is not None else lambda key: None, base.HttpCache(root))
+        else:
+            source = mg.MeteogramSource(model, base.HttpCache(root), variant)
         source.cleanup = lambda: shutil.rmtree(root, ignore_errors=True)
         return source
     return factory

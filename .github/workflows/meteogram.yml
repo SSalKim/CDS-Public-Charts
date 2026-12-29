@@ -15,7 +15,7 @@ on:
       models:
         description: Models to collect
         type: string
-        default: ecmwf,aifs,gfs,cmc,icon,ukmo,aigfs,kim
+        default: ecmwf,aifs,gfs,cmc,icon,ukmo,aigfs,kim,aifsens
       minutes:
         description: Collection time budget (minutes)
         type: string

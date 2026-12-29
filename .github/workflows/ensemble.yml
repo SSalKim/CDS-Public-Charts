@@ -20,13 +20,19 @@ on:
         description: No new chart is started after this many minutes; the next run goes on from there
         type: string
         default: '75'
+      part:
+        description: charts, or the members' mean the weekly guidance reads, or both
+        type: choice
+        options: [all, charts, mean]
+        default: all
 permissions:
   contents: read
 concurrency:
-  group: ${{ inputs.dry_run && 'cds-ensemble-dry' || 'cds-ensemble' }}
+  group: ${{ inputs.dry_run && format('cds-ensemble-dry-{0}', inputs.part) || 'cds-ensemble' }}
   cancel-in-progress: false
 jobs:
   ensemble:
+    if: ${{ inputs.part != 'mean' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     env:
@@ -71,6 +77,55 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: ensemble-dry-run
+          path: ${{ runner.temp }}/ensemble-out
+          if-no-files-found: ignore
+          retention-days: 3
+  # The members' mean for the weekly guidance: a machine of its own, so the charts take no longer.
+  mean:
+    if: ${{ inputs.part != 'charts' && inputs.leads == '' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      PYTHONUTF8: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /public_charts/
+            /public_charts_ensemble.py
+            /requirements-public-charts.txt
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12.15'
+          cache: pip
+          cache-dependency-path: requirements-public-charts.txt
+      - run: python -m pip install $(grep -E '^(numpy|requests|eccodes)==' requirements-public-charts.txt)
+      - name: Average the members and store the box
+        shell: bash
+        env:
+          PUBLIC_CHARTS_R2_ACCOUNT_ID: ${{ !inputs.dry_run && secrets.PUBLIC_CHARTS_R2_ACCOUNT_ID || '' }}
+          PUBLIC_CHARTS_R2_ACCESS_KEY_ID: ${{ !inputs.dry_run && secrets.PUBLIC_CHARTS_R2_ACCESS_KEY_ID || '' }}
+          PUBLIC_CHARTS_R2_SECRET_ACCESS_KEY: ${{ !inputs.dry_run && secrets.PUBLIC_CHARTS_R2_SECRET_ACCESS_KEY || '' }}
+          PUBLIC_CHARTS_R2_BUCKET: ${{ !inputs.dry_run && secrets.PUBLIC_CHARTS_R2_BUCKET || '' }}
+          CYCLE: ${{ inputs.cycle }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          args=(--mean --work "$RUNNER_TEMP/ensemble-work" --cycle "$CYCLE")
+          if [[ "$DRY_RUN" == true ]]; then
+            args+=(--dry-run --out "$RUNNER_TEMP/ensemble-out")
+          fi
+          # The Worker starts this workflow again only while charts are missing, so the mean tries twice by itself.
+          python public_charts_ensemble.py "${args[@]}" || { sleep 60; python public_charts_ensemble.py "${args[@]}"; }
+      - name: Keep dry-run output
+        if: inputs.dry_run && always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ensemble-mean-dry-run
           path: ${{ runner.temp }}/ensemble-out
           if-no-files-found: ignore
           retention-days: 3

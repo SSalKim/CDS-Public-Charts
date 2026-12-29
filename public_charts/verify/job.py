@@ -16,9 +16,11 @@ import numpy as np
 from .. import policy, r2_keys, r2_refusals, sources as base
 from ..meteogram import collector as mg
 from ..r2 import R2Error
-from ..meteogram.sources import FIRST_FILE_DELAY_HOURS, MODELS as SURFACE_MODELS
+from ..meteogram.sources import FIRST_FILE_DELAY_HOURS, MODELS as METEOGRAM_MODELS
 from . import archive, obs, openmeteo, scores, sonde_check, station_scores, upper
 
+# AIFS-ENS joins the scores when its past 30 days are filled: a day without one of the models is not ranked.
+SURFACE_MODELS = tuple(model for model in METEOGRAM_MODELS if model in scores.MODEL_MAX_LEAD)
 INDEX_KEY = r2_keys.VERIFY_INDEX
 SUMMARY_KEY = r2_keys.VERIFY_SUMMARY
 STATIONS_KEY = r2_keys.VERIFY_STATIONS
@@ -599,6 +601,7 @@ class Verifier:
                 self.archive(index, day, packs, stations)
             sums = scores.Sums(stations=listed, sondes=sonde_check.STATION_IDS.values())
             guests = self.guest_packs(index, day) if packs else {}
+            packs = {key: value for key, value in packs.items() if key[0] in SURFACE_MODELS}     # the archive has them all
             scores.surface_scores(sums, {**packs, **guests}, stations,
                                   obs.asos_lookup(self.obs_files(index, "asos", obs_days)), max_dz=self.max_dz, now=self.now)
             scores.upper_scores(sums, {**uppers, **(self.guest_uppers(day) if uppers else {})},

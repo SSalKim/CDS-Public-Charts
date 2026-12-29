@@ -38,7 +38,7 @@ FIELD_NAMES = tuple(name for name, _ in FIELDS)
 COMMON_KEYS = ("temperature_850", "temperature_700", "specific_humidity_700", "geopotential_500",
                "wind_u_850", "wind_v_850")
 MODELS = ("ecmwf", "aifs", "gfs", "aigfs", "cmc", "icon", "ukmo", "kim")
-MAX_LEAD = MODEL_MAX_LEAD
+MAX_LEAD = {**MODEL_MAX_LEAD, "aifsens": 240}     # cut and kept already, scored once its past days are filled
 # KIM pressure-group variable names: KMA "KIM 표준화 데이터 변수목록" (user 12-18) gives hgt (m), T (K),
 # u, v (m/s), rh (%) on 24 levels 1000-50 hPa. The first name is the documented one; the rest are
 # only tried if the API answers "변수 없음".

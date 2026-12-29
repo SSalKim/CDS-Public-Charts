@@ -282,6 +282,7 @@ class RegistryTests(unittest.TestCase):
         "charts/pack/20261223/0123456789abcdef.bin": r2_keys.CHART_PACK("20261223", "0123456789abcdef"),
         "ensemble/index.json": r2_keys.ENSEMBLE_INDEX,
         "ensemble/aifsens/2026122900.0123456789abcdef.json": r2_keys.ENSEMBLE_RUN("aifsens", "2026122900", "0123456789abcdef"),
+        "charts/mean/aifsens/2026122900.npz": r2_keys.ENSEMBLE_MEAN("aifsens", "2026122900"),
         "state/state.json.gz": r2_keys.STATE("state.json"),
         "state/manifest.json.gz": r2_keys.STATE("manifest.json"),
         "verify/stations-weathernext.json": r2_keys.VERIFY_STATIONS_WITH("weathernext"),

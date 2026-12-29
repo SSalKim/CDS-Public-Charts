@@ -54,20 +54,21 @@ import requests
 from .. import policy, sources as base
 from .grid import FIELD_NAMES, UPPER_FIELD_NAMES, box_slices
 
-MODELS = ("ecmwf", "aifs", "gfs", "cmc", "icon", "ukmo", "aigfs", "kim")
+MODELS = ("ecmwf", "aifs", "gfs", "cmc", "icon", "ukmo", "aigfs", "kim", "aifsens")
 SURFACE = ("temperature_2m", "dewpoint_2m", "wind_u_10m", "wind_v_10m", "pressure_msl")
 GFS_SFLUX = ("temperature_2m", "specific_humidity_2m", "surface_pressure", "wind_u_10m", "wind_v_10m")
 CMC_LAND_PARTS = ("LandWaterMask_Sfc", "Land-SeaMask_Sfc", "LandSeaMask_Sfc", "LAND_Sfc")
 FOUR = (0, 6, 12, 18)
-CYCLE_HOURS = {"ecmwf": FOUR, "aifs": FOUR, "gfs": FOUR, "cmc": (0, 12), "icon": FOUR, "ukmo": FOUR, "aigfs": FOUR, "kim": FOUR}
+CYCLE_HOURS = {"ecmwf": FOUR, "aifs": FOUR, "gfs": FOUR, "cmc": (0, 12), "icon": FOUR, "ukmo": FOUR, "aigfs": FOUR, "kim": FOUR, "aifsens": (0, 12)}
 # Hours after the cycle before the first file can exist (mirrors the chart pipeline's waits).
-FIRST_FILE_DELAY_HOURS = {"ecmwf": 5.5, "aifs": 5.0, "gfs": 3.5, "cmc": 3.5, "icon": 2.5, "ukmo": 5.25, "aigfs": 3.33, "kim": 3.5}
+FIRST_FILE_DELAY_HOURS = {"ecmwf": 5.5, "aifs": 5.0, "gfs": 3.5, "cmc": 3.5, "icon": 2.5, "ukmo": 5.25, "aigfs": 3.33, "kim": 3.5, "aifsens": 6.0}
 # ECMWF variants: 00/12 UTC "kma0p1" (APIHUB); 06/18 UTC "0p25", later replaced by "0p1".
 VARIANTS = {"ecmwf": ("0p25", "0p1", "kma0p1")}
 KIM_FILES = "file3h"    # KIM's 3-hourly whole files, when the box API refuses every key (kim.py)
 GRID_NOTE = {"ecmwf": "open data 0.25 deg", ("ecmwf", "0p1"): "open data 0.1 deg",
              ("ecmwf", "kma0p1"): "0.1 deg (KMA APIHUB e010 Asia)",
              "aifs": "open data 0.25 deg",
+             "aifsens": "open data 0.25 deg, mean of 51 members",
              "gfs": "sflux Gaussian T1534 (~0.117 deg); MSLP bilinear from pgrb2 0.25 deg",
              "cmc": "GDPS 0.15 deg",
              "icon": "R03B07 icosahedral remapped to 0.125 deg (four-neighbour inverse distance, as the charts)",
@@ -90,7 +91,7 @@ ICON_BOUNDS = (32.75, 39.0, 124.25, 132.25)
 UPPER_KEYS = {"temperature_925": "t925", "wind_u_925": "u925", "wind_v_925": "v925",
               "temperature_850": "t850", "wind_u_850": "u850", "wind_v_850": "v850",
               "temperature_700": "t700", "geopotential_500": "z500"}
-DEFAULT_UPPER_MODELS = ("ecmwf", "gfs", "aifs", "aigfs", "cmc", "icon", "ukmo", "kim")
+DEFAULT_UPPER_MODELS = ("ecmwf", "gfs", "aifs", "aigfs", "cmc", "icon", "ukmo", "kim", "aifsens")
 # Models whose collector code can read pressure levels.
 UPPER_CAPABLE = DEFAULT_UPPER_MODELS
 # Hours between pressure-level leads where each field and level is its own file or request (12-21):
@@ -261,6 +262,8 @@ def leads(model, cycle, variant=None):
         if three_hourly(model, cycle):
             from ..ai3h import LAST_HOUR
             return list(range(0, LAST_HOUR, 3)) + list(range(LAST_HOUR, 361, 6))
+        return list(range(0, 361, 6))
+    if model == "aifsens":     # ensemble_mean.py
         return list(range(0, 361, 6))
     if model == "gfs":
         # sflux and pgrb2 are hourly to 120 h, then 3-hourly.
