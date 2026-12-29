@@ -84,7 +84,7 @@ class Middle:
         hours = ([start - STEP] if earlier else []) + [start, end, end + STEP]
         rains = [self.rain[start] if earlier else np.zeros((ROWS, COLUMNS), np.float32), self.rain[end], self.rain[end + STEP]]
         values = ai3h.network_input(self.cycle, start, {hour: self.inputs(hour) for hour in hours}, rains, earlier=earlier)
-        output = ai3h.network().run(None, {"x": values})[0][0][1:]
+        output = ai3h.run(values)[0][1:]
         if not np.isfinite(output).all():
             raise ValueError("The 3-hourly interpolation gave a value that is not finite")
         known = ai3h.constants()
