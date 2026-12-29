@@ -143,6 +143,29 @@ class EnsembleTests(unittest.TestCase):
             self.assertFalse(maps.three_hourly())
             (self.root/f"mid/{lead:03}.npz").write_bytes(b"")
         self.assertTrue(maps.three_hourly())
+        self.assertFalse(maps.three_hourly(147))
+
+    def test_rain_periods_are_those_of_the_kma_charts(self):
+        from public_charts.ensemble import maps
+        daily.start(self.root)
+
+        def periods(kind, cycle):
+            found = []
+            with patch.object(maps, "panel", lambda canvas, frame, first, last, *_: found.append((first, last))), \
+                    patch.object(maps.Canvas, "save", lambda canvas, path: maps.plt.close(canvas.fig)):
+                maps.rain(kind, "no5", cycle, "unused")
+            return found
+        self.assertEqual(periods("mp06", CYCLE)[0], (0, 6))                 # raw leads only
+        self.assertEqual(periods("days", CYCLE)[:2], [(6, 18), (18, 42)])
+        (self.root/"mid").mkdir()
+        for lead in range(3, 148, 6):
+            (self.root/f"mid/{lead:03}.npz").write_bytes(b"")
+        for cycle, first_midnight, medium in ((CYCLE, 15, 60), ("2026122912", 27, 72)):
+            self.assertEqual(periods("mp06", cycle), [(lead, lead+6) for lead in range(3, 147, 6)])
+            days = [(9, first_midnight), *((first_midnight+24*day, first_midnight+24*day+24) for day in range(4))]
+            self.assertEqual(periods("days", cycle)[:5], days)
+            self.assertEqual(periods("days", cycle)[-1], (9, first_midnight+96))
+            self.assertEqual(periods("mpda", cycle)[0], (medium, medium+12))
 
 
 if __name__ == "__main__":

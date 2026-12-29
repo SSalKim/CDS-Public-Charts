@@ -4,8 +4,8 @@ Its own job, apart from the chart runs: 61 leads of ~220 MB are fetched and draw
 images are stored in packs as the other charts are. ensemble/index.json lists the runs, ensemble/{model}/{cycle}.{rev}.json
 the charts of one run. A run that broke off is continued by the next start: only its missing charts are drawn.
 
-3-hourly charts (the 5.5-day EPSgram and the 3 h rain panels) need mid/{lead}.npz for +3..+135 h (mid.py); without them
-both are drawn 6-hourly from the raw leads.
+The 5.5-day EPSgram, the 3 h and 6 h rain panels and the daily rain need mid/{lead}.npz for +3..+147 h (mid.py); without
+them they are drawn from the raw leads, between other hours.
 """
 from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
 from datetime import datetime, timedelta, timezone
@@ -88,8 +88,8 @@ def interpolate_one(cycle, start):
 
 
 def three_hourly(job):
-    """Whether a chart of this job is drawn 3-hourly where the interpolated leads are there."""
-    return job[0] == "eps" and any(chart[0] == "srf3" for chart in job[3]) or job[0] == "rain" and job[1][0] == "mp03"
+    """Whether a chart of this job is drawn from the interpolated leads where they are there."""
+    return job[0] == "eps" and any(chart[0] == "srf3" for chart in job[3]) or job[0] == "rain" and job[1][0] in ("mp03", "mp06", "days")
 
 
 def fetch_maps():
@@ -233,7 +233,7 @@ def produce(cycle, output, work, emit, *, pool, leads=None, deadline=None, clock
             try:
                 result = future.result()
             except Exception as error:
-                if name != "middle":    # without it the two 3-hourly products are drawn 6-hourly
+                if name != "middle":    # without it the products of three_hourly are drawn from the raw leads
                     failed.append(what if name == "fetch" else name)
                 emit({"event": "ensemble_failed", "cycle": cycle, "step": name, "what": str(what if name != "draw" else what[:2]),
                       "error": type(error).__name__, "message": str(error)[:200]})
