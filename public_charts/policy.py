@@ -327,6 +327,16 @@ def ai_3h(model, cycle):
     return model in {"aifs", "aigfs"} and bool(cycle) and cycle >= AI_3H_CUTOVER
 
 
+# First WeatherNext 3 run whose charts are 3-hourly from +6 to +84 h (weathernext_middle; the viewer has the same run,
+# WN3_3H_START and WN3_3H_CUTOVER). The network knows 300 hPa, not the 200 hPa of the May-October charts: until it has
+# learned that level, those months stay 6-hourly here.
+WN3_3H_CUTOVER = "2026123000"
+
+
+def wn3_3h(cycle):
+    return bool(cycle) and cycle >= WN3_3H_CUTOVER and top_level(cycle) == 300
+
+
 def interpolated_label(model, cycle, hour):
     """Note on every chart of the 3-hourly part of a run, published hours too (ai3h; user, 12-29), else None."""
     from . import ai3h

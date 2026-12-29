@@ -10,6 +10,7 @@ Google's bill is the reference.
 """
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
+import functools
 import hashlib
 import json
 import multiprocessing
@@ -32,6 +33,7 @@ MODEL = weathernext_cloud.MODEL
 LAST_LEAD = 240
 RECENT_HOURS = 20               # the newest run, or the one before it until its data are there; never older ones (user)
 KEEP_DAYS = 7
+KEEP_FIELD_DAYS = 2             # the averages after the guidance has them: charts can be drawn again without paying (0.25 GB a run)
 # Verification scores a run for 12 days, but weathernext_past.py stores runs up to a month old: with 14 days here, the
 # job of 12-26 deleted eight of them before they were scored. A pack is 0.2 MB and costs money to make again.
 KEEP_UPPER_DAYS = 45
@@ -46,8 +48,13 @@ PRIVATE_IMAGE = "private, max-age=86400"
 
 
 def daily_leads():
-    """The leads with charts."""
+    """The leads with charts that are averaged."""
     return [lead for lead in weathernext_cloud.chart_leads() if lead <= LAST_LEAD]
+
+
+def drawn_leads(cycle):
+    """The leads with charts, those between the averages too (weathernext_middle)."""
+    return [lead for lead in weathernext_charts.chart_leads(cycle) if lead <= LAST_LEAD]
 
 
 def guidance_only_leads():
@@ -182,15 +189,25 @@ def guidance_leads(storage, cycle):
         for k, lead in enumerate(pack.leads):
             yield lead, pack.latitude, pack.longitude, {name: pack.data[verify_upper.FIELD_NAMES.index(name), k] for name in names}
         return
-    for lead in sorted(averaged_leads()):
+    for lead in sorted({*averaged_leads(), *drawn_leads(cycle)}):
         body = storage.get(r2_keys.STATE_CHART_FIELDS(MODEL, cycle, lead), max_bytes=100_000_000)
-        if body is None and not weathernext_upper.charted(lead):
-            continue            # averaged before 12-24, with the chart leads only
+        if body is None and (lead not in daily_leads()):
+            continue            # averaged before 12-24, with the chart leads only, or drawn before 12-30, without the hours between
         fields, _ = weathernext_upper.unpack(body)
         latitude, longitude = fields["latitude"], fields["longitude"]
         at = np.ix_((latitude >= south) & (latitude <= north), (longitude >= west) & (longitude <= east))
         yield (lead, latitude[at[0].ravel()], longitude[at[1].ravel()],
                upper_physical({name: fields[name][at] for name in UPPER_KEYS}))
+
+
+def keep_between(storage, cycle, lead, fields):
+    """Stores what the guidance reads of an interpolated lead beside the averages."""
+    south, north, west, east = weathernext_upper.GUIDANCE_AREA
+    latitude, longitude = fields["latitude"], fields["longitude"]
+    rows, columns = (latitude >= south) & (latitude <= north), (longitude >= west) & (longitude <= east)
+    storage.put(r2_keys.STATE_CHART_FIELDS(MODEL, cycle, lead),
+                weathernext_upper.pack({name: fields[name][np.ix_(rows, columns)] for name in UPPER_KEYS}, latitude[rows], longitude[columns],
+                                       {"lead": lead, "interpolated": True}), cache_control=PRIVATE, content_type="application/octet-stream")
 
 
 def fill_guidance(storage, index, emit):
@@ -210,7 +227,6 @@ def fill_guidance(storage, index, emit):
             continue
         entry["guidance"] = True
         put_private_json(storage, r2_keys.STATE_CHART_INDEX(MODEL), index)
-        delete_fields(storage, cycle)
         emit({"event": "guidance_upper", "cycle": cycle})
     return failed
 
@@ -276,7 +292,7 @@ def publish(storage, frames, cycle, index, emit, *, pool, clock=time.monotonic, 
 
 
 def delete_fields(storage, cycle):
-    for lead in sorted({*weathernext_cloud.chart_leads(), *guidance_only_leads()}):
+    for lead in sorted({*weathernext_cloud.chart_leads(), *guidance_only_leads(), *drawn_leads(cycle)}):
         storage.delete(r2_keys.STATE_CHART_FIELDS(MODEL, cycle, lead))
 
 
@@ -285,6 +301,12 @@ def expire(storage, index, now):
     last = (now - timedelta(days=KEEP_UPPER_DAYS)).replace(hour=0)
     for back in range(8):       # four days' worth, so that a few days without a run leave nothing behind
         storage.delete(r2_keys.STATE_GUEST_UPPER(MODEL, (last - timedelta(hours=12 * back)).strftime("%Y%m%d%H")))
+    drawn = (now - timedelta(days=KEEP_FIELD_DAYS)).strftime("%Y%m%d%H")
+    for cycle, entry in index["cycles"].items():
+        if cycle < drawn and entry.get("averages") and entry.get("guidance"):
+            delete_fields(storage, cycle)
+            del entry["averages"]
+            put_private_json(storage, r2_keys.STATE_CHART_INDEX(MODEL), index)
     first = (now - timedelta(days=KEEP_DAYS)).strftime("%Y%m%d%H")
     old = {cycle: index["cycles"].pop(cycle) for cycle in sorted(index["cycles"]) if cycle < first}
     if not old:
@@ -294,7 +316,7 @@ def expire(storage, index, now):
         for lead, charts in entry["charts"].items():
             for chart in charts:
                 storage.delete(r2_keys.STATE_CHART_IMAGE(MODEL, cycle, stored_name(lead, chart)))
-        if not entry.get("guidance"):
+        if entry.get("averages") or not entry.get("guidance"):
             delete_fields(storage, cycle)
 
 
@@ -326,13 +348,14 @@ def run(cloud, storage, members, statistics, terrain, commit, emit, *, now=None,
                 if not average(cloud, storage, usage, cycle, commit, emit, now):
                     continue
                 store_upper(storage, cycle)
-                entry["upper"] = True
+                entry["upper"] = entry["averages"] = True
             store = weathernext.Store(statistics, cycle)
             check_surface(store)
-            leads = [lead for lead in daily_leads() if str(lead) not in entry["charts"]]
+            leads = [lead for lead in drawn_leads(cycle) if str(lead) not in entry["charts"]]
             if leads:
                 ground = ground or terrain()
-                frames = weathernext_charts.lead_fields(storage, store, ground, cycle, leads, emit)
+                frames = weathernext_charts.lead_fields(storage, store, ground, cycle, leads, emit,
+                                                        keep=functools.partial(keep_between, storage, cycle))
                 publish(storage, frames, cycle, index, emit, pool=pool, wall=wall)
             entry["complete"] = True
             put_index(storage, index, cycle, wall=wall)

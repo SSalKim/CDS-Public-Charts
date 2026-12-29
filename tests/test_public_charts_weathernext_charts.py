@@ -6,7 +6,7 @@ from unittest import mock
 
 import numpy as np
 
-from public_charts import plotter, weathernext_charts as charts
+from public_charts import plotter, policy, weathernext_charts as charts
 
 
 class WeatherNextChartsTest(unittest.TestCase):
@@ -26,7 +26,20 @@ class WeatherNextChartsTest(unittest.TestCase):
         self.assertEqual(fetch.call_count, len(charts.MAPS))
 
     def test_windows_follow_the_chart_leads(self):
-        self.assertEqual([charts.window(lead) for lead in (6, 84, 96, 108, 360)], [6, 6, 6, 12, 12])
+        leads = (6, 84, 96, 108, 360)
+        self.assertEqual([charts.window("2026122912", lead) for lead in leads], [6, 6, 6, 12, 12])
+        self.assertEqual([charts.window("2026123000", lead) for lead in leads], [6, 3, 6, 12, 12])
+        self.assertEqual(charts.chart_leads("2026123000"), [*range(6, 85, 3), 90, 96, *range(108, 361, 12)])
+
+    def test_the_note_is_for_charts_with_pressure_levels_only(self):
+        note = lambda lead, product, cycle="2026123000": charts.interpolated_label(cycle, lead, product) is not None
+        self.assertEqual([note(9, name) for name in ("acptot", "acrain", "surfce", "anlsfc")], [False] * 4)
+        self.assertEqual([note(9, name) for name in ("gph500", "acptot_snow", "acrain_snowdepth", "anltpw")], [True] * 4)
+        self.assertEqual([note(12, "gph500"), note(90, "gph500"), note(9, "gph500", "2026122912")], [True, False, False])
+
+    def test_months_with_the_200_hpa_chart_stay_six_hourly(self):
+        self.assertFalse(policy.wn3_3h("2027050100"))
+        self.assertTrue(policy.wn3_3h("2027110100"))
 
     def test_interpolation_and_pressure(self):
         latitude, longitude = np.arange(30, 33.), np.arange(120, 124.)

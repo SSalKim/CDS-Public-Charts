@@ -129,12 +129,13 @@ def relative_humidity_700(temperature, humidity):
     return np.clip(q*700/(.622+.378*q)/saturation*100, 0, 110)
 
 
-def network_input(cycle, start, fields, rains, *, dewpoint=True):
+def network_input(cycle, start, fields, rains, *, dewpoint=True, earlier=True):
     """(1, channel, row, column). ``fields``: {hour: {short name: area array}} for start-6, start, +6, +12 (the first
-    only from start 6 on); ``rains``: 6 h mm ending at start, start+6 and start+12. The order is that of training."""
+    only from start 6 on, and never without ``earlier``); ``rains``: 6 h mm ending at start, start+6 and start+12. The
+    order is that of training."""
     known = constants()
     names, mean, spread, scale = known["names"], known["mean"], known["spread"], known["scale"]
-    has = start > 0
+    has = start > 0 and earlier
     def scaled(hour):
         return np.stack([fields[hour][name] if name in fields[hour] else np.full((ROWS, COLUMNS), mean[i], np.float32)
                          for i, name in enumerate(names)])-mean[:, None, None]

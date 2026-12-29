@@ -73,8 +73,11 @@ def paid(cloud, storage, cycle, commit, leads, emit, *, tasks):
     return {"task_seconds": 3800, "objects": daily.planned(leads)["objects"], "bytes": len(leads) * 8_000_000}
 
 
-def frames(storage, store, ground, cycle, leads, emit):
-    yield from ((lead, None, None, None) for lead in leads)
+def frames(storage, store, ground, cycle, leads, emit, *, keep=None):
+    for lead in leads:
+        if lead % 6:
+            keep(lead, weathernext_upper.unpack(FIELDS)[0])
+        yield lead, None, None, None
 
 
 def draw_lead(cycle, lead, asia, korea, totals, folder, note):
@@ -121,7 +124,6 @@ class DailyTest(unittest.TestCase):
         self.assertEqual(len(entry["charts"]), 28)
         self.assertEqual(entry["charts"]["6"], ["gph500_asia", "acptot_hkor"])
         self.assertIn("state/charts/weathernext/2026122312/240_acptot_hkor.webp", self.storage.objects)
-        self.assertFalse([key for key in self.storage.objects if key.endswith(".npz")])
         pack = upper.UpperPack.decode(self.storage.objects["state/verify/upper/weathernext/2026122312.bin.gz"])
         self.assertEqual((pack.filled()[0], pack.filled()[-1], len(pack.filled())), (12, 240, 20))
         self.assertAlmostEqual(pack.at("z500", 24, 37.1, 127.), 54000 / 9.80665, delta=1)
@@ -155,7 +157,7 @@ class DailyTest(unittest.TestCase):
         options = {"cycles": ["2026122312"]}
         self.assertEqual([self.run_daily(statistics=late, **options) for _ in range(2)], [0, 0])
         self.paid.assert_called_once()
-        self.assertEqual(self.storage.json(INDEX)["cycles"]["2026122312"], {"charts": {}, "upper": True})
+        self.assertEqual(self.storage.json(INDEX)["cycles"]["2026122312"], {"charts": {}, "upper": True, "averages": True})
         listed = len(self.members.asked)
         self.assertEqual(self.run_daily(**options), 0)
         self.assertTrue(self.storage.json(INDEX)["cycles"]["2026122312"]["complete"])
@@ -242,9 +244,30 @@ class DailyTest(unittest.TestCase):
         self.assertTrue(entry()["guidance"])
         self.assertEqual([lead for _, lead, *_ in GUIDANCE], list(range(6, 241, 6)))
         self.assertEqual(GUIDANCE[0][2:], (sorted(daily.UPPER_NAMES), -13.15))
-        self.assertFalse([key for key in self.storage.objects if key.endswith(".npz")])
         self.run_daily(cycles=["2026122312"])
         self.assertEqual((len(GUIDANCE), self.paid.call_count), (40, 1))
+
+    def test_the_averages_stay_two_days_for_another_drawing(self):
+        self.run_daily(cycles=["2026122312"])
+        fields = lambda: [key for key in self.storage.objects if key.endswith(".npz")]
+        self.assertEqual(len(fields()), 40)
+        with mock.patch.object(daily, "candidate_cycles", lambda now: []):
+            self.run_daily(now=datetime(2026, 12, 25, 11, tzinfo=timezone.utc))
+            self.assertEqual(len(fields()), 40)
+            self.run_daily(now=datetime(2026, 12, 25, 13, tzinfo=timezone.utc))
+        self.assertEqual(fields(), [])
+        self.assertNotIn("averages", self.storage.json(INDEX)["cycles"]["2026122312"])
+
+    def test_the_hours_between_are_drawn_and_given_to_the_guidance_but_not_paid(self):
+        now, cycle = datetime(2026, 12, 30, 8, tzinfo=timezone.utc), "2026123000"
+        self.assertEqual(self.run_daily(now=now, cycles=[cycle]), 0)
+        self.assertEqual(sorted(self.paid.call_args.args[4]), list(range(6, 241, 6)))
+        drawn = [int(lead) for lead in self.storage.json(INDEX)["cycles"][cycle]["charts"]]
+        self.assertEqual(drawn, [*range(6, 85, 3), 90, 96, *range(108, 241, 12)])
+        self.assertEqual([lead for _, lead, *_ in GUIDANCE], sorted({*range(6, 85, 3), *range(90, 241, 6)}))
+        self.assertEqual(GUIDANCE[1][2:], GUIDANCE[0][2:])
+        self.run_daily(now=now + timedelta(days=9), cycles=[cycle])
+        self.assertFalse([key for key in self.storage.objects if f"/{cycle}/" in key and "charts" in key])
 
     def test_a_run_averaged_at_the_chart_leads_only_still_gets_its_guidance(self):
         with mock.patch.object(weathernext, "add_upper", lambda *arguments: False):
@@ -256,6 +279,7 @@ class DailyTest(unittest.TestCase):
 
     def test_a_run_whose_averages_are_gone_gives_the_guidance_the_verification_levels(self):
         self.run_daily(cycles=["2026122312"])
+        daily.delete_fields(self.storage, "2026122312")
         index = self.storage.json(INDEX)
         del index["cycles"]["2026122312"]["guidance"]
         self.storage.objects[INDEX] = json.dumps(index).encode()

@@ -18,8 +18,8 @@ import time
 
 import numpy as np
 
-from . import policy, r2_keys, weathernext_upper
-from .weathernext_cloud import MODEL, chart_leads
+from . import ai3h, policy, r2_keys, weathernext_cloud, weathernext_middle, weathernext_upper
+from .weathernext_cloud import MODEL
 
 TITLE = "Google DeepMind (WeatherNext3 Mean)"        # user, 12-23
 # User, 12-23. The licence is CC BY 4.0 only from an hour after the valid time; before that Google's terms forbid naming
@@ -36,9 +36,25 @@ MAPS = (("50m", "physical", "land"), ("10m", "physical", "coastline"), ("50m", "
         ("10m", "cultural", "admin_1_states_provinces"))        # what plotter.py draws
 
 
-def window(lead):
+# Charts without anything from the pressure levels: the note on interpolated values is not for them (12-29, user).
+SURFACE_ONLY = frozenset({"surfce", "acptot", "acrain", "anlsfc"})
+
+
+def chart_leads(cycle):
+    """The leads with charts: those of the averages, and from policy.WN3_3H_CUTOVER the hours between them to +84 h."""
+    leads = weathernext_cloud.chart_leads()
+    if policy.wn3_3h(cycle):
+        leads = sorted([*leads, *(lead for lead in range(leads[0], ai3h.LAST_HOUR) if ai3h.interpolated(lead))])
+    return leads
+
+
+def interpolated_label(cycle, lead, product):
+    return ai3h.LABEL if policy.wn3_3h(cycle) and lead <= ai3h.LAST_HOUR and product not in SURFACE_ONLY else None
+
+
+def window(cycle, lead):
     """Hours since the previous chart lead (0 h, not published by this model, counts as one)."""
-    leads = [0, *chart_leads()]
+    leads = [0, *chart_leads(cycle)]
     return lead - leads[leads.index(lead) - 1]
 
 
@@ -69,9 +85,9 @@ class Surface:
             raise ValueError(f"{name} +{lead}h has missing values")
         return values
 
-    def collect(self, leads, workers=12):
-        """({lead: surface fields}, {lead: rain of its chart window, mm}) up to the last lead."""
-        ends = [lead for lead in chart_leads() if lead <= max(leads)]
+    def collect(self, ends, workers=12):
+        """({lead: surface fields}, {lead: mm since the lead before it}) of every chart lead up to the last one."""
+        leads = ends
         fields = {lead: {} for lead in leads}
         rain = {end: np.zeros((len(self.latitude), len(self.longitude)), dtype=np.float32) for end in ends}
         hours = [(hour, min(end for end in ends if end >= hour)) for hour in range(1, ends[-1] + 1)]
@@ -149,14 +165,15 @@ def draw_lead(cycle, lead, asia, korea, totals, folder, note=ATTRIBUTION):
     from .plotter import PUBLIC_PROFILE, render
     from .producer import compose, encode
     from .quality import closed_contour_predicate, display_fields
-    names, hours = [], window(lead)
+    names, hours = [], window(cycle, lead)
 
     def draw(arrays, product, domain, *, accumulation=None, panel=False):
         arrays = display_fields(arrays, cycle, domain, model_id=MODEL)
         return render(arrays, cycle, lead, product, domain, None, accumulation, model_name=TITLE, precipitation_hours=hours,
                       precipitation_field="precipitation", source_note=note, physical_barb_spacing=True,
                       profile=PUBLIC_PROFILE, model_id=MODEL, contour_filter=closed_contour_predicate(arrays, cycle),
-                      diagnostic_snowfall=True, diagnostic_label="Diagnostic", return_frame=True, panel=panel)
+                      diagnostic_snowfall=True, diagnostic_label="Diagnostic",
+                      interpolated_label=interpolated_label(cycle, lead, product), return_frame=True, panel=panel)
 
     def save(frame, product, domain):
         path = Path(folder) / f"{MODEL}_{cycle}_{lead:03}_{product}_{domain}.webp"
@@ -185,13 +202,23 @@ def draw_lead(cycle, lead, asia, korea, totals, folder, note=ATTRIBUTION):
     return names
 
 
-def lead_fields(storage, store, terrain_field, cycle, leads, emit):
+def lead_fields(storage, store, terrain_field, cycle, leads, emit, *, keep=None):
     """(lead, Asia fields, Korea fields, winter totals) of each of ``leads``, in order. The averages of every
-    earlier chart lead must be stored too: the snow totals need their 850 hPa temperature."""
+    earlier chart lead must be stored too: the snow totals need their 850 hPa temperature. An hour between two averages
+    needs those up to 9 h after it (weathernext_middle). ``keep``(lead, averages) takes each interpolated lead's."""
     started = time.monotonic()
-    ends = [lead for lead in chart_leads() if lead <= max(leads)]
+    drawn = [lead for lead in chart_leads(cycle) if lead <= max(leads)]
+    ends = [lead for lead in chart_leads(cycle) if lead <= max(map(weathernext_middle.needs, drawn))]
     surface = Surface(store)
     fields, rain = surface.collect(ends)
+
+    def averages(lead):
+        return weathernext_upper.unpack(storage.get(r2_keys.STATE_CHART_FIELDS(MODEL, cycle, lead), max_bytes=100_000_000))[0]
+
+    middle = None
+    if any(map(ai3h.interpolated, ends)):
+        near = {lead: fields[lead] for lead in ends if lead <= ai3h.LAST_HOUR + ai3h.STEP}
+        middle = weathernext_middle.Middle(cycle, averages, near, rain, surface.latitude, surface.longitude)
     emit({"event": "chart_surface", "leads": len(ends), "seconds": round(time.monotonic() - started), "gigabytes": round(store.bytes / 1e9, 1)})
     terrain = (terrain_field.values, terrain_field.latitude, terrain_field.longitude)
     south, north, west, east = KOREA
@@ -199,8 +226,11 @@ def lead_fields(storage, store, terrain_field, cycle, leads, emit):
     i = np.flatnonzero((surface.longitude >= west - 1e-6) & (surface.longitude <= east + 1e-6))
     korea_axes = (surface.latitude[j], surface.longitude[i], *terrain[1:], surface.latitude, surface.longitude)
     totals = {}
-    for lead in ends:
-        upper, _ = weathernext_upper.unpack(storage.get(r2_keys.STATE_CHART_FIELDS(MODEL, cycle, lead), max_bytes=100_000_000))
+    for lead in drawn:
+        between = ai3h.interpolated(lead)
+        upper = middle.upper(lead) if between else middle.pack(lead) if middle and lead <= ai3h.LAST_HOUR else averages(lead)
+        if between and keep:
+            keep(lead, upper)
         korea = Lead(upper, fields[lead], rain[lead], terrain[0], korea_axes).fields
         water, depth = snow(korea["precipitation"], korea, cycle)
         zero = np.zeros_like(water)
