@@ -796,7 +796,7 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
            precipitation_field="total_precipitation_3h", source_note=None,
            pressure_only=False, upper_level_override=None, physical_barb_spacing=False,
            profile=None, model_id=None, field_masks=None,contour_filter=None,diagnostic_snowfall=False,
-           diagnostic_label=None,return_frame=False,panel=False):
+           diagnostic_label=None,interpolated_label=None,return_frame=False,panel=False):
     started = time.perf_counter()
     xx, yy = np.meshgrid(arrays["longitude"], arrays["latitude"])
     plate = ccrs.PlateCarree()
@@ -2034,6 +2034,8 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
         if source_note:
             note_y=.008 if korea else .012
             source_note="Plotted by WooJin Kim\n"+source_note.replace("Data Sourced from","Data sourced from",1)
+            if interpolated_label:
+                source_note=interpolated_label+"\n"+source_note      # first line of the box (user, 12-29)
             ax.text(.01, note_y, source_note, transform=ax.transAxes, family="DejaVu Sans", fontsize=fs(4.7 if korea else 5.6),
                     color="#333333", ha="left", va="bottom", zorder=10, gid="source-note",
                     bbox={"facecolor":"white", "edgecolor":"none", "alpha":source_note_alpha(cycle,profile), "pad":1})
