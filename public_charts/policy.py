@@ -330,7 +330,7 @@ def ai_3h(model, cycle):
 # First WeatherNext 3 run whose charts are 3-hourly from +6 to +84 h (weathernext_middle; the viewer has the same run,
 # WN3_3H_START and WN3_3H_CUTOVER). The network knows 300 hPa, not the 200 hPa of the May-October charts: until it has
 # learned that level, those months stay 6-hourly here.
-WN3_3H_CUTOVER = "2026123000"
+WN3_3H_CUTOVER = "2026122912"
 
 
 def wn3_3h(cycle):

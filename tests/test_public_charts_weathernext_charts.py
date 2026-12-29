@@ -27,15 +27,15 @@ class WeatherNextChartsTest(unittest.TestCase):
 
     def test_windows_follow_the_chart_leads(self):
         leads = (6, 84, 96, 108, 360)
-        self.assertEqual([charts.window("2026122912", lead) for lead in leads], [6, 6, 6, 12, 12])
-        self.assertEqual([charts.window("2026123000", lead) for lead in leads], [6, 3, 6, 12, 12])
-        self.assertEqual(charts.chart_leads("2026123000"), [*range(6, 85, 3), 90, 96, *range(108, 361, 12)])
+        self.assertEqual([charts.window("2026122900", lead) for lead in leads], [6, 6, 6, 12, 12])
+        self.assertEqual([charts.window("2026122912", lead) for lead in leads], [6, 3, 6, 12, 12])
+        self.assertEqual(charts.chart_leads("2026122912"), [*range(6, 85, 3), 90, 96, *range(108, 361, 12)])
 
     def test_the_note_is_for_charts_with_pressure_levels_only(self):
-        note = lambda lead, product, cycle="2026123000": charts.interpolated_label(cycle, lead, product) is not None
+        note = lambda lead, product, cycle="2026122912": charts.interpolated_label(cycle, lead, product) is not None
         self.assertEqual([note(9, name) for name in ("acptot", "acrain", "surfce", "anlsfc")], [False] * 4)
         self.assertEqual([note(9, name) for name in ("gph500", "acptot_snow", "acrain_snowdepth", "anltpw")], [True] * 4)
-        self.assertEqual([note(12, "gph500"), note(90, "gph500"), note(9, "gph500", "2026122912")], [True, False, False])
+        self.assertEqual([note(12, "gph500"), note(90, "gph500"), note(9, "gph500", "2026122900")], [True, False, False])
 
     def test_months_with_the_200_hpa_chart_stay_six_hourly(self):
         self.assertFalse(policy.wn3_3h("2027050100"))
