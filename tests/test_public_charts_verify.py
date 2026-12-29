@@ -979,6 +979,45 @@ class TopWindTest(unittest.TestCase):
                                   "202612": {"gfs": {"72": [2, 5.0, 13.0, 5.0], "120": [2, 5.0, 13.0, 5.0]}}})
 
 
+class HumidityReferenceTest(unittest.TestCase):
+    """RH over ice (ECMWF from KMA, KIM) becomes the dewpoint over water that a radiosonde reports (12-29)."""
+
+    def pack(self, model, celsius, dewpoint, meta=None):
+        pack = upper.UpperPack(model, "2026122800", [35.0, 36.0], [127.0, 128.0], [24], meta=meta)
+        pack.set_lead(24, {name: np.full((2, 2), {"t700": celsius, "td700": dewpoint}.get(name, 1.0)) for name in upper.FIELD_NAMES})
+        return pack
+
+    def unmarked(self, pack):
+        raw = gzip.decompress(pack.encode())
+        length = int.from_bytes(raw[8:12], "little")
+        header = json.dumps({key: value for key, value in json.loads(raw[12:12 + length]).items() if key != "humidity"}).encode()
+        return gzip.compress(raw[:8] + len(header).to_bytes(4, "little") + header + raw[12 + length:])
+
+    def test_kim_humidity_is_over_ice_below_zero(self):
+        for celsius, humidity in ((-25.0, 60.0), (-15.0, 60.0), (5.0, 60.0)):
+            found = float(upper.dewpoint_from_rh("kim", np.array(celsius), np.array(humidity)))
+            water = float(upper.dewpoint_from_rh("ukmo", np.array(celsius), np.array(humidity))) if celsius > 0 else None
+            vapour = lambda t: 6.112 * np.exp(17.67 * t / (t + 243.5))
+            share = vapour(found) / vapour(celsius) / (humidity / 100)
+            self.assertAlmostEqual(share, {-25.0: 0.785, -15.0: 0.864, 5.0: 1.0}[celsius], 2)   # WMO: ice over water
+            self.assertTrue(water is None or abs(found - water) < 0.01)
+
+    def test_a_pack_from_before_is_corrected_once_when_read(self):
+        kma = {"source": "0.1 deg (KMA APIHUB e010 Asia)"}
+        for model, meta in (("ecmwf", kma), ("kim", None)):
+            before = self.unmarked(self.pack(model, -20.0, -20.0, meta))   # RH 100 %
+            found = upper.UpperPack.decode(before)
+            self.assertAlmostEqual(found.at("td700", 24, 35.5, 127.5), float(upper.dewpoint_from_rh(model, np.array(-20.0), np.array(100.0))), 2)
+            self.assertLess(found.at("td700", 24, 35.5, 127.5), -21)
+            again = upper.UpperPack.decode(found.encode())
+            self.assertAlmostEqual(again.at("td700", 24, 35.5, 127.5), found.at("td700", 24, 35.5, 127.5), 2)
+
+    def test_the_others_are_read_as_they_are(self):
+        for model, meta in (("ecmwf", {"source": "open data 0.1 deg"}), ("ecmwf", None), ("icon", None), ("ukmo", None), ("aigfs", None)):
+            found = upper.UpperPack.decode(self.unmarked(self.pack(model, -20.0, -20.0, meta)))
+            self.assertAlmostEqual(found.at("td700", 24, 35.5, 127.5), -20.0, 2)
+
+
 class EcmwfFromMeteogramTest(unittest.TestCase):
     def test_apihub_gb1_upper_fields_become_a_pack_beside_the_meteogram_cycle(self):
         from public_charts.meteogram import ecmwf_kma, grid

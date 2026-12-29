@@ -8,7 +8,8 @@ box around the Korean sonde stations and kept until it is verified.
 Pack (gzip): b"CDSVUPR1", uint32 header length, JSON header, then int16 [field][lead][lat][lon].
 Fields: t850, t700, td700 (degC), z500 (gpm), u850, v850, u_top, v_top (m/s). The top wind is the top
 chart's: 300 hPa from November to April, 200 hPa otherwise (``policy.top_level`` of the cycle; 12-26, user). Packs cut
-before have 250 hPa wind instead, which is no longer read: their top wind is missing.
+before have 250 hPa wind instead, which is no longer read: their top wind is missing. Packs without ``humidity`` in the
+header (before 12-29) hold too moist a td700 where the source gives RH over ice (``RH_OVER_ICE``); reading corrects it.
 
 Sources: the chart pipeline's providers (byte-range GRIB) for AIFS, GFS, AIGFS and CMC; ICON
 remapped to 0.125 deg over the box only; UKMO from its native NetCDF. ECMWF 00/12 UTC is cut by the
@@ -63,11 +64,34 @@ def source_keys(cycle):
     return *COMMON_KEYS, *top_keys(cycle)
 
 
-def dewpoint_c(q, pressure_pa):
-    q = np.clip(np.asarray(q, dtype=np.float64), 1e-8, None)
-    vapour = q * pressure_pa / (0.622 + 0.378 * q)
+def dewpoint_of(vapour):
+    """degC over water, as a radiosonde reports it, from the vapour pressure (Pa)."""
     gamma = np.log(vapour / 611.2)
     return 243.5 * gamma / (17.67 - gamma)
+
+
+def dewpoint_c(q, pressure_pa):
+    q = np.clip(np.asarray(q, dtype=np.float64), 1e-8, None)
+    return dewpoint_of(q * pressure_pa / (0.622 + 0.378 * q))
+
+
+# Below 0 degC these sources give RH over ice, or over a mixture down to -23 degC (12-29, user). Read as over water, the
+# 700 hPa humidity was 12-15 % (ECMWF) and 3-28 % (KIM) above the same runs' own specific humidity. ICON and UKMO: over
+# water; the others give the specific humidity itself.
+RH_OVER_ICE = ("ecmwf", "kim")
+
+
+def saturation(model, celsius):
+    """Vapour pressure (Pa) that ``model`` calls 100 % RH."""
+    from ..apihub_ecmwf import saturation_pressure
+    if model == "ecmwf":
+        return saturation_pressure(celsius + 273.15)
+    ice = 611.21 * np.exp(22.587 * (celsius - 0.01) / (celsius + 273.85))
+    return np.where(celsius < 0, ice, 611.2 * np.exp(17.67 * celsius / (celsius + 243.5)))
+
+
+def dewpoint_from_rh(model, celsius, humidity):
+    return dewpoint_of(np.clip(humidity, 0.1, None) / 100.0 * saturation(model, celsius))
 
 
 def physical(fields, cycle):
@@ -85,10 +109,8 @@ def from_kma_ecmwf(fields, cycle):
     lat, lon, values = boxed(fields)
     u_top, v_top = top_keys(cycle)
     t700 = values["temperature_700"] - 273.15
-    rh = np.clip(values["relative_humidity_700"], 0.1, 100.0)
-    gamma = np.log(rh / 100.0) + 17.67 * t700 / (t700 + 243.5)
     return lat, lon, {"t850": values["temperature_850"] - 273.15, "t700": t700,
-                      "td700": 243.5 * gamma / (17.67 - gamma), "z500": values["geopotential_height_500"],
+                      "td700": dewpoint_from_rh("ecmwf", t700, values["relative_humidity_700"]), "z500": values["geopotential_height_500"],
                       "u850": values["wind_u_850"], "v850": values["wind_v_850"],
                       "u_top": values[u_top], "v_top": values[v_top]}
 
@@ -135,7 +157,8 @@ class UpperPack:
         header = json.dumps({"format": FORMAT, "model": self.model, "cycle": self.cycle,
                              "lat": [round(float(v), 5) for v in self.latitude],
                              "lon": [round(float(v), 5) for v in self.longitude], "leads": self.leads,
-                             "fields": [{"name": name, "scale": scale} for name, scale in FIELDS], **self.meta},
+                             "fields": [{"name": name, "scale": scale} for name, scale in FIELDS],
+                             "humidity": "water", **self.meta},
                             separators=(",", ":")).encode()
         body = np.stack([quantize(self.data[f], scale) for f, (_, scale) in enumerate(FIELDS)]).astype("<i2").tobytes()
         return gzip.compress(MAGIC + struct.pack("<I", len(header)) + header + body, compresslevel=6, mtime=0)
@@ -156,7 +179,11 @@ class UpperPack:
         if names[-1] == "v250":
             data[-2:] = np.nan
         meta = {key: value for key, value in header.items()
-                if key not in {"format", "model", "cycle", "lat", "lon", "leads", "fields"}}
+                if key not in {"format", "model", "cycle", "lat", "lon", "leads", "fields", "humidity"}}
+        model = header["model"]
+        if "humidity" not in header and model in RH_OVER_ICE and (model != "ecmwf" or "KMA" in meta.get("source", "")):
+            t, td = (data[FIELD_NAMES.index(name)] for name in ("t700", "td700"))   # ECMWF's open data has the specific humidity
+            data[FIELD_NAMES.index("td700")] = dewpoint_from_rh(model, t, 100 * np.exp(17.67 * (td / (td + 243.5) - t / (t + 243.5))))
         return cls(header["model"], header["cycle"], header["lat"], header["lon"], header["leads"], data, meta)
 
     def at(self, name, lead, lat, lon):
@@ -322,9 +349,8 @@ def kim_pack(fields):
     kelvin = lambda array: array - 273.15 if np.nanmean(array) > 150 else array
     t700 = kelvin(values["t700"])
     rh700 = values["rh700"] * (100.0 if np.nanmax(values["rh700"]) <= 1.5 else 1.0)
-    gamma = np.log(np.clip(rh700, 0.1, 100.0) / 100.0) + 17.67 * t700 / (t700 + 243.5)
     z500 = values["z500"] / G if np.nanmean(values["z500"]) > 20000 else values["z500"]
-    return lat, lon, {"t850": kelvin(values["t850"]), "t700": t700, "td700": 243.5 * gamma / (17.67 - gamma),
+    return lat, lon, {"t850": kelvin(values["t850"]), "t700": t700, "td700": dewpoint_from_rh("kim", t700, rh700),
                       "z500": z500, "u850": values["u850"], "v850": values["v850"],
                       "u_top": values["u_top"], "v_top": values["v_top"]}
 

@@ -13,6 +13,7 @@ import numpy as np
 
 from .. import sources as base
 from ..aigfs_humidity import vapour_pressure
+from ..apihub_ecmwf import saturation_pressure
 from ..meteogram.grid import EARTH_RADIUS_KM
 
 BASE = "https://openmeteo.s3.us-west-2.amazonaws.com/data_run/"
@@ -164,9 +165,7 @@ def over_water(humidity, celsius):
     over ice below -23 degC and a mixture up to 0 degC (as the IFS does); read as over water it is up to 20 % too
     moist. On 2026-12-29 NOAA's own values came back within the rounding to 1 %."""
     t = np.asarray(celsius) + 273.15
-    water, ice = 17.502 * (t - 273.16) / (t - 32.19), 22.587 * (t - 273.16) / (t + 0.7)
-    share = np.clip((t - 250.16) / 23, 0, 1) ** 2
-    return humidity * (share * np.exp(water) + (1 - share) * np.exp(ice)) * 6.1121 / vapour_pressure(t)
+    return humidity * saturation_pressure(t) / 100 / vapour_pressure(t)
 
 
 # --- one run ---------------------------------------------------------------------------------
