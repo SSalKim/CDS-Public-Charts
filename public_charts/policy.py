@@ -320,7 +320,7 @@ def extended(cycle):
 
 # First cycle whose AIFS and AIGFS charts are 3-hourly to 84 h (ai3h: a network fills the hours between their
 # 6-hourly output and splits their 6 h rain). The viewer has the same date (AI_3H_START, AI_3H_CUTOVER).
-AI_3H_CUTOVER = "2026122912"
+AI_3H_CUTOVER = "2026122906"
 
 
 def ai_3h(model, cycle):
