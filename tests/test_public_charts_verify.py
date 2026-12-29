@@ -11,7 +11,7 @@ import numpy as np
 
 from public_charts import apihub_aux, r2, r2_keys
 from public_charts import sources as base
-from public_charts.meteogram import collector, stations
+from public_charts.meteogram import collector, kim, stations
 from public_charts.verify import archive, due, job, obs, openmeteo, probe, scores, station_scores, upper
 
 UTC = timezone.utc
@@ -479,6 +479,37 @@ class ArchiveTest(unittest.TestCase):
             self.assertEqual(run(), (entry, []))  # an unreadable pack does not shrink the file
             stored = job.get_gz(storage, entry["key"])
             self.assertEqual(sorted(stored["cycles"]["00"]), ["cmc", "gfs"])
+
+
+    def test_kim_dew_points_of_before_the_cutover_are_corrected(self):
+        with tempfile.TemporaryDirectory() as root:
+            storage, leads, cycles = collector.LocalStorage(root), [0, 6, 12], {}
+            for model in ("kim", "gfs"):
+                cycles[model] = {"cycles": {}}
+                for cycle in ("2026122912", "2026123000"):
+                    own = pack(model, cycle, leads, -10.0, 86.0)
+                    own["stations"]["47108"]["td2m"] = [-10.0, None, -20.0]
+                    key = f"meteogram/station/{model}/{cycle}.aaaaaaaaaaaa.json"
+                    collector.put_json(storage, key, own, "x")
+                    cycles[model]["cycles"][cycle] = {"stations": key}
+            collector.put_json(storage, collector.INDEX_KEY, {"models": cycles}, "x")
+            verifier = job.Verifier(storage, now=datetime(2026, 12, 31, tzinfo=UTC), emit=lambda event: None)
+            found = {**verifier.station_packs("20261229"), **verifier.station_packs("20261230")}
+            dew = lambda model, cycle: found[model, cycle]["stations"]["47108"]["td2m"]
+            corrected = dew("kim", "2026122912")
+            # Saturated over ice at -10 degC: 90.7 % over water (WMO), a dewpoint of -11.25 degC.
+            self.assertAlmostEqual(corrected[0], -11.25, delta=.05)
+            self.assertIsNone(corrected[1])
+            self.assertLess(corrected[2], -21)
+            for other in (("kim", "2026123000"), ("gfs", "2026122912"), ("gfs", "2026123000")):
+                self.assertEqual(dew(*other), [-10.0, None, -20.0])
+
+    def test_kim_grids_from_the_cutover_on_hold_dew_points_over_water(self):
+        fields = {"t2m": np.array([[-10.0, 5.0]]), "td2m": np.array([[-10.0, -3.0]])}
+        self.assertIs(kim.over_water("2026122912", fields), fields)
+        found = kim.over_water("2026123000", fields)["td2m"]
+        self.assertAlmostEqual(found[0, 0], -11.25, delta=.05)
+        self.assertAlmostEqual(found[0, 1], -3.0, 3)   # above 0 degC KIM's humidity is over water
 
 
 class StationScoresTest(unittest.TestCase):
@@ -1059,7 +1090,7 @@ class EcmwfFromMeteogramTest(unittest.TestCase):
             self.assertEqual(pack.filled(), [12, 24])
             self.assertAlmostEqual(pack.at("t850", 24, 36.0, 127.0), -8.5, places=2)
             self.assertAlmostEqual(pack.at("z500", 12, 36.0, 127.0), 6100.0)
-            self.assertTrue(-9 < pack.at("td700", 12, 36.0, 127.0) + 7 < 0)  # 50 % RH at -7 C
+            self.assertAlmostEqual(pack.at("td700", 12, 36.0, 127.0), -16.1, delta=.1)  # 50 % RH of the IFS (partly over ice) at -7 C
             # Verification reads it and does not cut ECMWF itself.
             collector.put_json(storage, collector.INDEX_KEY, index, "no-cache")
             verifier = job.Verifier(storage, now=now, emit=lambda event: None,

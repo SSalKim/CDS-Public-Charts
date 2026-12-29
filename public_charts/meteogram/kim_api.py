@@ -172,6 +172,7 @@ class KimApiSource:
             raise base.NotReady("KIM API has no tmax/tmin") from None
 
     def lead(self, cycle, lead):
+        from .kim import over_water
         from .sources import optional, physical, previous_lead
         _, _, fields = self._boxed(cycle, lead, SURFACE)
         previous = previous_lead("kim", cycle, lead)
@@ -187,7 +188,7 @@ class KimApiSource:
             if extremes is not None:
                 fields.update(extremes)
                 start = previous
-        result = physical(fields, start)
+        result = over_water(cycle, physical(fields, start))
         from .sources import optional_upper, upper_wanted
         if upper_wanted("kim", lead):
             upper = optional_upper(lambda: self.levels(cycle, lead), "kim", cycle, lead)

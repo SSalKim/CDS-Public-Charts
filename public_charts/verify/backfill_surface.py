@@ -25,6 +25,7 @@ import numpy as np
 
 from .. import apihub_aux, policy, r2_keys, sources as base
 from ..meteogram import collector, grid, weathernext
+from ..meteogram.kim import over_water
 from ..meteogram.kim_api import KimApi, KimApiSource, SURFACE as KIM_SURFACE
 from ..meteogram.sources import MODELS, MeteogramSource, dewpoint_from_relative_humidity, physical
 from . import archive, backfill, om_archive, scores
@@ -64,7 +65,7 @@ class SixHourlyKim(KimApiSource):
         total = self.total(cycle, lead)   # since the start of the run
         rain = total - self.total(cycle, lead - STEP) if lead > STEP else total
         fields["precipitation"] = np.maximum(np.nan_to_num(rain), 0.0)
-        return physical(fields)
+        return over_water(cycle, physical(fields))
 
 
 def source_for(model, client):
@@ -350,5 +351,6 @@ def score(verifier, folder, days):
                 verifier.emit({"event": "backfill_day_left_out", "day": day, "guest": sorted(guest.keys() & {cycle for _, cycle in paths})})
                 continue
             packs = {key: json.loads(gzip.decompress(path.read_bytes())) for key, path in paths.items()}
+            packs = {(model, cycle): verifier.kim_dewpoints(cycle, pack) if model == "kim" else pack for (model, cycle), pack in packs.items()}
             verifier.score_day(index, day, final=True, packs=packs, lacking=LACKING)
     return verifier.run(("summary",), before=load)

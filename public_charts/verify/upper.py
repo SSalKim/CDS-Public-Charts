@@ -94,6 +94,11 @@ def dewpoint_from_rh(model, celsius, humidity):
     return dewpoint_of(np.clip(humidity, 0.1, None) / 100.0 * saturation(model, celsius))
 
 
+def dewpoint_again(model, celsius, dewpoint):
+    """The dewpoint (degC) of a humidity over ice that was read as over water."""
+    return dewpoint_from_rh(model, celsius, 100 * np.exp(17.67 * (dewpoint / (dewpoint + 243.5) - celsius / (celsius + 243.5))))
+
+
 def physical(fields, cycle):
     """Chart-pipeline keys (K, kg/kg, m2/s2, m/s) -> pack fields."""
     u_top, v_top = top_keys(cycle)
@@ -183,7 +188,7 @@ class UpperPack:
         model = header["model"]
         if "humidity" not in header and model in RH_OVER_ICE and (model != "ecmwf" or "KMA" in meta.get("source", "")):
             t, td = (data[FIELD_NAMES.index(name)] for name in ("t700", "td700"))   # ECMWF's open data has the specific humidity
-            data[FIELD_NAMES.index("td700")] = dewpoint_from_rh(model, t, 100 * np.exp(17.67 * (td / (td + 243.5) - t / (t + 243.5))))
+            data[FIELD_NAMES.index("td700")] = dewpoint_again(model, t, td)
         return cls(header["model"], header["cycle"], header["lat"], header["lon"], header["leads"], data, meta)
 
     def at(self, name, lead, lat, lon):
