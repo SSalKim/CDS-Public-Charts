@@ -1,0 +1,18 @@
+name: Memory probe (temporary)
+on:
+  push:
+    branches: [ai3h-memory]
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    env: {OPENBLAS_NUM_THREADS: '1', OMP_NUM_THREADS: '1'}
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.12.15'}
+      - run: pip install -q onnxruntime==1.32.0 numpy
+      - run: for a in "default 1" "default 3" "n 1" "np 1" "np 3"; do python probe_memory.py $a; done
