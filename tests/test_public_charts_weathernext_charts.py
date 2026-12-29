@@ -6,7 +6,7 @@ from unittest import mock
 
 import numpy as np
 
-from public_charts import plotter, weathernext_charts as charts
+from public_charts import plotter, policy, weathernext_charts as charts
 
 
 class WeatherNextChartsTest(unittest.TestCase):
@@ -42,6 +42,65 @@ class WeatherNextChartsTest(unittest.TestCase):
         self.assertEqual(plotter.wind_speed(fields, 850)[0], 5)
         self.assertEqual(plotter.wind_speed({**fields, "wind_speed_850": np.array([7.])}, 850)[0], 7)
         self.assertEqual(plotter.equivalent_potential_temperature({"theta_e_850": np.array([300.])}, 850)[0], 300)
+
+    @staticmethod
+    def column(surface, aloft_925, aloft_850, pressure=101500.):
+        """Two cells of a nearly saturated column (C), as Lead.fields holds them; 1000 hPa halfway to the ground."""
+        full = lambda value: np.full((1, 2), float(value))
+        humid = lambda celsius, level: full(.95 * .622 * 6.112 * np.exp(17.67 * celsius / (celsius + 243.5)) / level)
+        ground = (surface + aloft_925) / 2
+        q1000, q925 = humid(ground, 1000), humid(aloft_925, 925)
+        layer = ((ground + aloft_925) / 2 + 273.15) * (1 + .608 * (q1000 + q925) / 2)
+        return {"temperature_2m": full(surface + 273.15), "dewpoint_2m": full(surface + 272.65), "surface_pressure": full(pressure),
+                "temperature_925": full(aloft_925 + 273.15), "temperature_850": full(aloft_850 + 273.15),
+                "geopotential_1000": full(1000.), "geopotential_925": 1000 + charts.DRY_GAS * np.log(1000 / 925) * layer,
+                "specific_humidity_1000": q1000, "specific_humidity_925": q925, "specific_humidity_850": humid(aloft_850, 850)}
+
+    def test_thickness_gives_the_1000_hpa_temperature(self):
+        np.testing.assert_allclose(charts.temperature_1000(self.column(4, -2, -6)), 273.15 + 1, atol=1e-6)
+
+    def test_share_of_snow_follows_the_profile(self):
+        rain = np.full((1, 2), 3.)
+        cold, mixed, warm = (charts.snow_profile(self.column(*at)) for at in ((-6, -10, -14), (1.5, -1, -4), (9, 5, 1)))
+        water, pure = charts.snowfall(rain, 6, cold, cold)
+        self.assertGreater(water.min(), 2.9)
+        self.assertGreaterEqual(pure.min(), .95)
+        water, pure = charts.snowfall(rain, 6, mixed, mixed)
+        self.assertTrue(np.all((water > .3) & (water < 2.9)) and pure.max() < .95, (water, pure))
+        self.assertLess(charts.snowfall(rain, 6, warm, warm)[0].max(), .05)
+        # The first window has no start; 6 mm in 12 h are read as 3 mm in 6 h.
+        np.testing.assert_allclose(charts.snowfall(rain, 6, None, mixed)[0], water)
+        np.testing.assert_allclose(charts.snowfall(2 * rain, 12, mixed, mixed)[0], 2 * water)
+
+    def test_new_snowfall_starts_with_its_cycle(self):
+        upper = {name: value for name, value in self.column(1.5, -1, -4).items()
+                 if name.startswith(("temperature_9", "temperature_8", "geopotential", "specific"))}
+        column = self.column(1.5, -1, -4)
+
+        class Surface:
+            latitude, longitude = np.array([36.]), np.array([127., 128.])
+
+            def __init__(self, store):
+                pass
+
+            def collect(self, ends):
+                return ({lead: {name: column[name] for name in ("temperature_2m", "dewpoint_2m")} for lead in ends},
+                        {lead: np.full((1, 2), 3.) for lead in ends})
+
+        def lead(upper, surface, rain, terrain, axes):
+            return mock.Mock(fields={**upper, **surface, "surface_pressure": column["surface_pressure"], "precipitation": rain})
+
+        def totals(cycle):
+            with mock.patch.multiple(charts, Surface=Surface, Lead=lead), \
+                    mock.patch.object(charts.weathernext_upper, "unpack", lambda body: ({**upper, "latitude": 0, "longitude": 0}, None)):
+                ground = mock.Mock(values=0, latitude=0, longitude=0)
+                return [out[-1] for out in charts.lead_fields(mock.Mock(), mock.Mock(bytes=0), ground, cycle, [12, 18], lambda event: None)]
+
+        self.assertNotIn("pure", totals("2026122900")[0])
+        first, second = totals(policy.WEATHERNEXT_SNOW_CUTOVER)
+        self.assertLess(first["pure"].max(), .95)
+        self.assertTrue(np.all((first["snow"] > .3) & (first["snow"] < 2.9)))
+        np.testing.assert_allclose(second["total_snow"], 3 * second["snow"], rtol=1e-5)     # +6, +12 and +18 h
 
 
 if __name__ == "__main__":
