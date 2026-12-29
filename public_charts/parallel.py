@@ -22,7 +22,7 @@ from threading import Event, Thread, RLock
 from urllib.parse import urlsplit
 
 from . import apihub_ecmwf, policy
-from .resources import WorkerMemoryBudget
+from .resources import WorkerMemoryBudget, trim_memory
 from . import input_cache
 
 _EVENTS = _CANCELLED = None
@@ -130,13 +130,7 @@ def release_memory():
     and the memory budget learned those inflated peaks. malloc_trim returns the free pages.
     """
     gc.collect()
-    if not sys.platform.startswith("linux"):
-        return False
-    try:
-        import ctypes
-        return bool(ctypes.CDLL("libc.so.6").malloc_trim(0))
-    except (OSError, AttributeError):
-        return False
+    return trim_memory()
 
 
 def invoke_task(slot, function, *args):

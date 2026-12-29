@@ -26,12 +26,14 @@ def watch():
 threading.Thread(target=watch,daemon=True).start()
 root=Path(tempfile.mkdtemp()); cycle='2026122906'
 from public_charts import policy
-for h in hours:
-    phase[0]='collect'
+def lead(h):
     arrays,_,_=sources.collect('aifs',cycle,h,root,upper_level=300,include_products=True)
-    phase[0]='surface'
     try: producer.prefetch_surface('aifs',cycle,h,root,arrays,root/'checkpoints')
-    except Exception as e: print('ERR',type(e).__name__,str(e)[:150])
-    del arrays; phase[0]='idle'; gc.collect(); a=status(); libc.malloc_trim(0); b=status()
-    print(f"RESULT {mode} +{h} t={time.time()-t0:.0f}s now={a} after_trim={b['VmRSS']} live_np={sum(o.nbytes for o in gc.get_objects() if isinstance(o,np.ndarray))>>20} peaks={peaks}",flush=True)
-print('RESULT runs(before,after)',mode,ev,flush=True)
+    except Exception as e: print('ERR',h,type(e).__name__,str(e)[:150])
+if mode=='pair':
+    T=[threading.Thread(target=lead,args=(h,)) for h in hours]; [x.start() for x in T]; [x.join() for x in T]
+else:
+    for h in hours: lead(h)
+gc.collect(); a=status(); libc.malloc_trim(0)
+print(f"RESULT {sys.argv[1:]} t={time.time()-t0:.0f}s now={a} after_trim={status()['VmRSS']} peaks={peaks}",flush=True)
+print('RESULT runs(before,after)',ev,flush=True)

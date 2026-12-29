@@ -145,9 +145,16 @@ def run(values):
 
     With the runtime's own memory pool a process kept 3.3 GB after one run and 8.2 GB after three at once (hosted
     runner, 12-29); the worker budget then found no room for any new lead, and both runners stood idle for 30 min.
-    Without it 0.4 GB stay and one run needs 1.3 GB for 3.5 s; the values are the same."""
+    Without it 0.4 GB stay and one run needs 1.3 GB for 3.5 s; the values are the same.
+    Freed pages go back before and after the run, not only at the end of the task: reading and decoding the
+    source files leaves about 1 GB of them, and a late lead's snow total runs the network for every step."""
+    from .resources import trim_memory
     with _run_lock:
-        return network().run(None, {"x": values})[0]
+        trim_memory()
+        try:
+            return network().run(None, {"x": values})[0]
+        finally:
+            trim_memory()
 
 
 def cut(field):

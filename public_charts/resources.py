@@ -1,8 +1,10 @@
 """Conservative worker sizing, laptop VTG priority, and read-only Linux metrics."""
 from collections import deque
+import ctypes
 import os
 from pathlib import Path
 import subprocess
+import sys
 from threading import Event, Thread, Lock, RLock
 import time
 
@@ -77,6 +79,16 @@ def worker_count(requested="auto", *, local=False, memory=None, cpus=None, extra
     if extra_slot and not local and cap == 4 and free is not None and free >= EXTRA_RENDER_SLOT_MEMORY:
         cap = 5
     return cap if requested == "auto" else min(int(requested), cap)
+
+
+def trim_memory():
+    """Give the pages this process has freed back to the system (glibc keeps them otherwise)."""
+    if not sys.platform.startswith("linux"):
+        return False
+    try:
+        return bool(ctypes.CDLL("libc.so.6").malloc_trim(0))
+    except (OSError, AttributeError):
+        return False
 
 
 def process_rss(pid):
