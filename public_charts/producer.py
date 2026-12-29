@@ -513,7 +513,7 @@ def produce_charts(model, cycle, hour, root, existing, publish, *, force=False, 
                       physical_barb_spacing=True, profile=PUBLIC_PROFILE, model_id=model,
                       contour_filter=closed_contour_predicate(arrays, cycle), diagnostic_snowfall=diagnostic_snow,
                       diagnostic_label="Diagnostic" if diagnostic_snow else None,
-                      interpolated_label=policy.interpolated_label(model, cycle, hour, product),
+                      interpolated_label=policy.interpolated_label(model, cycle, hour),
                       return_frame=True, panel=panel)
         collect_garbage()
         timings["plot_seconds"] += time.monotonic() - started

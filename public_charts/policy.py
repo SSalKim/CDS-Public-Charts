@@ -327,13 +327,10 @@ def ai_3h(model, cycle):
     return model in {"aifs", "aigfs"} and bool(cycle) and cycle >= AI_3H_CUTOVER
 
 
-def interpolated_label(model, cycle, hour, product):
-    """Third line of the credit box of a chart that shows an interpolated hour or 3 h rain (ai3h), else None."""
-    if not ai_3h(model, cycle):
-        return None
+def interpolated_label(model, cycle, hour):
+    """Note on every chart of the 3-hourly part of a run, published hours too (ai3h; user, 12-29), else None."""
     from . import ai3h
-    rain = 0 < hour <= ai3h.LAST_HOUR and (product == "surfce" or product.startswith("ac"))
-    return ai3h.LABEL if ai3h.interpolated(hour) else ai3h.RAIN_LABEL if rain else None
+    return ai3h.LABEL if ai_3h(model, cycle) and hour <= ai3h.LAST_HOUR else None
 
 
 def hours(model, cycle=None):

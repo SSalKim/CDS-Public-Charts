@@ -32,7 +32,6 @@ TAPER = 12              # cells over which the correction fades to the straight 
 NETWORK = Path(__file__).with_name("ai3h.onnx")
 CONSTANTS = Path(__file__).with_name("ai3h.npz")
 LABEL = "ML-based 6- to 3-hourly interpolation"
-RAIN_LABEL = LABEL+" (precip. only)"      # a published hour: only its 3 h rain comes from the network
 VERSION = 1
 ACCUMULATED = frozenset({"precipitation", "snowfall_water_equivalent"})
 CATEGORICAL = frozenset({"precipitation_type"})
