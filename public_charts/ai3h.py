@@ -506,6 +506,24 @@ def _machine_lock(path, client):
         yield                # closing the file releases it, also when the process dies
 
 
+@contextmanager
+def claim(path):
+    """Whether this process may do the work ``path`` stands for: False while another one of this machine does it."""
+    try:
+        import fcntl
+    except ImportError:      # Windows: no lock between processes, everyone does all of it
+        yield True
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a+b") as handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield False
+            return
+        yield True           # closing the file releases it, also when the process dies
+
+
 def _keep(path, arrays):
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(path.name+f".{uuid.uuid4().hex}.tmp")

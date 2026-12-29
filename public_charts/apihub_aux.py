@@ -16,7 +16,9 @@ it reads ASOS and the soundings, not ``sts_ta``, and KIM only once its account h
 """
 import json
 import os
+import threading
 import time
+from urllib.parse import urlsplit
 
 import requests
 
@@ -27,6 +29,55 @@ NOT_QUOTA = ("신청", "도메인")   # words of a 403 that is not about the dai
 REFUSED = (401, 403)    # key unknown or expired; daily quota spent, or a product the key has not applied for
 SPENT_SECONDS = 600     # a small-API key whose daily limit is spent is left alone this long
 _spent = {}             # {key: time.monotonic() when it is asked again}
+
+
+class Reach:
+    """Whether APIHUB's hosts answer from this machine. Some hosted runners cannot connect at all: every request
+    then ends in a ConnectTimeout, 10 s each and tried 3 or 4 times, and the guidance spent 9 minutes on KIM and
+    ECMWF while AIFS waited its turn (12-29 12Z). After FAILURES of them in a row nobody asks that host for
+    REST_SECONDS; the first request after that decides whether it rests again."""
+
+    FAILURES, REST_SECONDS = 3, 180
+
+    def __init__(self, *, clock=time.monotonic, emit=None):
+        self.clock, self.lock = clock, threading.Lock()
+        self.emit = emit or (lambda event: print(json.dumps(event), flush=True))
+        self.failures, self.until = {}, {}
+
+    def resting(self, host):
+        with self.lock:
+            return self.clock() < self.until.get(host, float("-inf"))
+
+    def failed(self, host, error):
+        """A request that got no answer; only a connection that was never made counts."""
+        if not isinstance(error, requests.exceptions.ConnectTimeout):
+            return
+        with self.lock:
+            self.failures[host] = self.failures.get(host, 0) + 1
+            rest = self.failures[host] >= self.FAILURES and self.clock() >= self.until.get(host, float("-inf"))
+            if rest:
+                self.until[host] = self.clock() + self.REST_SECONDS
+        if rest:
+            self.emit({"event": "apihub_unreachable", "host": host, "rest_seconds": self.REST_SECONDS})
+
+    def get(self, session, url, **request):
+        """``session.get`` unless the host rests: then a SourceDeferred, so the caller goes on with other work."""
+        from .sources import SourceDeferred
+        host = urlsplit(url).hostname
+        if self.resting(host):
+            raise SourceDeferred("apihub_unreachable")
+        try:
+            response = session.get(url, **request)
+        except requests.RequestException as error:
+            self.failed(host, error)
+            raise
+        self.answered(host)
+        return response
+
+    def answered(self, host):
+        with self.lock:
+            self.failures.pop(host, None)
+            self.until.pop(host, None)
 
 
 def aux_key():

@@ -74,8 +74,10 @@ class KmaEcmwfFiles:
     """Downloads one gb1 file per lead to a temporary file and returns its path. ``auth_key``: one key, or
     several in the order they are used (``apihub_aux.pub_keys``)."""
 
-    def __init__(self, session, auth_key, work, *, sleep=None, emit=None):
+    def __init__(self, session, auth_key, work, *, sleep=None, emit=None, reach=None):
+        """``reach``: an ``apihub_aux.Reach``, for a caller that has other work while the hub cannot be reached."""
         import time
+        self.fetch = session.get if reach is None else lambda url, **request: reach.get(session, url, **request)
         self.session, self.work = session, work
         self.all_keys = [key for key in ([auth_key] if isinstance(auth_key, str) else auth_key) if key]
         self.keys = list(self.all_keys)     # those APIHUB has not refused since the last reset
@@ -137,8 +139,8 @@ class KmaEcmwfFiles:
         """The answer to the first key that is not refused; a refused one rests until the reset."""
         usable = len(self.keys)
         try:
-            return apihub_aux.ask(lambda key: self.session.get(BASE, params={"file": path, "authKey": key},
-                                                               timeout=timeout, stream=True), self.keys, self.emit)
+            return apihub_aux.ask(lambda key: self.fetch(BASE, params={"file": path, "authKey": key},
+                                                         timeout=timeout, stream=True), self.keys, self.emit)
         finally:
             if len(self.keys) < usable:
                 self.keys_reset = next_quota_reset(self.now())

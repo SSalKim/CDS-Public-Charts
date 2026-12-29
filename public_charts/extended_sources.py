@@ -896,6 +896,34 @@ def half_window(extra,end):
     return half
 
 
+def share_half_steps(extra,ends):
+    """Make the 3 h snow steps ``ends`` together with the machine's other leads: each takes a window (one
+    interpolation, two steps) that nobody has in hand.
+
+    All late leads of AIFS arrive at once and need the same 14 windows. In the same order they waited for each
+    other at every one, for 3.5 minutes, while no other lead was prepared (12-29 12Z). Not for AIGFS: a step
+    without the one before it reads more from NOMADS, and its leads arrive one by one.
+    """
+    if extra.model=="aigfs":
+        return
+    windows={}
+    for end in ends:
+        windows.setdefault(ai3h.window(end)[0],[]).append(end)
+    while windows:
+        busy={}
+        for start,steps in windows.items():
+            extra.check_budget()
+            with ai3h.claim(extra.checkpoints/snow_checkpoint_name(extra,f"steps/{start:03}.claim")) as free:
+                if free:
+                    for end in steps:
+                        cached_snow_step(extra,end,ai3h.STEP//2)    # read when another lead has made it
+                else:
+                    busy[start]=steps
+        if len(busy)==len(windows):
+            time.sleep(.1)
+        windows=busy
+
+
 def depth_total(extra,hour):
     """Sum of the 3 h windows' depths up to ``hour`` (at most ai3h.LAST_HOUR), resumed from the last one kept."""
     key="total_snowfall_depth_diagnostic"
@@ -907,6 +935,7 @@ def depth_total(extra,hour):
         if kept is not None:
             total,ends=kept[key],ends[index+1:]
             break
+    share_half_steps(extra,ends)
     for end in ends:
         extra.check_budget()
         depth=half_window(extra,end)["snowfall_depth_diagnostic"].astype(np.float64)

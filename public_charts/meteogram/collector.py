@@ -659,6 +659,7 @@ def ingest_busy(storage):
 
 def http_source_factory(work, storage=None):
     """Each model cycle gets its own byte cache, removed when the cycle is done."""
+    reach = apihub_aux.Reach()      # for the whole run: KIM and ECMWF rest while APIHUB cannot be reached
     def factory(model, variant=None):
         if model == "kim":
             import os
@@ -669,7 +670,7 @@ def http_source_factory(work, storage=None):
                 from .kim import KimFiles, KimSource
                 source = KimSource(KimFiles(session, apihub_aux.pub_keys(), busy=ingest_busy(storage)))
             else:
-                source = KimApiSource(KimApi(session, apihub_aux.small_keys()))
+                source = KimApiSource(KimApi(session, apihub_aux.small_keys(), reach=reach))
             source.cleanup = session.close
             return source
         root = Path(work) / f"grib-{model}-{time.monotonic_ns()}"
@@ -680,7 +681,7 @@ def http_source_factory(work, storage=None):
             root.mkdir(parents=True, exist_ok=True)
             session = requests.Session()
             from ..verify.upper import leads as upper_leads
-            files = KmaEcmwfFiles(session, apihub_aux.pub_keys(), str(root))
+            files = KmaEcmwfFiles(session, apihub_aux.pub_keys(), str(root), reach=reach)
             stage = None
             if storage is not None and os.environ.get("ECMWF_STAGE") != "off":
                 from ..ecmwf_stage import StageReader

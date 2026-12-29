@@ -3,7 +3,7 @@ import sys
 import tempfile
 import time
 import unittest
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -182,7 +182,8 @@ class ThreeHourly(unittest.TestCase):
                     "snowfall_diagnostic": 0., "interval_rain": rain[end], "temperature_2m": np.full(shape, 271.),
                     "relative_humidity_2m": np.full(shape, 90.), "temperature_850_c": np.full(shape, -9.)}
         halves = {hour: half(None, hour, 3) for hour in (81, 84)}
-        extra = SimpleNamespace(cycle=START, model="aifs", halves=True, check_budget=lambda: None)
+        extra = SimpleNamespace(cycle=START, model="aifs", halves=True, check_budget=lambda: None,
+                                checkpoints=Path(self.root)/"checkpoints")
         extra.published = lambda: SimpleNamespace(halves=False)
         kept = {}
         extra.checkpoint = kept.get
@@ -205,6 +206,37 @@ class ThreeHourly(unittest.TestCase):
         np.testing.assert_allclose(second["total_"+depth], 7+own[81]+own[84], rtol=1e-6)
         for part, hour in ((first, 81), (second, 84)):
             self.assertLessEqual((part[water]-rain[hour]).max(), 1e-9)
+
+    def test_late_leads_take_different_windows(self):
+        """The window another lead has in hand comes last, and is then read, not made again."""
+        folder, asked, busy = Path(self.root)/"checkpoints", [], [0, 6]
+        extra = SimpleNamespace(cycle=START, model="aifs", check_budget=lambda: None, checkpoints=folder)
+
+        @contextmanager
+        def claim(path):
+            start = int(path.stem)
+            yield start not in busy
+            if start == 12 and busy:
+                busy.clear()        # the other lead is ready
+        with patch.object(ai3h, "claim", claim), \
+                patch.object(extended_sources, "cached_snow_step", lambda _, end, cadence: asked.append((end, cadence))):
+            extended_sources.share_half_steps(extra, [3, 6, 9, 12, 15, 18, 21])
+            self.assertEqual(asked, [(end, 3) for end in (15, 18, 21, 3, 6, 9, 12)])
+            asked.clear()
+            extra.model = "aigfs"
+            extended_sources.share_half_steps(extra, [3, 6])
+            self.assertEqual(asked, [], "AIGFS keeps its order")
+
+    def test_a_claim_is_for_one_process_and_ends_with_it(self):
+        if sys.platform != "linux":
+            self.skipTest("the lock between processes is fcntl's")
+        path = Path(self.root)/"new"/"000.claim"
+        with ai3h.claim(path) as mine, ai3h.claim(path) as other:
+            self.assertEqual((mine, other), (True, False))
+        with self.assertRaises(ValueError), ai3h.claim(path):
+            raise ValueError
+        with ai3h.claim(path) as again:
+            self.assertTrue(again)
 
     def test_middle_hour_is_the_line_plus_the_correction_and_published_hours_stay(self):
         provider = Source("aigfs", self.root)
