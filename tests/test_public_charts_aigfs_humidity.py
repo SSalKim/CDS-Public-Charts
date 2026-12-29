@@ -53,11 +53,11 @@ class LearnedHumidity(unittest.TestCase):
         np.testing.assert_allclose(pressure, chart["surface_pressure"], rtol=1e-6)
 
     def test_starts_at_its_cutover_with_its_own_checkpoints(self):
-        old = extra_result({**fields(70.), "temperature_700": np.full(SHAPE, 255.)}, "2026122912")
+        old = extra_result({**fields(70.), "temperature_700": np.full(SHAPE, 255.)}, "2026122900")
         self.assertGreater(np.abs(old["relative_humidity_2m"] - extra_result(fields(70.))["relative_humidity_2m"]).max(), .5)
-        self.assertFalse(policy.aigfs_learned("2026122912"))
+        self.assertFalse(policy.aigfs_learned("2026122900"))
         self.assertEqual(snow_checkpoint_name(ExtraFields(".", "aigfs", CYCLE), "snow/006.npz")[:16], "aigfs-learned-v1")
-        self.assertEqual(snow_checkpoint_name(ExtraFields(".", "aigfs", "2026122912"), "snow/006.npz")[:12], "aigfs-sea-v3")
+        self.assertEqual(snow_checkpoint_name(ExtraFields(".", "aigfs", "2026122900"), "snow/006.npz")[:12], "aigfs-sea-v3")
 
     def test_missing_input_is_an_error(self):
         values = fields(70.)
