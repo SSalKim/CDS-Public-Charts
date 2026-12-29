@@ -15,9 +15,9 @@ SCALE=['winter']; RESERVED.extend(q for q in dict.fromkeys(SC+SD))
 CRIT={'no5':('CTL',None),'no1':('MED',50),'no2':('75%',75),'no3':('90%',90),'no4':('MAX',100)}
 ens=functools.lru_cache(8)(lambda h:{k:v for k,v in np.load(work()/f'raw/{h:03}.npz').items()})
 KI=(slice(68,232),slice(290,470))          # tp(75..-5N,30..210E)에서 58..17.25N, 102.5..147.25E
-def three_hourly():
-    """3시간 보간값(mid/)이 다 있는가. 없으면 6시간 원자료로만 그린다. 원자료 폴더와 섞지 않는다."""
-    return all((work()/f'mid/{h:03}.npz').exists() for h in range(3,136,6))
+def three_hourly(last=135):
+    """3시간 보간값(mid/)이 last까지 다 있는가. 없으면 6시간 원자료로만 그린다. 원자료 폴더와 섞지 않는다."""
+    return all((work()/f'mid/{h:03}.npz').exists() for h in range(3,last+1,6))
 NOTE3='ML-based 6- to 3-hourly interpolation'
 @functools.lru_cache(64)
 def tpk(h):
@@ -57,21 +57,23 @@ def rain(kind,crit,cyc,out):
     init=dt.datetime.strptime(cyc,'%Y%m%d%H'); K=lambda h:init+KST+dt.timedelta(hours=h); s=lambda h:K(h).strftime('%d%H'); lab='EPS_RAIN_'+CRIT[crit][0]; f=lambda t:t.strftime('%HKST ')+when(t); utc=init.strftime('%HUTC ')+when(init)
     summer=5<=init.month<=10; SCALE[0]=('summer_days' if kind=='days' else 'summer') if summer else 'winter'; k2=SEASON[SCALE[0]][3]
     if kind=='days':
-        c=Canvas(1259,695); d0=(27-(init.hour+9)%24)%24 or 24        # 다음 03KST까지
-        top=[(0 if d0<=12 else d0-12,d0)]+[(d0+24*i,d0+24*(i+1)) for i in range(4)]; a0=top[0][0]
+        # 기상청처럼 +9시간부터 00KST마다 끊는다. 보간값이 없으면 원자료 시각인 03KST에서 끊는다
+        c=Canvas(1259,695); d0=15 if init.hour==0 else 27; a0=9; day=three_hourly(d0+96)
+        if not day: d0=(27-(init.hour+9)%24)%24 or 24; a0=0 if d0<=12 else d0-12
+        top=[(a0,d0)]+[(d0+24*i,d0+24*(i+1)) for i in range(4)]
         rows=[top,[(a0,d0+24)]+[(d0+24*i,d0+24*(i+2)) for i in range(3)]+[(a0,d0+96)]]; names=[['+0 day','+1 day','+2 day','+3 day','+4 day'],['0~1 day','1~2 day','2~3 day','3~4 day','0~4 day']]
         c.rect(6.5,.5,416.5,34.5,'w','k',.8); c.text(16.2,26.9,lab,28,'tb','#006400',164.5/width(lab,28,1,'tb')*(width(lab,28,1,'tb')/width('EPS_RAIN_CTL',28,1,'tb'))); c.text(203.5,27.5,utc,29,'tb','#0000cd',.76); c.text(46.5,56.7,f'VALID : {f(K(a0))} - {f(K(d0+96))}',20,'a',RED,.66)
-        c.text(1254,15.2,'Daily Accumulated Rainfall Forecast Chart',22.3,'tb','k',.83,'r'); c.text(1254,36.5,MODEL,19.7,'a',BLUE,.92,'r'); c.text(1254,55.3,CREDIT,17.6,'a',BLUE,.82,'r'); rainbar(c,*((279.1,978.1) if summer else (282.5,976)),80.5,92.5,12.7 if summer else 13.6,105)
+        day and c.text(46.5,74.5,NOTE3,13.6,'t',RED,.95); c.text(1254,15.2,'Daily Accumulated Rainfall Forecast Chart',22.3,'tb','k',.83,'r'); c.text(1254,36.5,MODEL,19.7,'a',BLUE,.92,'r'); c.text(1254,55.3,CREDIT,17.6,'a',BLUE,.82,'r'); rainbar(c,*((279.1,978.1) if summer else (282.5,976)),80.5,92.5,12.7 if summer else 13.6,105)
         for i,row in enumerate(rows):
             for j,(a,b) in enumerate(row):
                 x=1.5+254.25*j; F=(x,130.+300*i,x+240,393.+300*i); cut=(.5 if b-a<=12 else 1.)*k2; panel(c,F,a,b,cut,crit,None); y=F[1]-4.6
                 t=f'({names[i][j]})'; c.text(x,y,t if i==0 else t[:2],14.6,'tb','#0000cd',.93); i and c.text(x+width(t[:2],14.6,.93,'tb')+.4,y,t[2:],14.6,'a','#0000cd',.9); c.text(x+110,y,f'(< {cut:.1f} mm/{b-a}hr)',11.4,'a',RED,.92,'c'); c.text(x+239.5,y,f'{s(a)} - {s(b)}',13,'a','k',.98,'r')
         return c.save(out)
-    step,W0,cut={'mp03':(3,[3+3*i for i in range(28)],.25) if three_hourly() else (6,[6*i for i in range(14)],.5),'mp06':(6,[6*i for i in range(24)],.5),'mpda':(12,[60+12*i for i in range(18)],1)}[kind]
+    step,W0,cut={'mp03':(3,[3+3*i for i in range(28)],.25) if three_hourly() else (6,[6*i for i in range(14)],.5),'mp06':(6,[(3 if three_hourly(147) else 0)+6*i for i in range(24)],.5),'mpda':(12,[(60 if init.hour==0 else 72)+12*i for i in range(18)],1)}[kind]
     cut*=k2; n=-(-len(W0)//4); c=Canvas(843,134+240*(n-1)+222); L=(1.5,214.5,428.,641.5)
     c.rect(7.5,.5,395.5,45.5,'w','k',.9); c.text(19,32,lab,29.7,'a','#ffa500',.73); c.text(187.5,32,utc,29.7,'a',BLUE,.73); c.text(19.4,66.1,f'VALID : {f(K(W0[0]))} - {f(K(W0[-1]+step))}',24.6,'a',RED,.655)
     c.text(836.8,21.6,f'{step}hr Accumulated Rainfall Forecast Chart',27.4,'tb','k',.8,'r'); c.text(836.8,44.2,MODEL,24.7,'a',BLUE,1,'r'); c.text(836.8,63.9,CREDIT,19.4,'a',BLUE,min(.79,428/width(CREDIT,19.4,1)),'r')
-    rainbar(c,*((94.6,763) if summer else (94,765.2)),75,86.5,17.5,102.5); c.text(453.5,114.5,f'Rain Cutoff ( < {cut:g} mm/{step}hr)'+(f', {NOTE3}' if step==3 else ''),13.6,'t',RED,.95,'c')
+    rainbar(c,*((94.6,763) if summer else (94,765.2)),75,86.5,17.5,102.5); c.text(453.5,114.5,f'Rain Cutoff ( < {cut:g} mm/{step}hr)'+(f', {NOTE3}' if W0[0]%6 else ''),13.6,'t',RED,.95,'c')
     for k,h in enumerate(W0): x=L[k%4]; y=134.+240*(k//4); panel(c,(x,y,x+201,y+221.5),h,h+step,cut,crit,f'{s(h)} - {s(h+step)} (KST)')
     return c.save(out)
 PLATEAU_KM=100.
@@ -94,8 +96,8 @@ def note(c,f,up):
     c.rect(f[0]+7,y-21,f[0]+11+w,y+3,'w',z=31,alpha=.7)
     for t,b in zip(L,(y-11.4,y)): c.text(f[0]+9,b,t,9.55,'d','#333333',z=32)
     t='Chart style inspired by KMA'; w=width(t,9.55,1,'d'); c.rect(f[2]-11-w,y-9.6,f[2]-7,y+3,'w',z=31,alpha=.7); c.text(f[2]-9,y,t,9.55,'d','#333333',z=32,anchor='r')
-def asia(title,cyc,h):
-    c=Canvas(893,715); m=ASIA(); clip=c.rect(*m.f,'w',z=1)
+def asia(title,cyc,h,height=714):       # 크기는 원본과 같아야 비교 화면에서 줄지 않고 선명하다
+    c=Canvas(893,height); m=ASIA(); clip=c.rect(*m.f,'w',z=1)
     c.text(2,16.9,title,23.3,'tb','k',.88); c.text(892.7,17.2,MODEL,22.4,'tb',BLUE,.81,'r'); foot(c,cyc,h,892.6,667.3,687.2,1)
     graticule(c,m,range(20,221,10),range(-20,81,10),.75,(4,5),'#404040',4,clip); outline(c,m,'coast:50m:.25:.05','#666666',1.75,5,clip); outline(c,m,'lakes:Lake Baikal|Lake Balkhash|Aral Sea','#666666',1.75,5,clip); outline(c,m,'oldborder','#666666',.85,5,clip)
     edges(c,m,range(20,221,10),range(-10,71,10),9.5,clip); note(c,m.f,11.5); c.rect(*m.f,'none','#5a5a5a',1.1,40); return c,m,clip
@@ -120,7 +122,7 @@ def stdv(k,h,cyc,out):
     else: d=marks(c,m,u,w,v,40,1.8,'WC',clip,('#cd0000',BLUE),taken); contour(c,u,w,v,np.arange(-60,60,3.),lambda l:l%12==0,np.arange(-60,60,6.),15.5,clip,m.f,taken=taken)
     d(); spreadbar(c,k); return c.save(out)
 def prob(no,h,cyc,out):
-    t={'no1':1,'no2':5,'no3':10,'no4':25}[no]; c,m,clip=asia(f'MSLP Mean(2hPa) and Prob. of Precip.(>={t:02}mm/6hr, %)',cyc,h); z=ens(h)
+    t={'no1':1,'no2':5,'no3':10,'no4':25}[no]; c,m,clip=asia(f'MSLP Mean(2hPa) and Prob. of Precip.(>={t:02}mm/6hr, %)',cyc,h,715); z=ens(h)
     if h: a=np.maximum(z['tp'][:51].astype('i4')-ens(h-6)['tp'][:51].astype('i4') if h>6 else z['tp'][:51].astype('i4'),0)/20; p=(a>=t).mean(0)*100
     else: p=np.zeros((321,721))
     u,w,s=sample(m,p,75,30,.25,2,.8); C=['#ebebff','#c7c7ff','#ffff99','#fda758','#fa7232']; fill(c,u,w,s,[10,30,50,70,90],C,clip)
@@ -144,7 +146,7 @@ def spgt(no,h,cyc,out):
     c,m,clip=asia('500hPa GPH Spaghetti(contour) and Spread(shading, m)',cyc,h); u,w,s=sample(m,ens(h)['z500_sd'],90,0,.25,2,1); fill(c,u,w,s,SP['h500'][1],SP['h500'][0],clip)
     spaghetti(c,m,h,HG[no],clip,3,.75); legend(c,702.5,724.5,734.5,538.5,18,16.6,HG[no]); spreadbar(c,'h500'); return c.save(out)
 def nhem(no,h,cyc,out):
-    c=Canvas(720,737); m=NHEM(); clip=c.rect(*m.f,'w',z=1); z=ens(h)
+    c=Canvas(720,737 if no=='mean' else 736); m=NHEM(); clip=c.rect(*m.f,'w',z=1); z=ens(h)
     c.text(1,13.5,'500hPa GPH '+('Mean(contour, 60m)' if no=='mean' else 'Spaghetti(contour)')+' and Spread(shading, m)',18,'tb','k',.88); c.text(681,13.2,MODEL,17,'tb',BLUE,.82,'r'); foot(c,cyc,h,681,715.6,732.6,.86)
     u,w,s=sample(m,z['z500_sd'],90,0,.25,2,1); fill(c,u,w,s,[5*i for i in range(30)],NC,clip)
     graticule(c,m,range(0,360,10),range(-10,81,10),.7,(3.5,5),'#404040',4,clip,(-20,80)); outline(c,m,'coast:50m:.9:.12','#cd853f',1.05,5,clip); outline(c,m,'lakes:Lake Baikal|Lake Balkhash|Aral Sea|Lake Ladoga|Lake Onega|Lake Erie|Lake Ontario|Lake Michigan|Lake Superior|Lake Huron|Lake Winnipeg|Great Slave Lake|Great Bear Lake|Lake Athabasca','#cd853f',1.05,5,clip)

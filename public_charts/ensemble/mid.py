@@ -1,4 +1,4 @@
-"""The hours between the 6-hourly AIFS-ENS leads: mid/{lead}.npz for +3, +9 ... +135 h.
+"""The hours between the 6-hourly AIFS-ENS leads: mid/{lead}.npz for +3, +9 ... +147 h.
 
 A network reads, member by member, the two leads around a middle hour, the lead before and the lead after them, and gives
 the share of the 6 h rain that falls in its first half (both halves always add up to the published amount) and a
@@ -20,7 +20,7 @@ import numpy as np
 
 FIELDS = ("msl", "2t", "10u", "10v", "z500", "t850", "t925", "w700", "u700", "v700", "t700", "q700", "tcc", "tp")
 EXTRA = ("t925", "w700", "u700", "v700", "t700", "q700")    # read by the network only
-STARTS = range(0, 133, 6)
+STARTS = range(0, 145, 6)       # the 6 h rain panels end at +147 h
 LAST = STARTS[-1]+12                                        # the last lead the network reads
 MEMBERS = 51                                                # then AIFS-Single
 BOX = (slice(96, 304), slice(376, 664))                     # 66..14.25N, 94..165.75E of the 90N..90S, 0..360E grid

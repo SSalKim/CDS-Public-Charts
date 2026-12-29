@@ -53,15 +53,15 @@ def epsgram(st,kind,cyc,out):
     for p,(v,top,name) in enumerate(zip(V,(107.5,333.5,559.5,786.5),('Total Cloud Cover(1/10)',f'Precipitation(mm/{D3}hr)','10m Wind Speed(m/s)','2m Temperature(C)'))):
         bot=top+170; m=v[:,:51]; Q=np.percentile(m,[0,10,25,50,75,90,100],axis=1); ctl,det=v[:,0],v[:,51]
         if p==0: y0,y1,s=0,10,2
-        elif p==1: y0,y1=0,max(2,int(max(Q[4].max(),ctl.max(),det.max()))+2); s=int(np.ceil(y1/5))
+        elif p==1: y0,y1=0,max(1 if three else 2,int(np.ceil(1.12*max(Q[4].max(),ctl.max())))); s={1:.3,2:.4,3:.5}.get(y1) or (1 if y1<6 else 2 if y1<10 else int(np.ceil(y1/4.5)))     # 원본 12장에서 읽은 규칙. 결정론과 멤버 최대는 넣지 않으며, 넘친 최대는 위에 빨간 값으로 적는다
         elif p==2: y0,y1=0,int(np.ceil(max(m.max(),det.max()))); s=int(np.ceil(y1/7))
         else: y0,y1=int(np.floor(min(m.min(),det.min()))),int(np.ceil(max(m.max(),det.max()))); s=int(np.ceil((y1-y0)/8)); y1=y1 if y1-y0>=6 else y0+6
         Y=lambda a:bot-(np.asarray(a,float)-y0)/(y1-y0)*170
         c.text(x0+.5,top-14.9+(.7 if p else 0),name,15.2,'tb','k',.87); three and p==1 and c.text(x1,top-14.2,NOTE3,11.4,'a','#666666',.95,'r'); box=c.rect(x0,top,x1,bot,z=1)
-        for a in range(y0,y1+1,s):
-            yy=Y(a); c.line([x0-6,x0],[yy]*2,'#27408b',1.1,9); c.line([x1,x1+6],[yy]*2,'#27408b',1.1,9)
+        for a in np.arange(y0,y1+1e-6,s):
+            yy=Y(a); u=f'{a:.1f}' if s<1 else f'{a:.0f}'; c.line([x0-6,x0],[yy]*2,'#27408b',1.1,9); c.line([x1,x1+6],[yy]*2,'#27408b',1.1,9)
             if y0<a<y1: c.line([x0,x1],[yy]*2,'#bebebe',.9,2,ls=(0,(5,10)))
-            c.text(x0-15.,yy+4.4,str(a),13.1,'a','k',min(1,(x0-15.8)/width(str(a),13.1,1,'a')),'r'); c.text(x1+13.,yy+4.4,str(a),13.1,'a')
+            c.text(x0-15.,yy+4.4,u,13.1,'a','k',min(1,(x0-15.8)/width(u,13.1,1,'a')),'r'); c.text(x1+13.,yy+4.4,u,13.1,'a')
         for h,t in days:
             if h>end+(0 if three else 3): continue
             if t.hour==0:
@@ -72,8 +72,8 @@ def epsgram(st,kind,cyc,out):
             if h>end: continue
             if three:
                 if t.hour%6==0 and t.hour: c.text(X(h),bot+14.,f'{t.hour:02}',11.2,'tb','#00cd00',.9,'c')
-                if t.hour==(T0.hour+3)%24: c.text(X(h),bot+24.3,t.strftime('%a %d'),16.9,'tb',{5:BLUE,6:RED}.get(t.weekday(),'k'),.68,'c')
-            elif t.hour in(9,21) and t.hour==T0.hour: c.text(X(h),bot+24.3 if kind!='srf3' else bot+24.3,t.strftime('%a %d'),16.9,'tb',{5:BLUE,6:RED}.get(t.weekday(),'k'),.68,'c')
+                if t.hour==(T0.hour+3)%24: c.text(X(h),bot+24.6,t.strftime('%a %d'),14.6,'tb',{5:BLUE,6:RED}.get(t.weekday(),'k'),.787,'c')
+            elif t.hour in(9,21) and t.hour==T0.hour: c.text(X(h),bot+24.6,t.strftime('%a %d'),14.6,'tb',{5:BLUE,6:RED}.get(t.weekday(),'k'),.787,'c')
             elif t.hour!=T0.hour and (kind=='srf3' or t.hour in((21,3) if T0.hour==9 else (9,15))): c.text(X(h),bot+14.,f'{t.hour:02}',11.2 if kind=='srf3' else 10.5,'tb','#00cd00',.9,'c')
         c.rect(x0,top,x1,bot,'none','#27408b',1.3,14)
         bw=8 if kind!='lrf6' else 7.6; sh=-D3/2 if p==1 else 0

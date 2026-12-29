@@ -76,7 +76,7 @@ class MidTests(unittest.TestCase):
         self.assertEqual([90-.25*(fetch.ASIA[0].start+maps.KI[0].start), .25*(fetch.ASIA[1].start+maps.KI[1].start)], [58., 102.5])
         self.assertEqual((mid.LATITUDE[mid.KOREA[0]][[0, -1]].tolist(), mid.LONGITUDE[mid.KOREA[1]][[0, -1]].tolist()),
                          ([55., 20.], [105., 145.]))
-        self.assertEqual([start+3 for start in mid.STARTS], list(range(3, 136, 6)))
+        self.assertEqual([start+3 for start in mid.STARTS], list(range(3, 148, 6)))
 
 
 class Order:
@@ -134,9 +134,9 @@ class DailyTests(unittest.TestCase):
         complete, done, _, three = self.produce()
         self.assertTrue(complete and three)
         middles = [place for place, (name, _) in enumerate(done) if name == "interpolate_one"]
-        self.assertEqual(len(middles), 23)
+        self.assertEqual(len(middles), 25)
         waiting = [place for place, (name, what) in enumerate(done) if name == "draw"
-                   and (what[0] == "eps" or what[0] == "rain" and what[1][0] == "mp03")]
+                   and (what[0] == "eps" or what[0] == "rain" and what[1][0] in ("mp03", "mp06", "days"))]
         self.assertEqual(len(waiting), 5+58)
         self.assertGreater(min(waiting), max(middles))
         between = {what[1] for name, what in done if name == "fetch_one" and what[2]}
