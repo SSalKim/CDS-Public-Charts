@@ -25,7 +25,7 @@ import threading
 import numpy as np
 import requests
 
-from .. import apihub_aux, sources as base
+from .. import apihub_aux, policy, sources as base
 
 BASE = "https://apihub-pub.kma.go.kr/api/typ06/url/nwp_file_down.php"
 NWP, SUB = "kimgr", "etc"
@@ -33,6 +33,13 @@ SURFACE = {"temperature_2m": "t2m", "dewpoint_2m": "td2m", "wind_u_10m": "u10m",
            "pressure_msl": "psl"}
 MAX_BYTES = 80 * 1024 * 1024
 ATTEMPTS = 3
+
+
+def over_water(cycle, fields):
+    """``physical`` fields with the 2 m dewpoint over water (policy.KIM_DEWPOINT_CUTOVER)."""
+    from ..verify.upper import dewpoint_again
+    return fields if policy.kim_dewpoint_as_given(cycle) else {
+        **fields, "td2m": dewpoint_again("kim", fields["t2m"], fields["td2m"])}
 
 
 class KimError(RuntimeError):
@@ -162,4 +169,4 @@ class KimSource:
         decoded = {key: base.Decoded(fields[name], lat, lon, {}) for key, name in SURFACE.items()}
         decoded["precipitation"] = base.Decoded(np.maximum(rain, 0.0), lat, lon, {})
         _, _, boxed = _box(decoded)
-        return physical(boxed)
+        return over_water(cycle, physical(boxed))

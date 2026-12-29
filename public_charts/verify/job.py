@@ -29,6 +29,7 @@ station_daily_key = r2_keys.VERIFY_STATION_DAILY   # (part, day)
 day_key = r2_keys.VERIFY_OBS       # (kind, day)
 daily_key = r2_keys.VERIFY_DAILY   # (day)
 forecast_key = r2_keys.VERIFY_FORECAST   # (day)
+dewpoint_key = r2_keys.VERIFY_DEWPOINT   # (model, cycle)
 upper_key = r2_keys.VERIFY_UPPER   # (model, cycle, rev)
 guest_key = r2_keys.STATE_GUEST_FORECAST   # (model, cycle); private bucket
 guest_upper_key = r2_keys.STATE_GUEST_UPPER   # the same, written by weathernext_daily.py
@@ -487,7 +488,28 @@ class Verifier:
         record = mg.load_json(self.storage, mg.STATIONS_KEY) or {}
         return {station["id"]: station for station in record.get("stations", [])}
 
-    def station_packs(self, day):
+    def add_dewpoint(self, index, model, cycle, value):
+        """Score ``cycle`` with these 2 m dew points instead of its station pack's (``backfill_surface``)."""
+        pack = self.station_packs(cycle[:8]).get((model, cycle))
+        if pack is None:
+            raise ValueError(f"no station pack of {model} {cycle}")
+        moved = [name for name, own in pack["stations"].items() if (own["grid"]["lat"], own["grid"]["lon"]) != tuple(value["points"].get(name, ()))]
+        if moved:
+            raise ValueError(f"{model} {cycle}: {len(moved)} stations at another grid point")
+        put_gz(self.storage, dewpoint_key(model, cycle), value)
+        index.setdefault("dewpoint", {}).setdefault(model, {})[cycle] = {"rev": value["rev"]}
+
+    @staticmethod
+    def kim_dewpoints(cycle, pack):
+        """KIM's 2 m dewpoints over water, in packs from before policy.KIM_DEWPOINT_CUTOVER."""
+        if policy.kim_dewpoint_as_given(cycle):
+            for own in pack["stations"].values():
+                own["td2m"] = [td if None in (t, td) else round(float(upper.dewpoint_again("kim", t, td)), 2)
+                               for t, td in zip(own["t2m"], own["td2m"])]
+        return pack
+
+    def station_packs(self, day, dewpoint=None):
+        """``dewpoint``: the index's cycles whose dew points were estimated again; those replace the pack's."""
         meteogram = self._meteogram_index()
         packs = {}
         for model, record in meteogram.get("models", {}).items():
@@ -495,8 +517,13 @@ class Verifier:
                 entry = (record.get("cycles") or {}).get(day + hour)
                 if entry and entry.get("stations"):
                     pack = mg.load_json(self.storage, entry["stations"])
+                    if pack and day + hour in (dewpoint or {}).get(model, {}):
+                        again = get_gz(self.storage, dewpoint_key(model, day + hour))
+                        for name, own in pack["stations"].items():
+                            new = dict(zip(again["leads"], again["stations"].get(name, ())))
+                            own["td2m"] = [new.get(lead, old) for lead, old in zip(pack["leads"], own["td2m"])]
                     if pack:
-                        packs[model, day + hour] = pack
+                        packs[model, day + hour] = self.kim_dewpoints(day + hour, pack) if model == "kim" else pack
         return packs
 
     def upper_packs(self, index, day):
@@ -557,6 +584,9 @@ class Verifier:
         changed, and never with fewer cycles than the stored file (a pack that could not be read now)."""
         cycles = self._meteogram_index().get("models", {})
         keys = sorted(cycles[model]["cycles"][cycle]["stations"] for model, cycle in packs)
+        keys += sorted(f"{model} {cycle} {own[cycle]['rev']}" for model, own in index.get("dewpoint", {}).items()
+                       for cycle in own if (model, cycle) in packs)
+        keys += sorted(f"kim {cycle} over water" for model, cycle in packs if model == "kim" and policy.kim_dewpoint_as_given(cycle))
         digest = hashlib.sha256("\n".join(keys).encode()).hexdigest()[:12]
         done = index["forecast"].get(day) or {}
         if not packs or done.get("packs") == digest or done.get("cycles", 0) > len(packs):
@@ -592,7 +622,7 @@ class Verifier:
             if kept:
                 packs, uppers = packs or {}, uppers or {}
             else:
-                packs = self.station_packs(day)
+                packs = self.station_packs(day, index.get("dewpoint", {}))
                 uppers = self.upper_packs(index, day)
                 if not packs and not uppers:
                     return

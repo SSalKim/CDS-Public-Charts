@@ -30,10 +30,11 @@ def vapour_pressure(temperature_k):
 def surface_humidity(cycle, hour, latitude, longitude, temperature_2m, pressure_msl, terrain, land, temperature, humidity,
                      wind_10m, wind_925):
     """(2 m RH %, estimated surface pressure Pa). ``temperature``/``humidity``: 1000, 925 and 850 hPa (K, kg/kg);
-    winds are speeds (m/s); the axes ``latitude`` and ``longitude`` are 1-D."""
+    winds are speeds (m/s); ``latitude`` and ``longitude`` are the axes of the grid, or of each point when the fields
+    are lists of points."""
     t = np.asarray(temperature_2m, dtype=np.float64)
     pressure = pressure_msl * np.exp(-9.80665 * terrain / (287.04 * (t + 0.0065 * np.maximum(terrain, 0) / 2)))
-    lat, lon = np.meshgrid(latitude, longitude, indexing="ij")
+    lat, lon = np.meshgrid(latitude, longitude, indexing="ij") if t.ndim == 2 else (np.asarray(latitude), np.asarray(longitude))
     valid = datetime.strptime(cycle, "%Y%m%d%H") + timedelta(hours=int(hour))
     start = datetime.strptime(cycle, "%Y%m%d%H")   # the season as trained: the day of the cycle
     clock = (valid.hour + lon / 15) * np.pi / 12

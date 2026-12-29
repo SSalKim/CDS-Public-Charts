@@ -121,6 +121,7 @@ VERIFY_STATIONS = "verify/stations.json"
 VERIFY_STATIONS_WITH = Kind("verify/stations-{model}.json", model=MODEL)   # the same with a guest among the models
 VERIFY_OBS = Kind("verify/obs/{kind}/{day}.json.gz", kind=Field(r"asos|sonde|tastat"), day=DAY)
 VERIFY_FORECAST = Kind("verify/forecast/{day}.json.gz", day=DAY)
+VERIFY_DEWPOINT = Kind("verify/dewpoint/{model}/{cycle}.json.gz", model=MODEL, cycle=CYCLE)   # in place of the pack's own
 VERIFY_DAILY = Kind("verify/daily/{day}.json.gz", day=DAY)
 # One station's scores for the verification page (its surface scores, and those of a radiosonde station), and the daily
 # parts they are built from: "rank" (Day 1-7 sums) is kept, "lead" (sums per lead) only for the days of the lead-time curves.

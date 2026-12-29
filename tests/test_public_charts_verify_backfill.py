@@ -136,7 +136,7 @@ class OpenMeteoTest(unittest.TestCase):
                 self.assertAlmostEqual(read("z500"), 5127.313, 0)
                 self.assertAlmostEqual(read("u850"), 10.0, 2)
                 self.assertAlmostEqual(read("v_top", 168), 50.0, 2)
-                self.assertAlmostEqual(read("td700"), -5.0, 2)
+                self.assertAlmostEqual(read("td700"), {"icon": -5.0, "aigfs": -5.26}[model], 2)   # AIGFS: om_archive.over_water
                 self.assertIsNone(pack.at("t850", 24, 35.0, 129.0))
 
     def test_a_missing_value_stays_missing(self):
