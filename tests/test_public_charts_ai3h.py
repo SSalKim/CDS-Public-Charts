@@ -1,6 +1,7 @@
 """3-hourly AIFS and AIGFS charts: off before the cutover, exact sums, one result for every map."""
 import tempfile
 import unittest
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -125,7 +126,7 @@ class ThreeHourly(unittest.TestCase):
         np.testing.assert_allclose(totals[81].values[10], exact*(78**1.5+.731*(84**1.5-78**1.5)), rtol=1e-3)
         self.assertTrue((totals[78].values <= totals[81].values).all() and (totals[81].values <= totals[84].values).all())
 
-    def test_two_halves_add_up_to_the_published_snow_and_depth(self):
+    def test_halves_add_up_to_the_published_snow_water_and_keep_their_own_depth(self):
         rng = np.random.default_rng(3)
         shape = (20, 30)
         rain = {81: rng.gamma(.5, 3, shape), 84: rng.gamma(.5, 3, shape)}
@@ -139,18 +140,29 @@ class ThreeHourly(unittest.TestCase):
             frozen = rain[end]*rng.random(shape)
             return {water: frozen, depth: frozen*.9, "phase_rain": rain[end], "phase_snow": frozen, "phase_error": 0.,
                     "snowfall_diagnostic": 0., "interval_rain": rain[end], "temperature_2m": np.full(shape, 271.),
-                    "relative_humidity_2m": np.full(shape, .9), "temperature_850_c": np.full(shape, -9.)}
+                    "relative_humidity_2m": np.full(shape, 90.), "temperature_850_c": np.full(shape, -9.)}
         halves = {hour: half(None, hour, 3) for hour in (81, 84)}
         extra = SimpleNamespace(cycle=START, model="aifs", halves=True, check_budget=lambda: None)
         extra.published = lambda: SimpleNamespace(halves=False)
+        kept = {}
+        extra.checkpoint = kept.get
+        extra.save_checkpoint = kept.__setitem__
+        extra.checkpoint_lock = lambda commit: nullcontext()
+        own = {hour: extended_sources.window_snow_depth(START, halves[hour], None, True)[depth] for hour in halves}
+        name = extended_sources.snow_checkpoint_name(extra, "depth/078.npz")
+        kept[name] = {"total_"+depth: np.full(shape, 7.)}   # an earlier lead's
         with patch.object(extended_sources, "accumulated_snow", lambda *a: (whole, [], False)), \
                 patch.object(extended_sources, "cached_snow_step", lambda _, end, cadence: halves[end]):
             first, second = (extended_sources.half_step_snow(extra, hour, True)[0] for hour in (81, 84))
-        for key in (water, depth):
-            np.testing.assert_allclose(first[key]+second[key], whole[key], atol=1e-9)
-            np.testing.assert_allclose(second["total_"+key], whole["total_"+key])
-            np.testing.assert_allclose(first["total_"+key]+second[key], second["total_"+key])
-            self.assertGreaterEqual(min(first[key].min(), second[key].min()), 0)
+        np.testing.assert_allclose(first[water]+second[water], whole[water], atol=1e-9)
+        np.testing.assert_allclose(second["total_"+water], whole["total_"+water])
+        np.testing.assert_allclose(first["total_"+water]+second[water], second["total_"+water])
+        self.assertGreaterEqual(min(first[water].min(), second[water].min()), 0)
+        self.assertGreater(own[81].max(), 1)
+        np.testing.assert_allclose(first[depth], own[81])
+        np.testing.assert_allclose(second[depth], own[84])
+        np.testing.assert_allclose(first["total_"+depth], 7+own[81], rtol=1e-6)
+        np.testing.assert_allclose(second["total_"+depth], 7+own[81]+own[84], rtol=1e-6)
         for part, hour in ((first, 81), (second, 84)):
             self.assertLessEqual((part[water]-rain[hour]).max(), 1e-9)
 

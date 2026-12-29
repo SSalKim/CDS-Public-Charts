@@ -38,8 +38,8 @@ class ExtraFields:
         self.model,self.cycle=model,cycle
         self.provider=Provider(model,self.client,apihub="asia",interpolate=True)
         # AIFS and AIGFS from policy.AI_3H_CUTOVER: amounts read here are 3 h halves of a published 6 h step.
-        # Run totals are built from the published steps only (published()), so a machine that starts at a late
-        # lead interpolates one step, not every step before it.
+        # Run totals of rain and snow water are built from the published steps only (published()), so a machine that
+        # starts at a late lead interpolates one step, not every step before it. The depth is the exception (depth_total).
         self.halves=policy.ai_3h(model,cycle)
         self.notes=[]
         self.checkpoints=Path(root)/"checkpoints"/cycle/self.tag
@@ -762,6 +762,10 @@ def winter_fields(extra,base,hour,interval,*,cumulative=True):
         last,phase,diagnostic=half_step_snow(extra,hour,cumulative)
     else:
         last,phase,diagnostic=accumulated_snow(extra.published() if halves else extra,hour,interval,cumulative)
+        if halves and cumulative and hour>ai3h.LAST_HOUR:   # the 3 h windows up to there, the published ones after
+            key="total_snowfall_depth_diagnostic"
+            until=accumulated_snow(extra.published(),ai3h.LAST_HOUR,ai3h.STEP,True)[0][key]
+            last[key]=depth_total(extra,ai3h.LAST_HOUR)+(last[key]-until)
     last["snow_expected"]=(last["snowfall_water_equivalent"]>SNOW_THRESHOLD).astype(float)
     last["snowfall_diagnostic"]=np.array(float(diagnostic))
     if phase:
@@ -884,35 +888,63 @@ def accumulated_snow(extra,hour,interval,cumulative):
     return last,phase,diagnostic
 
 
+def half_window(extra,end):
+    """The 3 h window of AIFS and AIGFS that ends at ``end``, with its own SR depth."""
+    half=dict(cached_snow_step(extra,end,ai3h.STEP//2))
+    if policy.kma_snow_window(extra.cycle):
+        half.update(window_snow_depth(extra.cycle,half,None,True))
+    return half
+
+
+def depth_total(extra,hour):
+    """Sum of the 3 h windows' depths up to ``hour`` (at most ai3h.LAST_HOUR), resumed from the last one kept."""
+    key="total_snowfall_depth_diagnostic"
+    half=ai3h.STEP//2
+    ends=list(range(half,hour+1,half))
+    total=None
+    for index in range(len(ends)-1,-1,-1):
+        kept=extra.checkpoint(snow_checkpoint_name(extra,f"depth/{ends[index]:03}.npz"))
+        if kept is not None:
+            total,ends=kept[key],ends[index+1:]
+            break
+    for end in ends:
+        extra.check_budget()
+        depth=half_window(extra,end)["snowfall_depth_diagnostic"].astype(np.float64)
+        total=depth if total is None else total+depth
+        with extra.checkpoint_lock(commit=True):
+            extra.save_checkpoint(snow_checkpoint_name(extra,f"depth/{end:03}.npz"),{key:total})
+    return total
+
+
 def half_step_snow(extra,hour,cumulative):
     """accumulated_snow for a 3 h window of AIFS and AIGFS.
 
-    The totals are those of the published 6 h steps. Both halves of the step that holds ``hour`` are diagnosed
-    from their own rain and the state at their end, then share the step's snow and depth between them, so the
-    two 3 h maps always add up to the 6 h amount.
+    Snow water: the totals are those of the published 6 h steps. Both halves of the step that holds ``hour`` are
+    diagnosed from their own rain and the state at their end, then share the step's snow between them, so the two
+    3 h maps always add up to the 6 h amount.
+    Depth: each 3 h window by itself, as on the other 3-hourly models' charts and in the weekly guidance (user,
+    12-29). KMA's ratio falls with the rain put in, so two halves usually make more than the 6 h window did.
     """
     start,end=ai3h.window(hour)
     whole,_,diagnostic=accumulated_snow(extra.published(),end,ai3h.STEP,cumulative)
     halves=[]
     for half_end in (start+ai3h.STEP//2,end):
         extra.check_budget()
-        half=dict(cached_snow_step(extra,half_end,ai3h.STEP//2))
-        if policy.kma_snow_window(extra.cycle):
-            half.update(window_snow_depth(extra.cycle,half,None,True))
-        halves.append(half)
+        halves.append(half_window(extra,half_end))
     first=hour<end
     last=dict(halves[0 if first else 1])
     rain=[half["phase_rain"] for half in halves]
     fallen=rain[0]+rain[1]
     rain_share=np.divide(rain[0],fallen,out=np.full_like(fallen,.5),where=fallen>0)
-    for key in ("snowfall_water_equivalent","snowfall_depth_diagnostic"):
-        parts=[half[key] for half in halves]
-        both=parts[0]+parts[1]
-        part=whole[key]*np.divide(parts[0],both,out=rain_share.copy(),where=both>0)
-        if key=="snowfall_water_equivalent":   # no more snow than rain in either half
-            part=np.minimum(np.maximum(part,whole[key]-rain[1]),rain[0])
-        part=np.clip(part,0,whole[key])
-        last[key]=part if first else whole[key]-part
-        last["total_"+key]=whole["total_"+key]-(whole[key]-part if first else 0)
+    key="snowfall_water_equivalent"
+    parts=[half[key] for half in halves]
+    both=parts[0]+parts[1]
+    part=whole[key]*np.divide(parts[0],both,out=rain_share.copy(),where=both>0)
+    part=np.minimum(np.maximum(part,whole[key]-rain[1]),rain[0])   # no more snow than rain in either half
+    part=np.clip(part,0,whole[key])
+    last[key]=part if first else whole[key]-part
+    last["total_"+key]=whole["total_"+key]-(whole[key]-part if first else 0)
+    if cumulative:
+        last["total_snowfall_depth_diagnostic"]=depth_total(extra,hour)
     phase=[[last[key] for key in ("phase_snow","phase_rain","phase_error")]]
     return last,phase,diagnostic or any(bool(half.get("snowfall_diagnostic",0)) for half in halves)
