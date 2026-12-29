@@ -227,6 +227,23 @@ class ThreeHourly(unittest.TestCase):
             extended_sources.share_half_steps(extra, [3, 6])
             self.assertEqual(asked, [], "AIGFS keeps its order")
 
+    def test_the_network_waits_for_the_machine_s_other_run(self):
+        if sys.platform != "linux":
+            self.skipTest("the lock between processes is fcntl's")
+        import threading
+        shared, done = Path(self.root)/"shared", []
+        shared.mkdir()
+        x = np.zeros((1, 3*len(NAMES)+42+3, *SHAPE), np.float32)
+        with patch.dict("os.environ", {ai3h.SHARED_ENV: str(shared)}):
+            with ai3h.claim(shared/"network.lock") as mine:
+                self.assertTrue(mine)
+                waiting = threading.Thread(target=lambda: done.append(ai3h.run(x)))
+                waiting.start()
+                time.sleep(.3)
+                self.assertEqual((done, self.network.runs), ([], 0))
+            waiting.join(10)
+        self.assertEqual((len(done), self.network.runs), (1, 1))
+
     def test_a_claim_is_for_one_process_and_ends_with_it(self):
         if sys.platform != "linux":
             self.skipTest("the lock between processes is fcntl's")
