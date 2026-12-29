@@ -1,5 +1,6 @@
 """Cached additional fields and interval-by-interval experimental winter diagnostics."""
 from contextlib import contextmanager
+import copy
 import errno
 import hashlib
 import json
@@ -14,7 +15,7 @@ from metpy.units import units
 from .sources import Decoded,HttpCache,Provider,NotReady,SnowfallUnavailable,MODELS,atomic_json,collect_rainfall,native_steps,rainfall_interval,snow_window_ends
 from .diagnostics import PURE_SNOW_SHARE,interpolate,pure_snow_share,snow_ratio,surface_snow_possible,wet_bulb_psychrometric
 from .chart_style import precipitation_threshold,SNOW_THRESHOLD
-from . import aigfs_snow,policy
+from . import ai3h,aigfs_snow,policy
 from . import npz
 
 ECMWF_OPEN=frozenset({"aifs","ecmwf",policy.ECMWF_FINE})   # sf and ptype, 2 m dewpoint
@@ -35,11 +36,28 @@ class ExtraFields:
         self.tag=korea_tag(model,cycle,self.client.root)
         self.root=Path(root)/"extended-fields"/cycle/self.tag
         self.model,self.cycle=model,cycle
-        self.provider=Provider(model,self.client,apihub="asia")
+        self.provider=Provider(model,self.client,apihub="asia",interpolate=True)
+        # AIFS and AIGFS from policy.AI_3H_CUTOVER: amounts read here are 3 h halves of a published 6 h step.
+        # Run totals of rain and snow water are built from the published steps only (published()), so a machine that
+        # starts at a late lead interpolates one step, not every step before it. The depth is the exception (depth_total).
+        self.halves=policy.ai_3h(model,cycle)
         self.notes=[]
         self.checkpoints=Path(root)/"checkpoints"/cycle/self.tag
         self.deadline=deadline
         self.progress=progress
+
+    def published(self):
+        """The same files without the interpolated hours; itself for every other model."""
+        if not self.halves:
+            return self
+        other=copy.copy(self)
+        other.halves=False
+        other.provider=Provider(self.model,self.client,apihub="asia")
+        return other
+
+    def file_name(self,key,sflux=False):
+        half=self.halves and key in ai3h.ACCUMULATED
+        return ("sflux_" if sflux else "half_" if half else "")+key+".npz"
 
     def check_budget(self,reason="cumulative_work_budget"):
         from .sources import check_cancelled
@@ -123,7 +141,7 @@ class ExtraFields:
         self.check_budget()
         directory=self.root/f"{hour:03}"
         directory.mkdir(parents=True,exist_ok=True)
-        path=directory/(("sflux_" if sflux else "")+key+".npz")
+        path=directory/self.file_name(key,sflux)
         meta_path=path.with_suffix(".json")
         if path.exists() and meta_path.exists():
             meta=json.loads(meta_path.read_text(encoding="utf-8"))
@@ -139,7 +157,7 @@ class ExtraFields:
         self.check_budget()
         missing=set()
         for key in keys:
-            path=self.root/f"{hour:03}"/(("sflux_" if sflux else "")+key+".npz")
+            path=self.root/f"{hour:03}"/self.file_name(key,sflux)
             try:
                 meta=json.loads(path.with_suffix(".json").read_text(encoding="utf-8"))
                 valid=((meta.get("model"),meta.get("cycle"),meta.get("field",{}).get("endStep"))
@@ -153,7 +171,7 @@ class ExtraFields:
         fields=(self.provider.sflux_surface(self.cycle,hour,missing) if sflux
                 else self.provider.fetch(self.cycle,hour,missing))
         for key in missing:
-            self.save(self.root/f"{hour:03}"/(("sflux_" if sflux else "")+key+".npz"),fields[key])
+            self.save(self.root/f"{hour:03}"/self.file_name(key,sflux),fields[key])
 
     def save(self,path,field):
         path=Path(path)
@@ -169,6 +187,16 @@ class ExtraFields:
     def total_rain(self,hour):
         if hour<=0:
             raise ValueError("No total precipitation interval exists at +000h")
+        if self.halves:
+            end=ai3h.window(hour)[1] if ai3h.interpolated(hour) else hour
+            total=self.published().total_rain(end)
+            if hour==end:
+                return total
+            rain,reference,_=collect_rainfall(self.provider,self.cycle,end,end-hour)
+            second=regional(Decoded(rain,reference.latitude,reference.longitude,{}))
+            if not np.array_equal(total.latitude,second.latitude) or not np.array_equal(total.longitude,second.longitude):
+                raise ValueError("Cumulative precipitation grids differ")
+            return Decoded(np.maximum(total.values-second.values,0),total.latitude,total.longitude,{**total.metadata,"endStep":hour})
         legacy=self.root/f"{hour:03}"/"total_precipitation.npz"
         if self.checkpoint(f"rain/{hour:03}.npz") is None and legacy.exists() and legacy.with_suffix(".json").exists():
             info=json.loads(legacy.with_suffix(".json").read_text(encoding="utf-8"))
@@ -345,6 +373,8 @@ def gfs_sampled_snow(extra,hour,interval,latitude,longitude):
 
 
 def snow_checkpoint_name(extra,name):
+    if getattr(extra,"halves",False):
+        name="halves-v1/"+name
     if policy.kma_snow_window(extra.cycle):
         name="kma-window-v1/"+name
     if policy.pure_snow(extra.cycle):
@@ -627,7 +657,8 @@ def snow_step(extra,end,cadence):
             before=extra.checkpoint(snow_checkpoint_name(extra,f"steps/{start:03}.npz")) if start else None
             here=state(end,surface)
             there=before["snow_chance"] if before is not None else state(start,near_surface_fields(extra,start))
-            share=aigfs_snow.snow_share(rain,there,here) if learned else (here+there)/2
+            # The network learned 6 h amounts: a shorter window is read as the same rate over 6 h.
+            share=aigfs_snow.snow_share(rain*(6/cadence),there,here) if learned else (here+there)/2
             snow=rain*share
             frozen=rain*np.minimum(share*(PURE_SNOW_SHARE/(AIGFS_LEARNED_PURE_SNOW_SHARE if learned else AIGFS_PURE_SNOW_CHANCE)),1)
         else:
@@ -710,11 +741,13 @@ def winter_fields(extra,base,hour,interval,*,cumulative=True):
     if extra.tag!=extra.model:
         # ECMWF 00/12 UTC: from 12-21 the base fields (MSLP, rain, 925/850 hPa) are the asia 0.1 deg file's own.
         version+="-asia0p1"
-    windows=set(snow_window_ends(extra.model,hour)) if policy.kma_snow_window(extra.cycle) else None
-    if windows is not None:
+    if policy.kma_snow_window(extra.cycle):
         version+="-kma-window"
     if policy.pure_snow(extra.cycle):
         version+="-pure-snow"
+    halves=getattr(extra,"halves",False)
+    if halves:
+        version+="-3h"
     target=extra.root/f"{hour:03}"/(f"winter-{version}.npz" if cumulative else f"winter-window-{version}.npz")
     metadata_path=target.with_suffix(".json")
     if target.exists() and metadata_path.exists():
@@ -724,6 +757,68 @@ def winter_fields(extra,base,hour,interval,*,cumulative=True):
                 cached={key:archive[key] for key in archive.files}
             cached["snow_expected"]=(cached["snowfall_water_equivalent"]>SNOW_THRESHOLD).astype(float)
             return cached,metadata
+    steps=native_steps(extra.model,hour)
+    if halves and 0<hour<=ai3h.LAST_HOUR:
+        last,phase,diagnostic=half_step_snow(extra,hour,cumulative)
+    else:
+        last,phase,diagnostic=accumulated_snow(extra.published() if halves else extra,hour,interval,cumulative)
+        if halves and cumulative and hour>ai3h.LAST_HOUR:   # the 3 h windows up to there, the published ones after
+            key="total_snowfall_depth_diagnostic"
+            until=accumulated_snow(extra.published(),ai3h.LAST_HOUR,ai3h.STEP,True)[0][key]
+            last[key]=depth_total(extra,ai3h.LAST_HOUR)+(last[key]-until)
+    last["snow_expected"]=(last["snowfall_water_equivalent"]>SNOW_THRESHOLD).astype(float)
+    last["snowfall_diagnostic"]=np.array(float(diagnostic))
+    if phase:
+        # The accumulations are differences of run totals, so a window errs by its two ends only.
+        for key in ("phase_snow","phase_rain","phase_error","snow_chance"):
+            last.pop(key,None)
+        last["pure_snow_share"]=pure_snow_share(sum(part[0] for part in phase),sum(part[1] for part in phase),
+                                                max(float(part[2]) for part in phase))
+    lat,lon=last["latitude"],last["longitude"]
+    for key in ("pressure_msl","terrain_height","geopotential_925","geopotential_850","temperature_925",
+                "temperature_850","wind_u_925","wind_v_925"):
+        last[key]=interpolate(Decoded(base[key],base["latitude"],base["longitude"],{}),lat,lon)
+    last["geopotential_1000"]=interpolate(extra.get(hour,"geopotential_1000"),lat,lon)
+    rain=base["precipitation"]
+    rain_lat=base.get("precipitation_latitude",base["latitude"])
+    rain_lon=base.get("precipitation_longitude",base["longitude"])
+    last["precipitation"]=interpolate(Decoded(rain,rain_lat,rain_lon,{}),lat,lon)
+    dew=mpcalc.dewpoint_from_relative_humidity(last["temperature_2m"]*units.K,np.clip(last["relative_humidity_2m"],.01,100)/100).to("K").m
+    last["wet_bulb_2m"]=wet_bulb_psychrometric(last["temperature_2m"],dew,last["surface_pressure"])
+    metadata={"model":extra.model,"cycle":extra.cycle,"hour":hour,"interval":interval,"native_interval":steps[-1]-steps[-2] if len(steps)>1 else MODELS[extra.model]["rain"],
+              "snowfall_source":("zero-length display window; no accumulation queried" if hour==0 else
+                                 ("endpoint GFS CSNOW, KMA surface rule where GFS sets no type: hourly through f120, "
+                                  "3h thereafter; not native snowfall mass" if policy.gfs_snow_gapfill(extra.cycle) else
+                                  "native endpoint GFS CSNOW: hourly through f120, 3h thereafter; not native snowfall mass"
+                                  if policy.hourly_gfs_snow(extra.cycle) else "endpoint GFS CSNOW categorical diagnostic, not native snowfall mass") if extra.model=="gfs" else
+                                 "interval tp x share of snow from a network trained on AIFS and IFS snowfall; 2 m RH from a network trained on models with their own"
+                                 if extra.model=="aigfs" and policy.aigfs_learned(extra.cycle) else
+                                 (("interval tp x chance of snow from the 2 m wet bulb and 925 hPa temperature (fitted to ASOS)"
+                                   if policy.pure_snow(extra.cycle) else "interval tp x KMA surface rule")+"; 2 m RH carried down from 1000/925/850 hPa"
+                                  +(", GFS-fitted sea correction"+(" (700 hPa, level RH, 925 hPa wind)" if policy.aigfs_sea_full(extra.cycle) else "")
+                                    +(" phased in over T2m-T850 8-12 K" if policy.aigfs_sea_ramp(extra.cycle) else "")
+                                    if policy.aigfs_sea_rh(extra.cycle) else "")) if extra.model=="aigfs" else
+                                 "interval tp x endpoint ptype solid fraction; native sf not disseminated" if diagnostic else
+                                 "native accumulated snowfall water equivalent"),
+              "ratio_convention":"KMA 2024 manual p88; natural logarithm; "
+                                 +("each display window's rain as is (KMA charts)" if policy.kma_snow_window(extra.cycle) else "rain normalized to 3h-equivalent intensity")
+                                 +"; cm=mm*ratio/10",
+              "depth_caveat":"fresh-snow diagnostic; no melting, compaction, blowing snow or existing snowpack",
+              "wet_bulb_method":"MetPy WMO psychrometric vapor pressure inversion",
+              "cutoff_convention":"display only; light precipitation remains in interval/cumulative physical totals"}
+    temporary=target.with_name(target.name+f".{uuid.uuid4().hex}.tmp")
+    target.parent.mkdir(parents=True,exist_ok=True)
+    with temporary.open("wb") as stream:
+        npz.save(stream,**last)
+    temporary.replace(target)
+    metadata["sha256"]=hashlib.sha256(target.read_bytes()).hexdigest()
+    atomic_json(metadata_path,metadata)
+    return last,metadata
+
+
+def accumulated_snow(extra,hour,interval,cumulative):
+    """(fields of the display window with the totals to ``hour``, its frozen and whole rain, diagnosed?)."""
+    windows=set(snow_window_ends(extra.model,hour)) if policy.kma_snow_window(extra.cycle) else None
     total_snow=total_depth=window_snow=window_depth=window_rain=None
     phase=[]
     diagnostic=False
@@ -790,51 +885,66 @@ def winter_fields(extra,base,hour,interval,*,cumulative=True):
         last.update(snowfall_water_equivalent=window_snow,snowfall_depth_diagnostic=window_depth)
     if last is None:
         raise ValueError("Winter diagnostic requires a positive lead on its native cadence")
-    last["snow_expected"]=(last["snowfall_water_equivalent"]>SNOW_THRESHOLD).astype(float)
-    last["snowfall_diagnostic"]=np.array(float(diagnostic))
-    if phase:
-        # The accumulations are differences of run totals, so a window errs by its two ends only.
-        for key in ("phase_snow","phase_rain","phase_error","snow_chance"):
-            last.pop(key,None)
-        last["pure_snow_share"]=pure_snow_share(sum(part[0] for part in phase),sum(part[1] for part in phase),
-                                                max(float(part[2]) for part in phase))
-    lat,lon=last["latitude"],last["longitude"]
-    for key in ("pressure_msl","terrain_height","geopotential_925","geopotential_850","temperature_925",
-                "temperature_850","wind_u_925","wind_v_925"):
-        last[key]=interpolate(Decoded(base[key],base["latitude"],base["longitude"],{}),lat,lon)
-    last["geopotential_1000"]=interpolate(extra.get(hour,"geopotential_1000"),lat,lon)
-    rain=base["precipitation"]
-    rain_lat=base.get("precipitation_latitude",base["latitude"])
-    rain_lon=base.get("precipitation_longitude",base["longitude"])
-    last["precipitation"]=interpolate(Decoded(rain,rain_lat,rain_lon,{}),lat,lon)
-    dew=mpcalc.dewpoint_from_relative_humidity(last["temperature_2m"]*units.K,np.clip(last["relative_humidity_2m"],.01,100)/100).to("K").m
-    last["wet_bulb_2m"]=wet_bulb_psychrometric(last["temperature_2m"],dew,last["surface_pressure"])
-    metadata={"model":extra.model,"cycle":extra.cycle,"hour":hour,"interval":interval,"native_interval":steps[-1]-steps[-2] if len(steps)>1 else MODELS[extra.model]["rain"],
-              "snowfall_source":("zero-length display window; no accumulation queried" if hour==0 else
-                                 ("endpoint GFS CSNOW, KMA surface rule where GFS sets no type: hourly through f120, "
-                                  "3h thereafter; not native snowfall mass" if policy.gfs_snow_gapfill(extra.cycle) else
-                                  "native endpoint GFS CSNOW: hourly through f120, 3h thereafter; not native snowfall mass"
-                                  if policy.hourly_gfs_snow(extra.cycle) else "endpoint GFS CSNOW categorical diagnostic, not native snowfall mass") if extra.model=="gfs" else
-                                 "interval tp x share of snow from a network trained on AIFS and IFS snowfall; 2 m RH from a network trained on models with their own"
-                                 if extra.model=="aigfs" and policy.aigfs_learned(extra.cycle) else
-                                 (("interval tp x chance of snow from the 2 m wet bulb and 925 hPa temperature (fitted to ASOS)"
-                                   if policy.pure_snow(extra.cycle) else "interval tp x KMA surface rule")+"; 2 m RH carried down from 1000/925/850 hPa"
-                                  +(", GFS-fitted sea correction"+(" (700 hPa, level RH, 925 hPa wind)" if policy.aigfs_sea_full(extra.cycle) else "")
-                                    +(" phased in over T2m-T850 8-12 K" if policy.aigfs_sea_ramp(extra.cycle) else "")
-                                    if policy.aigfs_sea_rh(extra.cycle) else "")) if extra.model=="aigfs" else
-                                 "interval tp x endpoint ptype solid fraction; native sf not disseminated" if diagnostic else
-                                 "native accumulated snowfall water equivalent"),
-              "ratio_convention":"KMA 2024 manual p88; natural logarithm; "
-                                 +("each display window's rain as is (KMA charts)" if windows is not None else "rain normalized to 3h-equivalent intensity")
-                                 +"; cm=mm*ratio/10",
-              "depth_caveat":"fresh-snow diagnostic; no melting, compaction, blowing snow or existing snowpack",
-              "wet_bulb_method":"MetPy WMO psychrometric vapor pressure inversion",
-              "cutoff_convention":"display only; light precipitation remains in interval/cumulative physical totals"}
-    temporary=target.with_name(target.name+f".{uuid.uuid4().hex}.tmp")
-    target.parent.mkdir(parents=True,exist_ok=True)
-    with temporary.open("wb") as stream:
-        npz.save(stream,**last)
-    temporary.replace(target)
-    metadata["sha256"]=hashlib.sha256(target.read_bytes()).hexdigest()
-    atomic_json(metadata_path,metadata)
-    return last,metadata
+    return last,phase,diagnostic
+
+
+def half_window(extra,end):
+    """The 3 h window of AIFS and AIGFS that ends at ``end``, with its own SR depth."""
+    half=dict(cached_snow_step(extra,end,ai3h.STEP//2))
+    if policy.kma_snow_window(extra.cycle):
+        half.update(window_snow_depth(extra.cycle,half,None,True))
+    return half
+
+
+def depth_total(extra,hour):
+    """Sum of the 3 h windows' depths up to ``hour`` (at most ai3h.LAST_HOUR), resumed from the last one kept."""
+    key="total_snowfall_depth_diagnostic"
+    half=ai3h.STEP//2
+    ends=list(range(half,hour+1,half))
+    total=None
+    for index in range(len(ends)-1,-1,-1):
+        kept=extra.checkpoint(snow_checkpoint_name(extra,f"depth/{ends[index]:03}.npz"))
+        if kept is not None:
+            total,ends=kept[key],ends[index+1:]
+            break
+    for end in ends:
+        extra.check_budget()
+        depth=half_window(extra,end)["snowfall_depth_diagnostic"].astype(np.float64)
+        total=depth if total is None else total+depth
+        with extra.checkpoint_lock(commit=True):
+            extra.save_checkpoint(snow_checkpoint_name(extra,f"depth/{end:03}.npz"),{key:total})
+    return total
+
+
+def half_step_snow(extra,hour,cumulative):
+    """accumulated_snow for a 3 h window of AIFS and AIGFS.
+
+    Snow water: the totals are those of the published 6 h steps. Both halves of the step that holds ``hour`` are
+    diagnosed from their own rain and the state at their end, then share the step's snow between them, so the two
+    3 h maps always add up to the 6 h amount.
+    Depth: each 3 h window by itself, as on the other 3-hourly models' charts and in the weekly guidance (user,
+    12-29). KMA's ratio falls with the rain put in, so two halves usually make more than the 6 h window did.
+    """
+    start,end=ai3h.window(hour)
+    whole,_,diagnostic=accumulated_snow(extra.published(),end,ai3h.STEP,cumulative)
+    halves=[]
+    for half_end in (start+ai3h.STEP//2,end):
+        extra.check_budget()
+        halves.append(half_window(extra,half_end))
+    first=hour<end
+    last=dict(halves[0 if first else 1])
+    rain=[half["phase_rain"] for half in halves]
+    fallen=rain[0]+rain[1]
+    rain_share=np.divide(rain[0],fallen,out=np.full_like(fallen,.5),where=fallen>0)
+    key="snowfall_water_equivalent"
+    parts=[half[key] for half in halves]
+    both=parts[0]+parts[1]
+    part=whole[key]*np.divide(parts[0],both,out=rain_share.copy(),where=both>0)
+    part=np.minimum(np.maximum(part,whole[key]-rain[1]),rain[0])   # no more snow than rain in either half
+    part=np.clip(part,0,whole[key])
+    last[key]=part if first else whole[key]-part
+    last["total_"+key]=whole["total_"+key]-(whole[key]-part if first else 0)
+    if cumulative:
+        last["total_snowfall_depth_diagnostic"]=depth_total(extra,hour)
+    phase=[[last[key] for key in ("phase_snow","phase_rain","phase_error")]]
+    return last,phase,diagnostic or any(bool(half.get("snowfall_diagnostic",0)) for half in halves)

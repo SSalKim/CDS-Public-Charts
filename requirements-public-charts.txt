@@ -9,3 +9,4 @@ eccodes==2.50.1
 beautifulsoup4==4.15.0
 h5py==3.16.0
 fsspec==2026.6.0
+onnxruntime==1.32.0

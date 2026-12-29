@@ -20,7 +20,8 @@ import time
 import numpy as np
 
 from .. import apihub_aux, r2_keys, r2_refusals, sources as base
-from .grid import BOX, FIELDS, GridSeries, TIE_TOLERANCE_M, select_point
+from ..ai3h import NotStaged
+from .grid import BOX, FIELD_NAMES, FIELDS, GridSeries, TIE_TOLERANCE_M, select_point
 from .stations import inside
 from . import sources as mg
 from .kim_api import KimRefused
@@ -39,6 +40,9 @@ LOOKBACK_HOURS = 30
 # A lead filled before its pressure-level file arrived is completed later (12-21: GFS pgrb2 lagged
 # sflux, 3-9 leads a cycle had no upper-air values), a few leads a pass, while the cycle is this young.
 UPPER_REPAIR_HOURS = 18
+# AIFS and AIGFS go back to 6-hourly leads when the charts have not interpolated this long after the usual
+# arrival of the first file, though the source is there.
+INTERPOLATION_WAIT_HOURS = 2.5
 UPPER_REPAIR_PER_PASS = 6
 # Tries per lead (kept in the grid header), so a level a source never publishes at some lead costs
 # a few requests, not one every pass for 18 hours.
@@ -171,6 +175,7 @@ class Collector:
         self.deadline, self.clock = deadline, clock
         self.workers, self.keep_days, self.tie_m = workers, keep_days, tie_m
         self.slice_seconds, self.sliced = slice_seconds, False
+        self.unstaged = set()   # (model, cycle) whose interpolation the charts have not handed over
         self.published_at, self.backlog = {}, set()  # (model, cycle) -> clock; cut short with leads left
         self.emit = emit or (lambda event: print(json.dumps(event, ensure_ascii=False), flush=True))
         self.summary = {"published": [], "added_leads": 0, "errors": []}
@@ -302,6 +307,9 @@ class Collector:
                 # The index is written every run, the grid only when it changes: tries live there.
                 grid.meta["upper_tries"] = dict(entry["upper_tries"])
             added = self.fill(source, grid)
+            if self.interpolation_lost(grid):
+                grid = self.six_hourly(grid)
+                added = self.fill(source, grid) or added or grid.filled()   # published again: the leads changed
             added += self.repair_upper(source, grid)
         except Exception as error:  # one model's failure must not stop the others
             self.failed(model, cycle, error)
@@ -469,7 +477,32 @@ class Collector:
         self.summary["errors"].append(record)
         self.emit({"event": "meteogram_failed", **record})
 
+    def interpolation_lost(self, grid):
+        """True when the charts never handed over an interpolation (ai3h) whose source files have long been there."""
+        return ((grid.model, grid.cycle) in self.unstaged and self.now - parse_cycle(grid.cycle)
+                > timedelta(hours=mg.FIRST_FILE_DELAY_HOURS[grid.model] + INTERPOLATION_WAIT_HOURS))
+
+    def six_hourly(self, grid):
+        """The grid with the leads the model publishes. A 6 h rain is the sum of its two halves; a lead without
+        both is read again."""
+        keep = [lead for lead in grid.leads if lead % 6 == 0]
+        at = {lead: k for k, lead in enumerate(grid.leads)}
+        data = grid.data[:, [at[lead] for lead in keep]].copy()
+        rain = FIELD_NAMES.index("precip")
+        filled = set(grid.filled())
+        for k, lead in enumerate(keep):
+            if lead - 3 in at:
+                data[rain, k] += grid.data[rain, at[lead - 3]]
+                if lead - 3 not in filled:
+                    data[:, k] = np.nan
+        self.unstaged.discard((grid.model, grid.cycle))
+        self.emit({"event": "meteogram_six_hourly", "model": grid.model, "cycle": grid.cycle})
+        return GridSeries(grid.model, grid.cycle, grid.latitude, grid.longitude, keep, grid.terrain, grid.land,
+                          data=data, meta=grid.meta)
+
     def fill(self, source, grid):
+        if hasattr(source, "follow"):
+            source.follow(grid.leads)
         done = set(grid.filled())
         todo = [lead for lead in grid.leads if lead not in done]
         added = []
@@ -488,6 +521,8 @@ class Collector:
                     try:
                         fields = future.result()
                     except base.NotReady as error:
+                        if isinstance(error, NotStaged):
+                            self.unstaged.add((grid.model, grid.cycle))
                         if not waiting:
                             self.emit({"event": "meteogram_waiting", "model": grid.model, "cycle": grid.cycle,
                                        "lead": lead, "reason": str(error)[:120]})

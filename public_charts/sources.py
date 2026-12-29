@@ -72,8 +72,11 @@ class SourceDeferred(NotReady):
         self.reason = reason
 
 
-def forecast_hours(model):
-    interval = MODELS[model]["interval"]
+def forecast_hours(model, cycle=None):
+    """The leads with charts. ``cycle``: AIFS and AIGFS are 3-hourly to 84 h from policy.AI_3H_CUTOVER; without
+    it (Meteogram, verification) the hours the model itself publishes."""
+    from . import policy
+    interval = 3 if policy.ai_3h(model, cycle) else MODELS[model]["interval"]
     return tuple(range(0, 85, interval)) + (90, 96) + tuple(range(108, MODELS[model].get("max_hour",240)+1, 12))
 
 
@@ -86,8 +89,8 @@ def native_steps(model, upto):
     return [step for step in steps if step <= upto]
 
 
-def accumulation_hours(model,hour):
-    hours=forecast_hours(model)
+def accumulation_hours(model,hour,cycle=None):
+    hours=forecast_hours(model,cycle)
     index=hours.index(hour)
     return hour-hours[index-1] if index else None
 
@@ -529,13 +532,29 @@ def demote_mirror(url, error):
 
 
 class Provider:
-    def __init__(self, model, client, *, apihub="nhem"):
-        """``apihub``: the KMA APIHUB grid ECMWF 00/12 UTC uses when switched on (apihub_ecmwf.use);
+    def __init__(self, model, client, *, apihub="nhem", interpolate=False):
+        """``interpolate``: also answer for the hours between AIFS's and AIGFS's 6-hourly output (ai3h, from
+        policy.AI_3H_CUTOVER). Only the charts ask for it: Meteogram, extremes and verification read what the
+        model publishes.
+
+        ``apihub``: the KMA APIHUB grid ECMWF 00/12 UTC uses when switched on (apihub_ecmwf.use);
         "nhem" (0.25 deg) for the chart base, "asia" (0.1 deg, Korea) for regional diagnostics,
         False for open data only."""
-        self.model, self.client, self.apihub = model, client, apihub
+        self.model, self.client, self.apihub, self.interpolate = model, client, apihub, interpolate
 
     def fetch(self, cycle, hour, wanted):
+        """The decoded fields of one lead."""
+        from . import policy
+        if self.interpolate and policy.ai_3h(self.model, cycle):
+            from . import ai3h
+            if hour > 0:
+                if not hasattr(self, "_ai3h"):
+                    self._ai3h = ai3h.Interpolator(self)
+                return self._ai3h.fetch(cycle, hour, wanted)
+        return self.published(cycle, hour, wanted)
+
+    def published(self, cycle, hour, wanted):
+        """The fields as the model publishes them."""
         self.client.context={"model":self.model,"cycle":cycle,"hour":hour}
         if self.model == "icon":
             from .icon import IconProvider
@@ -850,7 +869,7 @@ def collect(model, cycle, hour, root, *, include_precipitation=True, upper_level
     directory.mkdir(parents=True, exist_ok=True)
     path, meta_path = directory/f"fields{suffix}.npz", directory/f"metadata{suffix}.json"
     arrays,meta={},{}
-    rain = accumulation_hours(model,hour) if include_precipitation else None
+    rain = accumulation_hours(model,hour,cycle) if include_precipitation else None
     sflux_rain = model=="gfs" and rain is not None
     collector_version=4
     extra=product_fields(model,cycle) if include_products else set()
@@ -872,7 +891,7 @@ def collect(model, cycle, hour, root, *, include_precipitation=True, upper_level
         else:
             meta={}
     client = HttpCache(Path(root)/"grib-cache",deadline=deadline)
-    provider = Provider(model, client, apihub=grid or "nhem")
+    provider = Provider(model, client, apihub=grid or "nhem", interpolate=True)
     wanted=(required_fields(upper_level=upper_level)|extra)-arrays.keys()
     started = time.perf_counter()
     fields = provider.fetch(cycle, hour, wanted) if wanted else {}
