@@ -165,7 +165,7 @@ class Models(unittest.TestCase):
                                       surface["surface_pressure"], {level: (t - 273.15) * ONES for level, (t, _) in air.items()},
                                       {level: wet(level, t * ONES, q * ONES) for level, (t, q) in air.items()})
         end, start = profile(275., .0045), profile(270., .003)
-        before, after = step("2026122912"), step(policy.AIGFS_LEARNED_CUTOVER)
+        before, after = step("2026122900"), step(policy.AIGFS_LEARNED_CUTOVER)
         np.testing.assert_allclose(before["snowfall_water_equivalent"], 4 * (old[0] + old[1]) / 2, rtol=1e-5)
         np.testing.assert_allclose(after["snowfall_water_equivalent"], 4 * aigfs_snow.snow_share(4 * ONES, start, end), rtol=1e-5)
         np.testing.assert_allclose(after["snow_chance"], end, rtol=1e-5)   # the next step takes it as its start
