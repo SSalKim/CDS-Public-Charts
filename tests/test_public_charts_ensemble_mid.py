@@ -137,10 +137,10 @@ class DailyTests(unittest.TestCase):
         self.assertEqual(len(middles), 25)
         waiting = [place for place, (name, what) in enumerate(done) if name == "draw"
                    and (what[0] == "eps" or what[0] == "rain" and what[1][0] in ("mp03", "mp06", "days"))]
-        self.assertEqual(len(waiting), 5+58)
+        self.assertEqual(len(waiting), 3*5+58)
         self.assertGreater(min(waiting), max(middles))
         between = {what[1] for name, what in done if name == "fetch_one" and what[2]}
-        self.assertEqual(between, set(range(0, 145, 6)))
+        self.assertEqual(between, set(range(0, 157, 6)))
 
     def test_a_failed_middle_hour_leaves_6_hourly_charts_and_a_complete_run(self):
         complete, _, events, three = self.produce(broken=(48,))
