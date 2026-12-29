@@ -12,7 +12,7 @@ def series(cyc):
         for k in('2t','10u','10v','tcc'): D.setdefault(k,[]).append(z[k][:,64:89,76:106])
         D.setdefault('tp',[]).append(z['tp'][:,144:169,376:406]/20. if 'tp' in z else np.zeros((52,25,30)))
     D={k:np.array(v,'f4') for k,v in D.items()}; t=D['tp']; r=np.zeros_like(t); r[1:]=np.maximum(np.diff(t,axis=0),0); D['rain']=r; np.savez(fn,**D); return D
-NOTE3='3h interpolated'
+NOTE3='ML-based 6- to 3-hourly interpolation'
 @functools.lru_cache(1)
 def series3(cyc):
     """+0~+138시간의 3시간 간격 시계열. 6시간 배수는 원자료 그대로, 그 사이만 보간값을 넣는다."""
