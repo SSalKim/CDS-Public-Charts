@@ -7,8 +7,10 @@ three 6 h rains, and gives for the whole chart area at once
 It learned from models that publish 3-hourly output (IFS, GFS, IFS ensemble members). Every chart of a lead reads the
 same result, so the Asia and Korea maps agree. The chart runs hand the Korea part of it to the weekly guidance
 (grib_stage), which shows the same values and takes its daily extremes from them too (user, 12-29); a straight line
-between two hours stays for display only.
+between two hours stays for display only. After the charts' 84 h the guidance runs the network itself, to 240 h
+(policy.ai_3h_long).
 """
+from contextlib import nullcontext
 from datetime import datetime, timedelta
 import json
 from pathlib import Path
@@ -18,10 +20,12 @@ import uuid
 import numpy as np
 
 from . import npz, policy
-from .sources import Decoded, NotReady
+from .sources import Decoded, NotReady, SourceDeferred, whole_fields
 
 MODELS = ("aifs", "aigfs")
 LAST_HOUR = 84          # the last 3-hourly lead's window ends here
+GUIDANCE_LAST_HOUR = 240    # the same for the weekly guidance
+GIVE_UP_SECONDS = 600       # the guidance's own window fails this long although its source is there: NotStaged
 STEP = 6
 GRAVITY = 9.80665        # the charts' geopotential is in m2/s2, the network's height in m
 ROWS, COLUMNS = 304, 672
@@ -38,16 +42,17 @@ CATEGORICAL = frozenset({"precipitation_type"})
 _PLAIN = {"msl": "pressure_msl", "2t": "temperature_2m", "2d": "dewpoint_2m", "10u": "wind_u_10m", "10v": "wind_v_10m"}
 _FAMILY = {"gh": "geopotential", "t": "temperature", "u": "wind_u", "v": "wind_v", "q": "specific_humidity",
            "w": "vertical_velocity"}
-_lock, _run_lock = threading.Lock(), threading.Lock()
-_loaded = {}
+_lock, _run_lock, _nomads_lock = threading.Lock(), threading.Lock(), threading.Lock()
+_loaded, _failing = {}, {}
 
 
 class NotStaged(NotReady):
-    """The source files are there, but the chart runs have not handed over their interpolation."""
+    """The source files are there, but not the interpolation: the chart runs have not handed it over, or the
+    guidance cannot compute its own (after LAST_HOUR)."""
 
 
-def interpolated(hour):
-    return 0 < hour < LAST_HOUR and hour % STEP == STEP//2
+def interpolated(hour, last=LAST_HOUR):
+    return 0 < hour < last and hour % STEP == STEP//2
 
 
 def window(hour):
@@ -235,18 +240,24 @@ def six_hour_rain(native, cycle, end, key="precipitation"):
 class Interpolator:
     """Answers one Provider's requests after 0 h: its own fields, the hours between them and the rain split.
 
-    Every accumulated amount is given for its own window (3 h to LAST_HOUR, 6 h after), so callers never
-    subtract a published run total from an interpolated one."""
+    Every accumulated amount is given for its own window (3 h to ``last``, 6 h after), so callers never
+    subtract a published run total from an interpolated one. ``last``: LAST_HOUR, or GUIDANCE_LAST_HOUR in the
+    weekly guidance."""
 
     def __init__(self, provider):
         self.provider = provider
         self.native = provider.published
+        self._inputs = {}   # (cycle, hour) -> its fields on the area, of the guidance's own windows (each serves four)
+
+    @property
+    def last(self):
+        return getattr(self.provider, "interpolate_to", LAST_HOUR)
 
     def result(self, cycle, start):
         """{"share", "correction"} of one 6 h window, computed once per machine and kept beside the source files."""
         path = Path(self.provider.client.root)/"ai3h"/f"{self.provider.model}_{cycle}_{start:03}_v{VERSION}.npz"
         from . import grib_stage
-        if grib_stage.READER is not None:
+        if grib_stage.READER is not None and start < LAST_HOUR:
             return self._staged(cycle, start)
         cached = _loaded.get("result")
         if cached is not None and cached[0] == str(path):
@@ -254,13 +265,14 @@ class Interpolator:
         with _lock_for(path):
             values = self._read(path)
             if values is None:
-                values = self._compute(cycle, start)
+                values = self._compute(cycle, start) if grib_stage.READER is None else self._own(cycle, start)
                 path.parent.mkdir(parents=True, exist_ok=True)
                 temporary = path.with_name(path.name+f".{uuid.uuid4().hex}.tmp")
                 with temporary.open("wb") as stream:
                     npz.save(stream, **values)
                 temporary.replace(path)
-                self._stage(cycle, start, values)
+                if grib_stage.READER is None:
+                    self._stage(cycle, start, values)
         _loaded["result"] = (str(path), values)
         return values
 
@@ -302,6 +314,46 @@ class Interpolator:
             return full
         return {"share": area("share"), "correction": Staged(area, constants()["names"])}
 
+    def _own(self, cycle, start):
+        """The guidance's own window after the charts' (it holds the whole area only here). A source file that is not
+        there yet waits as any lead does; anything else gives up after GIVE_UP_SECONDS, so that a field the model no
+        longer publishes cannot hold the guidance at LAST_HOUR for ever."""
+        import requests
+        import time
+        window_id = (self.provider.model, cycle, start)
+        try:
+            # AIGFS one window at a time: NOMADS refuses a client after about 120 requests a minute, and each window
+            # reads a new file (12 requests, 46 MB).
+            with _nomads_lock if self.provider.model == "aigfs" else nullcontext(), whole_fields():
+                values = self._compute(cycle, start)
+        except (NotReady, ValueError) as error:
+            if isinstance(error, (requests.RequestException, SourceDeferred)):
+                raise
+            self.native(cycle, start+2*STEP, {"pressure_msl"})      # NotReady while the source itself is late
+            if time.monotonic()-_failing.setdefault(window_id, time.monotonic()) < GIVE_UP_SECONDS:
+                raise NotReady(f"the interpolation after +{start}h has to wait: {str(error)[:80]}") from error
+            raise NotStaged(f"no interpolation after +{start}h: {str(error)[:80]}") from error
+        _failing.pop(window_id, None)
+        return values
+
+    def _area(self, cycle, hour, names):
+        """{network name: field on the area} of one published hour."""
+        from . import grib_stage
+        def read():
+            found = self.native(cycle, hour, {chart_name(name) for name in names})
+            return {name: cut(found[chart_name(name)])/(GRAVITY if name.startswith("gh") else 1) for name in names}
+        if grib_stage.READER is None:
+            return read()
+        with _lock_for(f"{id(self)} {cycle} {hour}"):
+            fields = self._inputs.get((cycle, hour))
+            if fields is None:
+                fields = read()
+                with _lock:
+                    while len(self._inputs) >= 6:
+                        del self._inputs[min(self._inputs)]
+                    self._inputs[cycle, hour] = fields
+            return fields
+
     @staticmethod
     def _read(path):
         try:
@@ -314,11 +366,8 @@ class Interpolator:
         known = constants()
         names = [name for name in known["names"] if not (name == "2d" and self.provider.model == "aigfs")]
         hours = ([start-6] if start else [])+[start, start+6, start+12]
-        fields = {}
-        for hour in hours:
-            found = self.native(cycle, hour, {chart_name(name) for name in names})
-            fields[hour] = {name: cut(found[chart_name(name)])/(GRAVITY if name.startswith("gh") else 1)
-                            for name in names}
+        # The last hour first: while its file is not there, nothing else is read.
+        fields = {hour: self._area(cycle, hour, names) for hour in reversed(hours)}
         rains = []
         for end in (start, start+6, start+12):
             if end == 0:
@@ -334,12 +383,13 @@ class Interpolator:
                 "correction": correction.astype(np.float32)}
 
     def fetch(self, cycle, hour, wanted):
-        if hour % STEP and not interpolated(hour):
+        between = interpolated(hour, self.last)
+        if hour % STEP and not between:
             raise ValueError(f"No field of +{hour} h is published or interpolated")
         start, end = window(hour)
         result, known, answer = {}, constants(), {}
         accumulated, instant = set(wanted) & ACCUMULATED, set(wanted)-ACCUMULATED
-        if instant and not interpolated(hour):
+        if instant and not between:
             result.update(self.native(cycle, hour, instant))
         elif instant:
             answer = self.result(cycle, start)
@@ -348,7 +398,7 @@ class Interpolator:
                 result[key] = self._middle(key, hour, first[key], last[key], answer["correction"], known)
         for key in accumulated:
             amount, reference = six_hour_rain(self.native, cycle, end, key)
-            if hour > LAST_HOUR:   # its own 6 h amount: nothing after 84 h is subtracted from an interpolated one
+            if hour > self.last:   # its own 6 h amount: nothing after it is subtracted from an interpolated one
                 result[key] = type(reference)(amount, reference.latitude, reference.longitude, reference.metadata)
                 continue
             answer = answer or self.result(cycle, start)
