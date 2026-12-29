@@ -129,6 +129,12 @@ def pack_bundle(lease, target, staged):
                "result": {k: v for k, v in staged.get("result", {}).items()
                           if k in {"complete", "pending", "pending_reason", "plot_seconds", "encode_seconds"}},
                "render_seconds": staged.get("render_seconds", 0), "prefetch_seconds": staged.get("prefetch_seconds", 0)}
+    if staged.get("hand_over"):
+        path = Path(staged["hand_over"]["path"])
+        data = path.read_bytes()
+        digest = hashlib.sha256(data).hexdigest()
+        files[digest + ".npz"] = path
+        message["hand_over"] = {"hour": staged["hand_over"]["hour"], "sha256": digest, "size": len(data)}
     return message, files
 
 
@@ -177,13 +183,25 @@ def import_bundle(message, files, lease, work):
             record["path"] = str(path)
             used.add(filename)
         artifacts.append(record)
+    handed = message.get("hand_over")
+    if handed is not None:
+        if not isinstance(handed,dict) or not re.fullmatch(r"[a-f0-9]{64}",str(handed.get("sha256"))):
+            raise ValueError("Invalid helper interpolation record")
+        filename = handed["sha256"]+".npz"
+        data = files.get(filename)
+        if data is None or len(data) != handed.get("size") or hashlib.sha256(data).hexdigest() != handed["sha256"]:
+            raise ValueError("Helper interpolation integrity failure")
+        from .ai3h import read_hand_over
+        handed = {"hour": handed.get("hour"),
+                  "fields": read_hand_over(data,target["model"],target["cycle"],target["hour"],handed.get("hour"))}
+        used.add(filename)
     if set(files) != used:
         raise ValueError("Undeclared files in helper bundle")
     error = message.get("error")
     if error is not None and (not isinstance(error,dict) or not isinstance(error.get("type"),str)
                               or type(error.get("pending")) is not bool):
         raise ValueError("Invalid helper error record")
-    return {"artifacts": artifacts, "result": message.get("result",{}), "error": error,
+    return {"artifacts": artifacts, "result": message.get("result",{}), "error": error, "hand_over": handed,
             "partial": bool(message.get("partial")), "pid": None,
             "render_seconds": message.get("render_seconds",0), "prefetch_seconds": message.get("prefetch_seconds",0)}
 
@@ -191,11 +209,12 @@ def import_bundle(message, files, lease, work):
 class RemoteCoordinator:
     def __init__(self, transport, session, code_sha, queue, work, consume, *, minutes=20, clock=time.time,
                  emit=None, can_assign=None, smoke=False, smoke_runner="github-hosted", runner="laptop",
-                 models=None, trial_models=(), background=False, relaunches=0):
+                 models=None, trial_models=(), background=False, relaunches=0, stage=None):
         self.transport, self.session, self.code_sha = transport, validate_session(session), code_sha
         self.base_session, self.generation = self.session, 1
         self.relaunches_left, self.relaunch_pending = relaunches, False
         self.queue, self.work, self.consume = queue, work, consume
+        self.stage, self.staging = stage, False     # grib_stage.Recorder for the helper's interpolations (ai3h)
         self.clock, self.emit = clock, emit or (lambda item: print(json.dumps(item),flush=True))
         self.can_assign = can_assign or (lambda: True)
         self.started, self.deadline = clock(), clock()+minutes*60
@@ -493,6 +512,11 @@ class RemoteCoordinator:
             lease = self.leases.get(message.get("lease"))
             if lease is not None:
                 staged = import_bundle(message,files,lease,self.work)
+                handed = staged.pop("hand_over")
+                if handed and self.stage is not None:
+                    self.stage.keep(lease["target"]["model"],lease["target"]["cycle"],handed["hour"],handed["fields"])
+                    self.stage.flush()
+                    self.staging = True
                 if staged["artifacts"] and now <= lease["expires_at"]:
                     lease["expires_at"] = min(max(lease["expires_at"],now+PROGRESS_GRACE_SECONDS),lease["hard_expires_at"])
                     changed = True
@@ -654,6 +678,8 @@ class RemoteCoordinator:
         self.disabled = True
         self.queue.tail_models = self.queue.takeover_models = frozenset()
         self.stop_transport()
+        if self.staging:
+            self.stage.wait()
         try:
             self.publish_control(stop=True)
         except (ArtifactError,OSError,ValueError,subprocess.SubprocessError):

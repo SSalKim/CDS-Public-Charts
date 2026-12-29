@@ -47,7 +47,7 @@ def unpack(payload):
                     or "manifest.json" not in names or sum(item.file_size for item in entries) > MAX_ARCHIVE_BYTES):
                 raise ArtifactError("Invalid artifact archive entries")
             for item in entries:
-                if (not re.fullmatch(r"manifest\.json|[a-f0-9]{64}\.webp", item.filename)
+                if (not re.fullmatch(r"manifest\.json|[a-f0-9]{64}\.(?:webp|npz)", item.filename)
                         or item.flag_bits & 1 or (item.external_attr >> 16) & 0o170000 == 0o120000):
                     raise ArtifactError("Unsafe artifact archive entry")
                 if item.filename == "manifest.json" and item.file_size > MAX_METADATA_BYTES:
@@ -163,7 +163,7 @@ class GitHubArtifacts:
             (root / "manifest.json").write_bytes(metadata)
             size = len(metadata)
             for filename, source in (files or {}).items():
-                if not re.fullmatch(r"[a-f0-9]{64}\.webp", filename):
+                if not re.fullmatch(r"[a-f0-9]{64}\.(?:webp|npz)", filename):
                     raise ArtifactError("Unexpected transfer filename")
                 size += Path(source).stat().st_size
                 if size > MAX_ARCHIVE_BYTES:

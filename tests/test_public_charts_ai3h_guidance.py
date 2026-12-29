@@ -1,13 +1,14 @@
 """The weekly guidance shows the 3-hourly AIFS and AIGFS values the charts computed (grib_stage hand-over)."""
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 import tempfile
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import numpy as np
 
-from public_charts import ai3h, grib_stage, policy, sources
+from public_charts import ai3h, grib_stage, parallel, policy, remote, sources
 from public_charts.meteogram import collector, grid, sources as mg
 from test_public_charts_ai3h import START, Network, Source, known
 
@@ -89,6 +90,44 @@ class HandOver(unittest.TestCase):
             for key, field in ours.items():
                 np.testing.assert_allclose(field.values, south_up(grib_stage.crop(charts[hour][key])).values, rtol=1e-6, err_msg=f"{key} {hour}")
         self.assertEqual(self.network.runs, runs)
+
+    def test_the_helper_sends_its_interpolation_and_the_coordinator_stages_it(self):
+        lead = {"model": "aigfs", "cycle": START, "hour": 9}
+        lease = {"id": "a"*32, "target": lead}
+        def renderer(model, cycle, hour, raw, existing, emit, **kwargs):
+            Source(model, raw/"grib-cache").fetch(cycle, hour, SURFACE | {"precipitation"})
+            return {"complete": True}
+        staged = parallel.stage_lead(lead, Path(self.root)/"helper", set(), renderer=renderer)
+        self.assertIsNone(staged["error"])
+        self.assertEqual(staged["hand_over"]["hour"], 9)
+        bundle, paths = remote.pack_bundle(lease["id"], lead, staged)
+        files = {name: Path(path).read_bytes() for name, path in paths.items()}
+        recorder = grib_stage.Recorder(self.storage, emit=lambda event: None)
+        broker = remote.RemoteCoordinator(None, "123-1", "c"*40, Mock(known=lambda target: set()), Path(self.root)/"main",
+                                          lambda *a: None, stage=recorder, emit=lambda event: None)
+        broker.leases[lease["id"]] = {**lease, "expires_at": 1e12, "hard_expires_at": 1e12}
+        broker._handle({"schema": remote.SCHEMA, "session": "123-1", "code_sha": "c"*40, **bundle}, files, broker.started)
+        recorder.wait()
+        self.reader()
+        ours = Guidance("aigfs", self.root+"/guidance").fetch(START, 9, SURFACE)
+        self.assertEqual(self.network.runs, 1)
+        ai3h._loaded.pop("result", None)
+        reader, grib_stage.READER = grib_stage.READER, None
+        charts = Source("aigfs", self.root+"/charts").fetch(START, 9, SURFACE)
+        for key, field in ours.items():
+            np.testing.assert_allclose(field.values, south_up(grib_stage.crop(charts[key])).values, rtol=1e-6)
+
+        damaged = grib_stage.decode(next(iter(files.values())))
+        for change in (lambda e: e.pop(ai3h.stage_id("share")), lambda e: e.update(other=e[ai3h.stage_id("share")]),
+                       lambda e: e[ai3h.stage_id("share")].values.fill(np.nan)):
+            entries = dict(damaged)
+            change(entries)
+            with self.assertRaises(ValueError):
+                ai3h.read_hand_over(grib_stage.encode(entries), "aigfs", START, 9, 9)
+        with self.assertRaises(ValueError):
+            ai3h.read_hand_over(next(iter(files.values())), "aigfs", START, 9, 15)
+        with self.assertRaisesRegex(ValueError, "integrity"):
+            remote.import_bundle(bundle, {name: data+b"x" for name, data in files.items()}, lease, Path(self.root)/"main")
 
     def test_a_field_that_was_not_handed_over_is_refused(self):
         self.charts([3])

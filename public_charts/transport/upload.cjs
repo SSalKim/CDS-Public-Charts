@@ -9,7 +9,7 @@ async function main() {
   }
   const root = path.resolve(directory);
   const files = fs.readdirSync(root).map(file => {
-    if (!/^(manifest\.json|[a-f0-9]{64}\.webp)$/.test(file)) {
+    if (!/^(manifest\.json|[a-f0-9]{64}\.(webp|npz))$/.test(file)) {
       throw new Error('Unexpected artifact file');
     }
     const full = path.join(root, file);

@@ -17,8 +17,8 @@ import uuid
 
 import numpy as np
 
-from . import npz
-from .sources import NotReady
+from . import npz, policy
+from .sources import Decoded, NotReady
 
 MODELS = ("aifs", "aigfs")
 LAST_HOUR = 84          # the last 3-hourly lead's window ends here
@@ -59,6 +59,38 @@ def window(hour):
 def needs(hour):
     """The published hour whose arrival completes the inputs of a lead."""
     return window(hour)[1]+STEP if 0 < hour <= LAST_HOUR else hour
+
+
+def hand_over_name(model, cycle, hour):
+    return f"ai3h/hand_{model}_{cycle}_{hour:03}_v{VERSION}.npz"
+
+
+def hand_over(root, model, cycle, hour):
+    """(middle hour, file) of the 6 h step a lead belongs to, when this lead computed it without a recorder."""
+    if not policy.ai_3h(model, cycle) or not 0 < hour <= LAST_HOUR:
+        return None
+    middle = window(hour)[0]+STEP//2
+    path = Path(root)/hand_over_name(model, cycle, middle)
+    return (middle, path) if path.is_file() else None
+
+
+def read_hand_over(blob, model, cycle, lead, hour):
+    """The entries of a helper's file, checked: nothing else may reach the stage."""
+    from . import grib_stage
+    if (not policy.ai_3h(model, cycle) or not 0 < lead <= LAST_HOUR or type(hour) is not int
+            or hour != window(lead)[0]+STEP//2):
+        raise ValueError("Unexpected helper interpolation")
+    entries = grib_stage.decode(blob)
+    names = {stage_id("share"), *(stage_id(name) for name in constants()["names"] if grib_stage.wanted(chart_name(name)))}
+    if set(entries) != names:
+        raise ValueError("Unexpected fields in a helper interpolation")
+    reference = grib_stage.crop(Decoded(np.zeros((ROWS, COLUMNS), np.float32), LATITUDE, LONGITUDE, {}))
+    for field in entries.values():
+        if (field.values.shape != reference.values.shape or not np.isfinite(field.values).all()
+                or not np.array_equal(field.latitude, reference.latitude)
+                or not np.array_equal(field.longitude, reference.longitude)):
+            raise ValueError("Invalid field in a helper interpolation")
+    return entries
 
 
 def stage_id(name):
@@ -222,17 +254,24 @@ class Interpolator:
         return values
 
     def _stage(self, cycle, start, values):
-        """Hand the Korea part to the weekly guidance, under the hour between the two published ones."""
+        """Hand the Korea part to the weekly guidance, under the hour between the two published ones.
+
+        The compute helper cannot write to R2: it leaves the part in a file, which goes to the coordinator with the
+        lead's images (``hand_over``)."""
         from . import grib_stage
-        from .sources import Decoded
-        if grib_stage.RECORDER is None:
-            return
         fields = {"share": values["share"]}
         fields.update({name: values["correction"][i] for i, name in enumerate(constants()["names"])
                        if grib_stage.wanted(chart_name(name))})
-        grib_stage.RECORDER.keep(self.provider.model, cycle, start+STEP//2,
-                                 {stage_id(name): grib_stage.crop(Decoded(area, LATITUDE, LONGITUDE, {}))
-                                  for name, area in fields.items()})
+        hour = start+STEP//2
+        entries = {stage_id(name): grib_stage.crop(Decoded(area, LATITUDE, LONGITUDE, {})) for name, area in fields.items()}
+        if grib_stage.RECORDER is not None:
+            grib_stage.RECORDER.keep(self.provider.model, cycle, hour, entries)
+            return
+        path = Path(self.provider.client.root)/hand_over_name(self.provider.model, cycle, hour)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = path.with_name(path.name+f".{uuid.uuid4().hex}.tmp")
+        temporary.write_bytes(grib_stage.encode(entries))
+        temporary.replace(path)
 
     def _staged(self, cycle, start):
         """What ``_stage`` handed over, on the network's area; not a number wherever nothing was."""

@@ -157,6 +157,13 @@ def atomic_json(path, value):
     temporary.replace(path)
 
 
+# NOMADS refuses a client after about 120 requests a minute. An AIGFS lead reads 31 messages of a pressure file, and
+# an interpolated lead (ai3h) four such files: 160 requests, against 28 for a lead of the 6-hourly charts (12-29 06Z:
+# refused from 09:38 to 09:55). Joined over gaps of 2 MB a file takes 6 requests and 46 MB instead of 37.
+JOIN_GAP_BYTES = 2*1000**2
+JOIN_LIMIT_BYTES = 24*1000**2
+
+
 class HttpCache:
     def __init__(self, root, *, deadline=None):
         self.root = Path(root)
@@ -226,12 +233,31 @@ class HttpCache:
         except RawHTTPError:
             raise requests.ConnectionError("Source stream failed") from None
 
-    def get(self, url, byte_range=None, *, cache=True, attempts=3, timeout=(10, 15), total_timeout=45):
+    def _cache_file(self, url, byte_range):
+        return self.root / (hashlib.sha256(f"{url}|{byte_range}".encode()).hexdigest() + ".bin")
+
+    def get_joined(self, url, ranges, *, gap=JOIN_GAP_BYTES, limit=JOIN_LIMIT_BYTES):
+        """Bring the messages at ``ranges`` into the cache with few requests: neighbours at most ``gap`` bytes
+        apart come in one, the bytes between them included. ``get`` then finds each message."""
+        groups = []
+        for first, last in sorted(set(ranges)):
+            path = self._cache_file(url, (first, last))
+            if path.exists() and path.with_suffix(".json").exists():
+                continue
+            if groups and first-groups[-1][-1][1]-1 <= gap and last-groups[-1][0][0] < limit:
+                groups[-1].append((first, last))
+            else:
+                groups.append([(first, last)])
+        for group in groups:
+            if len(group) > 1:   # a single message is left to ``get``
+                self.get(url, (group[0][0], group[-1][1]), cache=False, parts=group)
+
+    def get(self, url, byte_range=None, *, cache=True, attempts=3, timeout=(10, 15), total_timeout=45, parts=None):
+        """``parts``: the messages inside ``byte_range``; each is checked and cached under its own range."""
         check_cancelled()
         if attempts < 1:
             raise ValueError("At least one HTTP attempt is required")
-        key = hashlib.sha256(f"{url}|{byte_range}".encode()).hexdigest()
-        path = self.root / (key + ".bin")
+        path = self._cache_file(url, byte_range)
         meta = path.with_suffix(".json")
         def valid_payload(value):
             if byte_range is None and not url.endswith(".grib2"):
@@ -303,24 +329,30 @@ class HttpCache:
                                   "source_host":urlsplit(url).hostname,"http_status":response.status_code,
                                   "reason":"content_range"}),flush=True)
                 raise ValueError(f"Incorrect Content-Range: {url}")
-        if not valid_payload(value):
+        messages = ([(byte_range, value)] if parts is None else
+                    [((start, end), value[start-byte_range[0]:end-byte_range[0]+1]) for start, end in parts])
+        if not all(valid_payload(message) for _, message in messages):
             raise NotReady(f"GRIB message is not fully published yet: {url}")
         record = {"url": url, "range": byte_range, "bytes": len(value),
                   "last_modified": response.headers.get("Last-Modified"), "etag": response.headers.get("ETag"),
                   "observed_at": datetime.now(timezone.utc).isoformat(),
                   "source_id":source_id,"request_started_at":requested_at,"detected_at":detected_at,
                   "sha256": hashlib.sha256(value).hexdigest()}
-        self.records.append(record)
+        if parts is None:
+            self.records.append(record)
         print(json.dumps({"event":"source_received",**self.context,"source_host":urlsplit(url).hostname,
                           "observed_at":record["observed_at"],"last_modified":record["last_modified"],
                           "source_id":source_id,"request_started_at":requested_at,"detected_at":detected_at,
                           "bytes":len(value),"seconds":round(time.monotonic()-started,3),
                           "kind":"inventory" if url.endswith((".idx",".index")) else "field"}),flush=True)
-        if cache:
-            temporary = path.with_name(path.name + f".{uuid.uuid4().hex}.tmp")
-            temporary.write_bytes(value)
-            temporary.replace(path)
-            atomic_json(meta, record)
+        if cache or parts:
+            for part, message in messages:
+                path = self._cache_file(url, part)
+                temporary = path.with_name(path.name + f".{uuid.uuid4().hex}.tmp")
+                temporary.write_bytes(message)
+                temporary.replace(path)
+                atomic_json(path.with_suffix(".json"), {**record, "range": part, "bytes": len(message),
+                                                        "sha256": hashlib.sha256(message).hexdigest()})
         return value
 
 
@@ -688,11 +720,17 @@ class Provider:
     def _noaa_file(self, url, cycle, hour, wanted):
         selected = choose_ncep(ncep_index(self._inventory(url+".idx").decode()), wanted)
         result = {}
-        for key, item in selected.items():
+        for item in selected.values():
             if "length" not in item:
                 item["length"] = self.client.file_size(url)-item["offset"]
             if item["length"] <= 0:
                 raise NotReady("NCEP final inventory offset exceeds the published GRIB size")
+        if self.model == "aigfs":
+            from . import grib_stage
+            ranges = {key: (item["offset"], item["offset"]+item["length"]-1) for key, item in selected.items()}
+            self.client.get_joined(url, [span for key, span in ranges.items()
+                                         if not grib_stage.held(url, span, cycle, hour, key)])
+        for key, item in selected.items():
             first, length = item["offset"], item["length"]
             result[key] = decode_message(self.client, url, (first, first+length-1), cycle, hour, key)
         return result
