@@ -333,7 +333,7 @@ AI_3H_CUTOVER = "2026122906"
 
 # First cycle whose weekly guidance is 3-hourly to 240 h (user, 12-29): the guidance runs the network itself after the
 # charts' 84 h.
-AI_3H_LONG_CUTOVER = "2026122918"
+AI_3H_LONG_CUTOVER = "2026122912"
 
 
 def ai_3h_long(model, cycle):
