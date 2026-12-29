@@ -38,7 +38,7 @@ CATEGORICAL = frozenset({"precipitation_type"})
 _PLAIN = {"msl": "pressure_msl", "2t": "temperature_2m", "2d": "dewpoint_2m", "10u": "wind_u_10m", "10v": "wind_v_10m"}
 _FAMILY = {"gh": "geopotential", "t": "temperature", "u": "wind_u", "v": "wind_v", "q": "specific_humidity",
            "w": "vertical_velocity"}
-_lock = threading.Lock()
+_lock, _run_lock = threading.Lock(), threading.Lock()
 _loaded = {}
 
 
@@ -130,8 +130,19 @@ def network():
             import onnxruntime
             options = onnxruntime.SessionOptions()
             options.log_severity_level = 3
+            options.enable_cpu_mem_arena = False    # see run()
             _loaded["network"] = onnxruntime.InferenceSession(str(NETWORK), options, providers=["CPUExecutionProvider"])
         return _loaded["network"]
+
+
+def run(values):
+    """The network's output for one input, one run at a time and nothing kept afterwards.
+
+    With the runtime's own memory pool a process kept 3.3 GB after one run and 8.2 GB after three at once (hosted
+    runner, 12-29); the worker budget then found no room for any new lead, and both runners stood idle for 30 min.
+    Without it 0.4 GB stay and one run needs 1.3 GB for 3.5 s; the values are the same."""
+    with _run_lock:
+        return network().run(None, {"x": values})[0]
 
 
 def cut(field):
@@ -315,7 +326,7 @@ class Interpolator:
                 continue
             amount, reference = six_hour_rain(self.native, cycle, end)
             rains.append(cut(type(reference)(amount, reference.latitude, reference.longitude, reference.metadata)))
-        output = network().run(None, {"x": network_input(cycle, start, fields, rains, dewpoint="2d" in names)})[0][0]
+        output = run(network_input(cycle, start, fields, rains, dewpoint="2d" in names))[0]
         if not np.isfinite(output).all():
             raise ValueError("The 3-hourly interpolation gave a value that is not finite")
         correction = output[1:]*known["scale"][:, None, None]*edge()
