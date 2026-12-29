@@ -83,13 +83,13 @@ def epsgram(st,kind,cyc,out):
             if p==1 and Q[6,k]>y1: c.text(x,top-1.4,f'{Q[6,k]:.0f}',10.4,'tb',RED,.95,'c')
         for v1,co in((det,BLUE),(ctl,RED)):
             x=[X(H0+(k+1)*D3+sh) for k in range(n)]; a=c.line(x,Y(v1),co,.7,11); a.set_clip_path(box); b=c.ax.plot(x,np.where(Y(v1)>bot-.6,np.nan,Y(v1)),'o',ms=2.6,mfc=co,mec='none',zorder=12)[0]; b.set_clip_path(box)
-        if p==3:   # 낮 최고(09~21시)·밤 최저(21~09시): 6시간 값에서 멤버별로 뽑아 중앙값
-            if three: m=D['2t'][2:47:2,:51,i-64,j-76]-273.15   # 보간값은 최고·최저에 넣지 않는다
+        if p==3:   # 낮 최고(09~21시)·밤 최저(21~09시): 그 12시간의 값(양 끝 포함)에서 멤버별로 뽑아 중앙값. 학습한 보간값도 쓴다(12-29 사용자)
+            T=D['2t'][:,:51,i-64,j-76]-273.15
             for h in range(H0,end+1,3):
                 t=T0+dt.timedelta(hours=h)
                 if t.hour not in(6,18): continue
-                a=[k for k in((h-9)//6,(h-3)//6,(h+3)//6) if 0<=k<len(m)]
-                if len(a)<2: continue
-                hi=t.hour==18; val=float(np.median((m[a].max(0) if hi else m[a].min(0)))); co=RED if hi else BLUE
+                m=T[max(0,h-9+D3-1)//D3:(h+3)//D3+1]
+                if len(m)*D3<12: continue
+                hi=t.hour==18; val=float(np.median(m.max(0) if hi else m.min(0))); co=RED if hi else BLUE
                 xx=X(h-1.5) if three else X(h); c.ax.plot(xx,Y(val),'o',ms=4.4,mfc=co,mec='none',zorder=13); c.text(xx+(0 if three else 2),top-2.8 if hi else top+10.4,f'{val:.1f}',11.4,'tb',co,.95,'c')
     return c.save(out)

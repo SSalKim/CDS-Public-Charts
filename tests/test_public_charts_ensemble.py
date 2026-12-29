@@ -48,7 +48,7 @@ class EnsembleTests(unittest.TestCase):
         self.addCleanup(environment.stop)
 
     def run_daily(self, *, bad=(), now=datetime(2026, 12, 29, 7, tzinfo=timezone.utc), **options):
-        def fetch_one(cycle, lead):
+        def fetch_one(cycle, lead, between=False):
             if lead in bad:
                 raise RuntimeError("no answer")
             self.fetched.append(lead)

@@ -4,8 +4,8 @@ Its own job, apart from the chart runs: 61 leads of ~220 MB are fetched and draw
 images are stored in packs as the other charts are. ensemble/index.json lists the runs, ensemble/{model}/{cycle}.{rev}.json
 the charts of one run. A run that broke off is continued by the next start: only its missing charts are drawn.
 
-3-hourly charts (the 5.5-day EPSgram and the 3 h rain panels) need mid/{lead}.npz for +3..+135 h; without them both
-are drawn 6-hourly from the raw leads.
+3-hourly charts (the 5.5-day EPSgram and the 3 h rain panels) need mid/{lead}.npz for +3..+135 h (mid.py); without them
+both are drawn 6-hourly from the raw leads.
 """
 from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
 from datetime import datetime, timedelta, timezone
@@ -75,10 +75,21 @@ def draw(kind, argument, charts, cycle, folder):
     return done
 
 
-def fetch_one(cycle, lead):
+def fetch_one(cycle, lead, between=False):
     from . import fetch
     from .canvas import work
-    return fetch.fetch(cycle, lead, work()/f"raw/{lead:03}.npz")
+    return fetch.fetch(cycle, lead, work()/f"raw/{lead:03}.npz", between=between)
+
+
+def interpolate_one(cycle, start):
+    from . import mid
+    from .canvas import work
+    mid.make(start, cycle, work())
+
+
+def three_hourly(job):
+    """Whether a chart of this job is drawn 3-hourly where the interpolated leads are there."""
+    return job[0] == "eps" and any(chart[0] == "srf3" for chart in job[3]) or job[0] == "rain" and job[1][0] == "mp03"
 
 
 def fetch_maps():
@@ -173,6 +184,7 @@ def candidate_cycles(now):
 
 def produce(cycle, output, work, emit, *, pool, leads=None, deadline=None, clock=time.monotonic):
     """Draws the charts of ``cycle`` that are not stored yet. True when none is missing afterwards."""
+    from . import mid
     from .fetch import LEADS
     todo = []
     for kind, argument, needed, charts in jobs(leads):
@@ -182,19 +194,29 @@ def produce(cycle, output, work, emit, *, pool, leads=None, deadline=None, clock
     images = Path(work)/"images"
     images.mkdir(parents=True, exist_ok=True)
     fetching = sorted({lead for job in todo for lead in job[2]})
-    ready = {lead for lead in fetching if (Path(work)/f"raw/{lead:03}.npz").exists()}
+    between = mid.available() and any(three_hourly(job) for job in todo)
+    middles = [start for start in mid.STARTS if between and not (Path(work)/f"mid/{start+3:03}.npz").exists()]
+    inputs = {lead for start in middles for lead in mid.window(start)}
+    ready = {lead for lead in fetching if (Path(work)/f"raw/{lead:03}.npz").exists()
+             and (lead not in inputs or (Path(work)/f"net/{lead:03}.npz").exists())}
     fetching = [lead for lead in fetching if lead not in ready]
     running, failed, received, series = {}, [], 0, "none"
-    while todo or fetching or running:
+    while todo or fetching or middles or running:
         late = deadline is not None and clock() > deadline
         if late:
-            todo, fetching = [], []
+            todo, fetching, middles = [], [], []
         while len(running) < WORKERS:
             fetches = sum(name == "fetch" for name, _ in running.values())
-            able = [job for job in todo if job[2] <= ready and (job[0] != "eps" or series == "done")]
+            settled = not middles and not any(name == "middle" for name, _ in running.values())
+            able = [job for job in todo if job[2] <= ready and (job[0] != "eps" or series == "done")
+                    and (settled or not three_hourly(job))]
+            middle = next((start for start in middles if set(mid.window(start)) <= ready), None)
             if fetching and fetches < FETCHERS:
                 lead = fetching.pop(0)
-                running[pool.submit(fetch_one, cycle, lead)] = "fetch", lead
+                running[pool.submit(fetch_one, cycle, lead, lead in inputs)] = "fetch", lead
+            elif middle is not None:
+                middles.remove(middle)
+                running[pool.submit(interpolate_one, cycle, middle)] = "middle", middle
             elif series == "none" and set(LEADS) <= ready and any(job[0] == "eps" for job in todo):
                 series = "running"      # every station is cut from the same leads: read them once
                 running[pool.submit(station_series, cycle)] = "series", None
@@ -211,11 +233,13 @@ def produce(cycle, output, work, emit, *, pool, leads=None, deadline=None, clock
             try:
                 result = future.result()
             except Exception as error:
-                failed.append(what if name == "fetch" else name)
+                if name != "middle":    # without it the two 3-hourly products are drawn 6-hourly
+                    failed.append(what if name == "fetch" else name)
                 emit({"event": "ensemble_failed", "cycle": cycle, "step": name, "what": str(what if name != "draw" else what[:2]),
                       "error": type(error).__name__, "message": str(error)[:200]})
                 if name == "fetch":     # nothing that needs this lead can be drawn now
                     todo = [job for job in todo if what not in job[2]]
+                    middles = [start for start in middles if what not in mid.window(start)]
                 elif name == "series":
                     todo = [job for job in todo if job[0] != "eps"]
                 continue
@@ -223,6 +247,8 @@ def produce(cycle, output, work, emit, *, pool, leads=None, deadline=None, clock
                 ready.add(what)
                 received += result
                 emit({"event": "ensemble_lead", "cycle": cycle, "lead": what, "mb": round(result/1e6)})
+            elif name == "middle":
+                emit({"event": "ensemble_middle", "cycle": cycle, "lead": what+3})
             elif name == "series":
                 series = "done"
             else:
