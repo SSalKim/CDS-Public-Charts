@@ -1,5 +1,7 @@
 """3-hourly AIFS and AIGFS charts: off before the cutover, exact sums, one result for every map."""
+import sys
 import tempfile
+import time
 import unittest
 from contextlib import nullcontext
 from pathlib import Path
@@ -8,7 +10,7 @@ from unittest.mock import patch
 
 import numpy as np
 
-from public_charts import ai3h, extended_sources, monitor, policy, sources
+from public_charts import ai3h, extended_sources, grib_stage, monitor, policy, sources
 from public_charts.extended_sources import ExtraFields
 from public_charts.sources import Decoded, Provider
 
@@ -125,6 +127,44 @@ class ThreeHourly(unittest.TestCase):
         np.testing.assert_allclose(totals[240].values[10], exact*240**1.5, rtol=1e-4)
         np.testing.assert_allclose(totals[81].values[10], exact*(78**1.5+.731*(84**1.5-78**1.5)), rtol=1e-3)
         self.assertTrue((totals[78].values <= totals[81].values).all() and (totals[81].values <= totals[84].values).all())
+
+    def test_the_leads_of_one_machine_share_each_window(self):
+        shared = Path(self.root)/"shared"
+        with patch.dict("os.environ", {ai3h.SHARED_ENV: str(shared)}), patch.object(grib_stage, "RECORDER", None):
+            late, middle, same = (Source("aifs", self.root+f"/{name}") for name in ("late", "middle", "same"))
+            first = late.fetch(START, 27, {"temperature_2m"})["temperature_2m"].values
+            self.assertEqual(self.network.runs, 1)
+            same.fetch(START, 27, {"temperature_2m"})       # from this process's memory
+            ai3h._loaded.pop("result")
+            second = middle.fetch(START, 27, {"temperature_2m"})["temperature_2m"].values   # from the directory
+            self.assertEqual({hour for hour, _ in middle.asked}, {24, 30}, "only the two hours it is drawn from")
+            self.assertEqual(self.network.runs, 1)
+            np.testing.assert_array_equal(first, second)
+            for name in ("late", "middle", "same"):          # each lead still hands its own part over
+                self.assertIsNotNone(ai3h.hand_over(Path(self.root)/name, "aifs", START, 27), name)
+            for cycle in ("2020010100", "2020010106"):
+                (shared/f"aifs_{cycle}_000_v1.npz").write_bytes(b"old")
+            middle.fetch(START, 33, {"temperature_2m"})
+            self.assertEqual([hour for hour, wanted in middle.asked if len(wanted) > 3], [42], "one new source file for the next window")
+            self.assertEqual(sorted({path.name.split("_")[1] for path in shared.glob("*.npz")}), ["2020010106", START])
+
+    def test_a_lead_waits_for_the_process_that_computes_its_window(self):
+        if sys.platform != "linux":
+            self.skipTest("the lock between processes is fcntl's")
+        import fcntl
+        shared = Path(self.root)/"shared"
+        shared.mkdir()
+        provider = Source("aifs", self.root+"/lead")
+        provider.client.deadline = time.monotonic()+.3
+        with patch.dict("os.environ", {ai3h.SHARED_ENV: str(shared)}):
+            with (shared/f"aifs_{START}_024_v{ai3h.VERSION}.lock").open("a+b") as other:
+                fcntl.flock(other, fcntl.LOCK_EX)
+                with self.assertRaises(sources.SourceDeferred):
+                    provider.fetch(START, 27, {"temperature_2m"})
+            self.assertEqual(self.network.runs, 0)
+            provider.client.deadline = None
+            provider.fetch(START, 27, {"temperature_2m"})
+            self.assertEqual(self.network.runs, 1)
 
     def test_halves_add_up_to_the_published_snow_water_and_keep_their_own_depth(self):
         rng = np.random.default_rng(3)

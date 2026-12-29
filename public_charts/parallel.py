@@ -22,7 +22,7 @@ from threading import Event, Thread, RLock
 from urllib.parse import urlsplit
 
 from . import apihub_ecmwf, policy
-from .resources import WorkerMemoryBudget
+from .resources import WorkerMemoryBudget, trim_memory
 from . import input_cache
 
 _EVENTS = _CANCELLED = None
@@ -130,13 +130,7 @@ def release_memory():
     and the memory budget learned those inflated peaks. malloc_trim returns the free pages.
     """
     gc.collect()
-    if not sys.platform.startswith("linux"):
-        return False
-    try:
-        import ctypes
-        return bool(ctypes.CDLL("libc.so.6").malloc_trim(0))
-    except (OSError, AttributeError):
-        return False
+    return trim_memory()
 
 
 def invoke_task(slot, function, *args):
@@ -167,6 +161,9 @@ def initialize_renderer(events=None, cancelled=None, task_flags=None, work=None)
     if work is not None:
         os.environ["PUBLIC_CHARTS_FIELD_CACHE_DIR"] = str(child_path(input_cache.storage_work(work),"raw-cache","partial-fields"))
         # One decoded APIHUB ECMWF cache for every lead on this machine (apihub_ecmwf.SHARED_ENV).
+        # One interpolation of each 6 h window, too.
+        from . import ai3h
+        os.environ[ai3h.SHARED_ENV] = str(child_path(input_cache.storage_work(work),"raw-cache","ai3h"))
         from .apihub_ecmwf import SHARED_ENV
         os.environ[SHARED_ENV] = str(child_path(input_cache.storage_work(work),"raw-cache","apihub-ecmwf"))
     if os.environ.get("MPLCONFIGDIR"):

@@ -10,11 +10,13 @@ same result, so the Asia and Korea maps agree. The chart runs hand the Korea par
 between two hours stays for display only. After the charts' 84 h the guidance runs the network itself, to 240 h
 (policy.ai_3h_long).
 """
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta
 import json
+import os
 from pathlib import Path
 import threading
+import time
 import uuid
 
 import numpy as np
@@ -27,6 +29,7 @@ LAST_HOUR = 84          # the last 3-hourly lead's window ends here
 GUIDANCE_LAST_HOUR = 240    # the same for the weekly guidance
 GIVE_UP_SECONDS = 600       # the guidance's own window fails this long although its source is there: NotStaged
 STEP = 6
+SHARED_ENV = "PUBLIC_CHARTS_AI3H_DIR"     # one directory of results for every lead a machine draws
 GRAVITY = 9.80665        # the charts' geopotential is in m2/s2, the network's height in m
 ROWS, COLUMNS = 304, 672
 LATITUDE = 75.5-np.arange(ROWS)*.25
@@ -145,9 +148,16 @@ def run(values):
 
     With the runtime's own memory pool a process kept 3.3 GB after one run and 8.2 GB after three at once (hosted
     runner, 12-29); the worker budget then found no room for any new lead, and both runners stood idle for 30 min.
-    Without it 0.4 GB stay and one run needs 1.3 GB for 3.5 s; the values are the same."""
+    Without it 0.4 GB stay and one run needs 1.3 GB for 3.5 s; the values are the same.
+    Freed pages go back before and after the run, not only at the end of the task: reading and decoding the
+    source files leaves about 1 GB of them, and a late lead's snow total runs the network for every step."""
+    from .resources import trim_memory
     with _run_lock:
-        return network().run(None, {"x": values})[0]
+        trim_memory()
+        try:
+            return network().run(None, {"x": values})[0]
+        finally:
+            trim_memory()
 
 
 def cut(field):
@@ -254,25 +264,34 @@ class Interpolator:
         return getattr(self.provider, "interpolate_to", LAST_HOUR)
 
     def result(self, cycle, start):
-        """{"share", "correction"} of one 6 h window, computed once per machine and kept beside the source files."""
-        path = Path(self.provider.client.root)/"ai3h"/f"{self.provider.model}_{cycle}_{start:03}_v{VERSION}.npz"
+        """{"share", "correction"} of one 6 h window, computed once per machine.
+
+        The chart workers keep it in one directory for every lead (SHARED_ENV): beside each lead's own source
+        files, every late lead whose snow total goes through the 3-hourly part computed all 14 windows again
+        (12-29 06Z, 5 to 7 minutes each)."""
         from . import grib_stage
+        name = f"{self.provider.model}_{cycle}_{start:03}_v{VERSION}.npz"
+        shared = os.environ.get(SHARED_ENV) if grib_stage.READER is None else None
+        path = Path(shared)/name if shared else Path(self.provider.client.root)/"ai3h"/name
         if grib_stage.READER is not None and start < LAST_HOUR:
             return self._staged(cycle, start)
         cached = _loaded.get("result")
         if cached is not None and cached[0] == str(path):
+            if grib_stage.READER is None and grib_stage.RECORDER is None:
+                self._stage(cycle, start, cached[1])
             return cached[1]
-        with _lock_for(path):
+        with _lock_for(path), _machine_lock(path, self.provider.client) if shared else nullcontext():
             values = self._read(path)
             if values is None:
                 values = self._compute(cycle, start) if grib_stage.READER is None else self._own(cycle, start)
-                path.parent.mkdir(parents=True, exist_ok=True)
-                temporary = path.with_name(path.name+f".{uuid.uuid4().hex}.tmp")
-                with temporary.open("wb") as stream:
-                    npz.save(stream, **values)
-                temporary.replace(path)
-                if grib_stage.READER is None:
-                    self._stage(cycle, start, values)
+                _keep(path, values)
+                if shared:
+                    _drop_old(path.parent, self.provider.model)
+                fresh = True
+            else:
+                fresh = False
+            if grib_stage.READER is None and (fresh or grib_stage.RECORDER is None):
+                self._stage(cycle, start, values)
         _loaded["result"] = (str(path), values)
         return values
 
@@ -291,6 +310,8 @@ class Interpolator:
             grib_stage.RECORDER.keep(self.provider.model, cycle, hour, entries)
             return
         path = Path(self.provider.client.root)/hand_over_name(self.provider.model, cycle, hour)
+        if path.exists():
+            return
         path.parent.mkdir(parents=True, exist_ok=True)
         temporary = path.with_name(path.name+f".{uuid.uuid4().hex}.tmp")
         temporary.write_bytes(grib_stage.encode(entries))
@@ -342,6 +363,15 @@ class Interpolator:
         def read():
             found = self.native(cycle, hour, {chart_name(name) for name in names})
             return {name: cut(found[chart_name(name)])/(GRAVITY if name.startswith("gh") else 1) for name in names}
+        shared = os.environ.get(SHARED_ENV) if grib_stage.READER is None else None
+        if shared:      # a file serves four windows; one lead after another would read it again for each
+            path = Path(shared)/f"{self.provider.model}_{cycle}_{hour:03}_inputs_v{VERSION}.npz"
+            with _lock_for(path), _machine_lock(path, self.provider.client):
+                fields = self._read(path, names)
+                if fields is None:
+                    fields = read()
+                    _keep(path, fields)
+            return fields
         if grib_stage.READER is None:
             return read()
         with _lock_for(f"{id(self)} {cycle} {hour}"):
@@ -355,10 +385,10 @@ class Interpolator:
             return fields
 
     @staticmethod
-    def _read(path):
+    def _read(path, keys=("share", "correction")):
         try:
             with np.load(path, allow_pickle=False) as data:
-                return {key: data[key] for key in ("share", "correction")}
+                return {key: data[key] for key in keys}
         except (OSError, ValueError, KeyError):
             return None
 
@@ -450,6 +480,48 @@ class Interpolator:
 
 
 _path_locks = {}
+
+
+@contextmanager
+def _machine_lock(path, client):
+    """One process of this machine computes ``path``; the others wait for it, within their lead's time."""
+    try:
+        import fcntl
+    except ImportError:      # Windows: threads only
+        yield
+        return
+    from . import sources
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.with_suffix(".lock").open("a+b") as handle:
+        while True:
+            sources.check_cancelled()
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                deadline = getattr(client, "deadline", None)
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise SourceDeferred() from None
+                time.sleep(.1)
+        yield                # closing the file releases it, also when the process dies
+
+
+def _keep(path, arrays):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(path.name+f".{uuid.uuid4().hex}.tmp")
+    with temporary.open("wb") as stream:
+        npz.save(stream, **arrays)
+    temporary.replace(path)
+
+
+def _drop_old(directory, model, keep=2):
+    """Only the newest cycles stay: a machine that lives longer than one run would fill its disk."""
+    files = {}
+    for path in directory.glob(f"{model}_*.npz"):
+        files.setdefault(path.name.split("_")[1], []).append(path)
+    for cycle in sorted(files)[:-keep]:
+        for path in files[cycle]:
+            path.unlink(missing_ok=True)
 
 
 def _lock_for(path):
