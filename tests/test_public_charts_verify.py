@@ -486,7 +486,7 @@ class ArchiveTest(unittest.TestCase):
             storage, leads, cycles = collector.LocalStorage(root), [0, 6, 12], {}
             for model in ("kim", "gfs"):
                 cycles[model] = {"cycles": {}}
-                for cycle in ("2026122912", "2026123000"):
+                for cycle in ("2026122900", "2026122912"):
                     own = pack(model, cycle, leads, -10.0, 86.0)
                     own["stations"]["47108"]["td2m"] = [-10.0, None, -20.0]
                     key = f"meteogram/station/{model}/{cycle}.aaaaaaaaaaaa.json"
@@ -494,20 +494,20 @@ class ArchiveTest(unittest.TestCase):
                     cycles[model]["cycles"][cycle] = {"stations": key}
             collector.put_json(storage, collector.INDEX_KEY, {"models": cycles}, "x")
             verifier = job.Verifier(storage, now=datetime(2026, 12, 31, tzinfo=UTC), emit=lambda event: None)
-            found = {**verifier.station_packs("20261229"), **verifier.station_packs("20261230")}
+            found = {**verifier.station_packs("20261229")}
             dew = lambda model, cycle: found[model, cycle]["stations"]["47108"]["td2m"]
-            corrected = dew("kim", "2026122912")
+            corrected = dew("kim", "2026122900")
             # Saturated over ice at -10 degC: 90.7 % over water (WMO), a dewpoint of -11.25 degC.
             self.assertAlmostEqual(corrected[0], -11.25, delta=.05)
             self.assertIsNone(corrected[1])
             self.assertLess(corrected[2], -21)
-            for other in (("kim", "2026123000"), ("gfs", "2026122912"), ("gfs", "2026123000")):
+            for other in (("kim", "2026122912"), ("gfs", "2026122900"), ("gfs", "2026122912")):
                 self.assertEqual(dew(*other), [-10.0, None, -20.0])
 
     def test_kim_grids_from_the_cutover_on_hold_dew_points_over_water(self):
         fields = {"t2m": np.array([[-10.0, 5.0]]), "td2m": np.array([[-10.0, -3.0]])}
-        self.assertIs(kim.over_water("2026122912", fields), fields)
-        found = kim.over_water("2026123000", fields)["td2m"]
+        self.assertIs(kim.over_water("2026122900", fields), fields)
+        found = kim.over_water("2026122912", fields)["td2m"]
         self.assertAlmostEqual(found[0, 0], -11.25, delta=.05)
         self.assertAlmostEqual(found[0, 1], -3.0, 3)   # above 0 degC KIM's humidity is over water
 

@@ -221,7 +221,7 @@ def aigfs_learned(cycle):
 
 # KIM's td2m is made of a relative humidity over ice as if it were over water: below 0 degC 0.3 to 3 degC above the dewpoint
 # of its own q2m (12-29, user). From this cycle the station forecasts hold it over water; the verification corrects those before.
-KIM_DEWPOINT_CUTOVER = "2026123000"
+KIM_DEWPOINT_CUTOVER = "2026122912"
 
 
 def kim_dewpoint_as_given(cycle):
