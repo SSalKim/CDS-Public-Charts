@@ -796,7 +796,7 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
            precipitation_field="total_precipitation_3h", source_note=None,
            pressure_only=False, upper_level_override=None, physical_barb_spacing=False,
            profile=None, model_id=None, field_masks=None,contour_filter=None,diagnostic_snowfall=False,
-           diagnostic_label=None,return_frame=False,panel=False):
+           diagnostic_label=None,interpolated_label=None,return_frame=False,panel=False):
     started = time.perf_counter()
     xx, yy = np.meshgrid(arrays["longitude"], arrays["latitude"])
     plate = ccrs.PlateCarree()
@@ -1997,6 +1997,12 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
                 if diagnostic_label and product in snow_products:
                     kma_text(figure,canvas,diagnostic_label,note,KMA_SERIF,weight="bold",center=note["x"],
                              baseline=top_row+note["line"],color="navy",gid="diagnostic-snow-note")
+            if interpolated_label:
+                # Always the third row, under the threshold note and "Diagnostic" (user, 12-28).
+                note=type_style["note"]
+                kma_text(figure,canvas,interpolated_label,note,KMA_SERIF,weight="bold",center=note["x"],
+                         baseline=type_style["footer"]["baselines"][0]-note.get("up",0)+2*note["line"],color="navy",
+                         gid="interpolated-note")
         else:
             title_y = pos.y1 + .005
             typography = heading_style(domain, cycle, profile)

@@ -184,6 +184,11 @@ class Recorder:
         with self.lock:
             self.pending.setdefault((model, cycle, int(hour)), {})[entry_id(path, byte_range, key)] = field
 
+    def keep(self, model, cycle, hour, fields):
+        """Stage fields made here ({entry id: Decoded}, already cut), not a message of the source: ai3h."""
+        with self.lock:
+            self.pending.setdefault((model, cycle, int(hour)), {}).update(fields)
+
     def flush(self):
         """Hand everything recorded so far to the upload thread (returns at once)."""
         with self.lock:

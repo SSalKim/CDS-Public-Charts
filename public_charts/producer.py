@@ -349,7 +349,7 @@ def prepare_diagnostic(model,cycle,hour,root,base,checkpoint_root,progress,*,cum
         # The winter set's MSLP, rain and 925/850 hPa fields come from the asia file too (korea_fields).
         base=korea_fields(model,cycle,hour,root,base,include_precipitation=True,upper_level=upper_level(cycle),
                           deadline=started+INPUT_WORK_BUDGET_SECONDS)
-    selected=(winter_fields(extra,base,hour,accumulation_hours(model,hour) or 0,cumulative=cumulative)[0]
+    selected=(winter_fields(extra,base,hour,accumulation_hours(model,hour,cycle) or 0,cumulative=cumulative)[0]
               if policy.winter(model,cycle) else crop(base,"hkor"))
     if policy.winter(model,cycle) and policy.gfs_own_grids(model,cycle):
         selected={**selected,"coarse":crop(gfs_winter_coarse(extra,base,hour),"hkor")}
@@ -469,7 +469,7 @@ def produce_charts(model, cycle, hour, root, existing, publish, *, force=False, 
         stage_only(root)
         if korea_grid(model, cycle, root) is None:
             raise NotReady("ECMWF Korea charts need the APIHUB cycle")
-    interval = accumulation_hours(model, hour) or 0
+    interval = accumulation_hours(model, hour, cycle) or 0
     timings = {"plot_seconds": 0., "encode_seconds": 0.}
     drawn_title = None   # of the last map, which emit stores next
 
@@ -513,6 +513,7 @@ def produce_charts(model, cycle, hour, root, existing, publish, *, force=False, 
                       physical_barb_spacing=True, profile=PUBLIC_PROFILE, model_id=model,
                       contour_filter=closed_contour_predicate(arrays, cycle), diagnostic_snowfall=diagnostic_snow,
                       diagnostic_label="Diagnostic" if diagnostic_snow else None,
+                      interpolated_label=policy.interpolated_label(model, cycle, hour, product),
                       return_frame=True, panel=panel)
         collect_garbage()
         timings["plot_seconds"] += time.monotonic() - started

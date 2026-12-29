@@ -69,6 +69,9 @@ def _announced(target):
 def probe_sources(target):
     model,cycle,hour = identity(target)
     policy.expected_keys(model,cycle,hour)
+    if policy.ai_3h(model,cycle):
+        from . import ai3h
+        hour=ai3h.needs(hour)   # the interpolation also reads the published hour after the lead's 6 h step
     if model == policy.ECMWF_FINE:
         path=f"{cycle[:8]}/{cycle[8:]}z/ifs/0p1/oper/{cycle}0000-{hour}h-oper-fc-pl.index"
         return [(f"{base}/{path}","ecmwf") for base in ECMWF_BASES]

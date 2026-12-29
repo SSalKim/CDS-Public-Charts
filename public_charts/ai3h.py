@@ -1,0 +1,356 @@
+"""3-hourly AIFS and AIGFS charts from their 6-hourly output (policy.ai_3h).
+
+One network reads the two forecast hours around a middle hour, the hour before and the hour after them, and the
+three 6 h rains, and gives for the whole chart area at once
+* the share of the 6 h rain that falls in its first half: both halves always add up to the published amount, and
+* a correction of the straight line between the two hours for the 36 fields the charts are drawn from.
+It learned from models that publish 3-hourly output (IFS, GFS, IFS ensemble members). Every chart of a lead reads the
+same result, so the Asia and Korea maps agree. The chart runs hand the Korea part of it to the weekly guidance
+(grib_stage), which shows the same values and takes its daily extremes from them too (user, 12-29); a straight line
+between two hours stays for display only.
+"""
+from datetime import datetime, timedelta
+import json
+from pathlib import Path
+import threading
+import uuid
+
+import numpy as np
+
+from . import npz
+from .sources import NotReady
+
+MODELS = ("aifs", "aigfs")
+LAST_HOUR = 84          # the last 3-hourly lead's window ends here
+STEP = 6
+GRAVITY = 9.80665        # the charts' geopotential is in m2/s2, the network's height in m
+ROWS, COLUMNS = 304, 672
+LATITUDE = 75.5-np.arange(ROWS)*.25
+LONGITUDE = 36+np.arange(COLUMNS)*.25
+STORED = 32767/3000      # the training files hold no value further from the mean (in spreads)
+TAPER = 12              # cells over which the correction fades to the straight line at the edge of the area
+NETWORK = Path(__file__).with_name("ai3h.onnx")
+CONSTANTS = Path(__file__).with_name("ai3h.npz")
+LABEL = "3h interpolated"
+VERSION = 1
+ACCUMULATED = frozenset({"precipitation", "snowfall_water_equivalent"})
+CATEGORICAL = frozenset({"precipitation_type"})
+_PLAIN = {"msl": "pressure_msl", "2t": "temperature_2m", "2d": "dewpoint_2m", "10u": "wind_u_10m", "10v": "wind_v_10m"}
+_FAMILY = {"gh": "geopotential", "t": "temperature", "u": "wind_u", "v": "wind_v", "q": "specific_humidity",
+           "w": "vertical_velocity"}
+_lock = threading.Lock()
+_loaded = {}
+
+
+class NotStaged(NotReady):
+    """The source files are there, but the chart runs have not handed over their interpolation."""
+
+
+def interpolated(hour):
+    return 0 < hour < LAST_HOUR and hour % STEP == STEP//2
+
+
+def window(hour):
+    """(first hour, last hour) of the published 6 h step that holds an hour after 0."""
+    start = (hour-1)//STEP*STEP
+    return start, start+STEP
+
+
+def needs(hour):
+    """The published hour whose arrival completes the inputs of a lead."""
+    return window(hour)[1]+STEP if 0 < hour <= LAST_HOUR else hour
+
+
+def stage_id(name):
+    return f"ai3h/v{VERSION}/{name}"
+
+
+class Staged:
+    """The corrections by field number, as the array of a computed result, but unpacked one at a time."""
+
+    def __init__(self, area, names):
+        self.area, self.names = area, names
+
+    def __getitem__(self, index):
+        return self.area(str(self.names[index]))
+
+
+def chart_name(short):
+    if short in _PLAIN:
+        return _PLAIN[short]
+    family = short.rstrip("0123456789")
+    return f"{_FAMILY[family]}_{short[len(family):]}"
+
+
+def constants():
+    if "constants" not in _loaded:
+        with np.load(CONSTANTS, allow_pickle=False) as data:
+            values = {key: data[key] for key in data.files}
+        values["names"] = [str(name) for name in values["names"]]
+        values["index"] = {name: i for i, name in enumerate(values["names"])}
+        _loaded["constants"] = values
+    return _loaded["constants"]
+
+
+def network():
+    with _lock:
+        if "network" not in _loaded:
+            import onnxruntime
+            options = onnxruntime.SessionOptions()
+            options.log_severity_level = 3
+            _loaded["network"] = onnxruntime.InferenceSession(str(NETWORK), options, providers=["CPUExecutionProvider"])
+        return _loaded["network"]
+
+
+def cut(field):
+    """The network's area of one decoded field (its grid must hold every 0.25 deg point of the area)."""
+    rows = {round(float(value), 3): i for i, value in enumerate(field.latitude)}
+    columns = {round(float(value) % 360, 3): i for i, value in enumerate(field.longitude)}
+    try:
+        row = [rows[round(float(value), 3)] for value in LATITUDE]
+        column = [columns[round(float(value) % 360, 3)] for value in LONGITUDE]
+    except KeyError as error:
+        raise ValueError(f"The interpolation area leaves the source grid at {error}") from None
+    return np.asarray(field.values)[np.ix_(row, column)].astype(np.float32)
+
+
+def shifted(field, u, v, hours):
+    """Rain carried along the 700 hPa wind for some hours."""
+    from scipy.ndimage import map_coordinates
+    rows, columns = np.mgrid[0:ROWS, 0:COLUMNS]
+    east = u*3.6*hours/111/np.cos(np.radians(LATITUDE))[:, None]/.25
+    south = -v*3.6*hours/111/.25
+    return map_coordinates(field, [rows+south, columns+east], order=1, mode="nearest")
+
+
+def relative_humidity_700(temperature, humidity):
+    q = np.maximum(humidity, 0)
+    saturation = 6.112*np.exp(17.67*(temperature-273.15)/(temperature-29.65))
+    return np.clip(q*700/(.622+.378*q)/saturation*100, 0, 110)
+
+
+def network_input(cycle, start, fields, rains, *, dewpoint=True):
+    """(1, channel, row, column). ``fields``: {hour: {short name: area array}} for start-6, start, +6, +12 (the first
+    only from start 6 on); ``rains``: 6 h mm ending at start, start+6 and start+12. The order is that of training."""
+    known = constants()
+    names, mean, spread, scale = known["names"], known["mean"], known["spread"], known["scale"]
+    has = start > 0
+    def scaled(hour):
+        return np.stack([fields[hour][name] if name in fields[hour] else np.full((ROWS, COLUMNS), mean[i], np.float32)
+                         for i, name in enumerate(names)])-mean[:, None, None]
+    ends = {hour: np.clip(scaled(hour)/spread[:, None, None], -STORED, STORED) for hour in ((start-6,) if has else ())+(start, start+6, start+12)}
+    ratio = (spread/scale)[:, None, None]
+    a, b = ends[start], ends[start+6]
+    curve = (a+b-ends[start-6]-ends[start+12])/16*ratio if has else np.zeros_like(a)
+    state = np.stack([a, (b-a)*np.minimum(ratio/4, 8), curve]).clip(-12, 12)
+    if not dewpoint:
+        state[:, known["index"]["2d"]] = 0
+    before, middle, after = (np.maximum(value, 0) for value in rains)
+    def log(value):
+        return np.log1p(value*2)/2
+    first, last = fields[start], fields[start+6]
+    u, v = (first["u700"]+last["u700"])/2, (first["v700"]+last["v700"])/2
+    channels = [log(before), log(middle), log(after), middle/10]
+    channels += [log(shifted(middle, u, v, hours)) for hours in (-3, 3)]
+    channels += [log(shifted(before, u, v, -3)), log(shifted(after, u, v, 3))]
+    first, last = ({**values, "r700": relative_humidity_700(values["t700"], values["q700"])} for values in (first, last))
+    for name, centre, width in zip(known["rain_names"], known["rain_mean"], known["rain_spread"]):
+        x, y = first[str(name)], last[str(name)]
+        channels += [(x-centre)/width, (y-x)/width*3]
+    earlier = fields[start-6] if has else first
+    channels += [(first["msl"]-earlier["msl"])/400, (fields[start+12]["msl"]-last["msl"])/400,
+                 (first["2t"]-earlier["2t"])/5, (fields[start+12]["2t"]-last["2t"])/5]
+    moment = datetime.strptime(cycle, "%Y%m%d%H")+timedelta(hours=start+3)
+    solar = np.broadcast_to((moment.hour+LONGITUDE/15)*np.pi/12, (ROWS, COLUMNS))
+    season = moment.timetuple().tm_yday/365.25*2*np.pi
+    one = np.ones((ROWS, COLUMNS), np.float32)
+    channels += [known["land"], known["height"], np.broadcast_to((LATITUDE[:, None]-40)/20, (ROWS, COLUMNS)),
+                 np.sin(solar), np.cos(solar), one*np.sin(season), one*np.cos(season), one*has]
+    flags = np.stack([one*has, one*(not dewpoint), one*float(known["family"])])
+    return np.concatenate([state.reshape(-1, ROWS, COLUMNS), np.stack(channels), flags]).astype(np.float32)[None]
+
+
+def edge():
+    rows = np.minimum(np.arange(ROWS), np.arange(ROWS)[::-1])[:, None]
+    columns = np.minimum(np.arange(COLUMNS), np.arange(COLUMNS)[::-1])[None]
+    return np.minimum(1, np.minimum(rows, columns)/TAPER).astype(np.float32)
+
+
+def six_hour_rain(native, cycle, end, key="precipitation"):
+    """The published amount of the 6 h ending at ``end``, whatever window the source accumulates over."""
+    from .sources import rainfall_interval
+    current = native(cycle, end, {key})[key]
+    start = end-STEP
+    previous = None if int(current.metadata["startStep"]) == start else native(cycle, start, {key})[key]
+    amount = np.asarray(rainfall_interval(current, previous, end, STEP), dtype=np.float64)
+    error = sum(float(field.metadata.get("packing_error", 0)) for field in (current, previous) if field is not None)
+    return amount, type(current)(current.values, current.latitude, current.longitude,
+                                 {**current.metadata, "startStep": start, "packing_error": error})
+
+
+class Interpolator:
+    """Answers one Provider's requests after 0 h: its own fields, the hours between them and the rain split.
+
+    Every accumulated amount is given for its own window (3 h to LAST_HOUR, 6 h after), so callers never
+    subtract a published run total from an interpolated one."""
+
+    def __init__(self, provider):
+        self.provider = provider
+        self.native = provider.published
+
+    def result(self, cycle, start):
+        """{"share", "correction"} of one 6 h window, computed once per machine and kept beside the source files."""
+        path = Path(self.provider.client.root)/"ai3h"/f"{self.provider.model}_{cycle}_{start:03}_v{VERSION}.npz"
+        from . import grib_stage
+        if grib_stage.READER is not None:
+            return self._staged(cycle, start)
+        cached = _loaded.get("result")
+        if cached is not None and cached[0] == str(path):
+            return cached[1]
+        with _lock_for(path):
+            values = self._read(path)
+            if values is None:
+                values = self._compute(cycle, start)
+                path.parent.mkdir(parents=True, exist_ok=True)
+                temporary = path.with_name(path.name+f".{uuid.uuid4().hex}.tmp")
+                with temporary.open("wb") as stream:
+                    npz.save(stream, **values)
+                temporary.replace(path)
+                self._stage(cycle, start, values)
+        _loaded["result"] = (str(path), values)
+        return values
+
+    def _stage(self, cycle, start, values):
+        """Hand the Korea part to the weekly guidance, under the hour between the two published ones."""
+        from . import grib_stage
+        from .sources import Decoded
+        if grib_stage.RECORDER is None:
+            return
+        fields = {"share": values["share"]}
+        fields.update({name: values["correction"][i] for i, name in enumerate(constants()["names"])
+                       if grib_stage.wanted(chart_name(name))})
+        grib_stage.RECORDER.keep(self.provider.model, cycle, start+STEP//2,
+                                 {stage_id(name): grib_stage.crop(Decoded(area, LATITUDE, LONGITUDE, {}))
+                                  for name, area in fields.items()})
+
+    def _staged(self, cycle, start):
+        """What ``_stage`` handed over, on the network's area; not a number wherever nothing was."""
+        from . import grib_stage
+        hour = start+STEP//2
+        entries = grib_stage.READER.load(self.provider.model, cycle, hour) or {}
+        if stage_id("share") not in entries:
+            self.native(cycle, needs(hour), {"pressure_msl"})   # NotReady while the source itself is late
+            raise NotStaged(f"waiting for the charts' interpolation of +{hour}h")
+        def area(name):
+            full = np.full((ROWS, COLUMNS), np.nan, np.float32)
+            field = entries.get(stage_id(name))
+            if field is not None:
+                rows = np.rint((LATITUDE[0]-np.asarray(field.latitude))/.25).astype(int)
+                columns = np.rint((np.asarray(field.longitude)-LONGITUDE[0])/.25).astype(int)
+                full[np.ix_(rows, columns)] = field.values
+            return full
+        return {"share": area("share"), "correction": Staged(area, constants()["names"])}
+
+    @staticmethod
+    def _read(path):
+        try:
+            with np.load(path, allow_pickle=False) as data:
+                return {key: data[key] for key in ("share", "correction")}
+        except (OSError, ValueError, KeyError):
+            return None
+
+    def _compute(self, cycle, start):
+        known = constants()
+        names = [name for name in known["names"] if not (name == "2d" and self.provider.model == "aigfs")]
+        hours = ([start-6] if start else [])+[start, start+6, start+12]
+        fields = {}
+        for hour in hours:
+            found = self.native(cycle, hour, {chart_name(name) for name in names})
+            fields[hour] = {name: cut(found[chart_name(name)])/(GRAVITY if name.startswith("gh") else 1)
+                            for name in names}
+        rains = []
+        for end in (start, start+6, start+12):
+            if end == 0:
+                rains.append(np.zeros((ROWS, COLUMNS), np.float32))
+                continue
+            amount, reference = six_hour_rain(self.native, cycle, end)
+            rains.append(cut(type(reference)(amount, reference.latitude, reference.longitude, reference.metadata)))
+        output = network().run(None, {"x": network_input(cycle, start, fields, rains, dewpoint="2d" in names)})[0][0]
+        if not np.isfinite(output).all():
+            raise ValueError("The 3-hourly interpolation gave a value that is not finite")
+        correction = output[1:]*known["scale"][:, None, None]*edge()
+        return {"share": (1/(1+np.exp(-output[0].astype(np.float64)))).astype(np.float32),
+                "correction": correction.astype(np.float32)}
+
+    def fetch(self, cycle, hour, wanted):
+        if hour % STEP and not interpolated(hour):
+            raise ValueError(f"No field of +{hour} h is published or interpolated")
+        start, end = window(hour)
+        result, known, answer = {}, constants(), {}
+        accumulated, instant = set(wanted) & ACCUMULATED, set(wanted)-ACCUMULATED
+        if instant and not interpolated(hour):
+            result.update(self.native(cycle, hour, instant))
+        elif instant:
+            answer = self.result(cycle, start)
+            first, last = self.native(cycle, start, instant), self.native(cycle, end, instant)
+            for key in instant:
+                result[key] = self._middle(key, hour, first[key], last[key], answer["correction"], known)
+        for key in accumulated:
+            amount, reference = six_hour_rain(self.native, cycle, end, key)
+            if hour > LAST_HOUR:   # its own 6 h amount: nothing after 84 h is subtracted from an interpolated one
+                result[key] = type(reference)(amount, reference.latitude, reference.longitude, reference.metadata)
+                continue
+            answer = answer or self.result(cycle, start)
+            share = self._place(answer["share"], reference, .5)
+            values = amount*(share if hour == start+STEP//2 else 1-share)
+            if not np.isfinite(values).all():
+                raise ValueError(f"The rain split at +{hour} h does not cover the area")
+            result[key] = type(reference)(values, reference.latitude, reference.longitude,
+                                          {**reference.metadata, "startStep": hour-STEP//2, "endStep": hour,
+                                           "interpolated": LABEL})
+        return result
+
+    def _middle(self, key, hour, first, last, correction, known):
+        metadata = {**last.metadata, "startStep": hour, "endStep": hour, "interpolated": LABEL}
+        if key in CATEGORICAL:
+            return type(last)(last.values, last.latitude, last.longitude, metadata)
+        if not (np.array_equal(first.latitude, last.latitude) and np.array_equal(first.longitude, last.longitude)):
+            raise ValueError(f"The two hours around +{hour} h have different grids for {key}")
+        values = (first.values.astype(np.float64)+last.values)/2
+        chart_names = {chart_name(name): i for i, name in enumerate(known["names"])}
+        source = "pressure_msl" if key == "surface_pressure" else key
+        if source not in chart_names:
+            raise ValueError(f"No 3-hourly interpolation of {key}")
+        index = chart_names[source]
+        change = self._place(correction[index], last, 0.)
+        if key.startswith("geopotential"):
+            change = change*GRAVITY
+        if key == "surface_pressure":
+            change = change*np.clip(values/101300, .4, 1)
+        values = values+change
+        if not np.isfinite(values).all():
+            raise ValueError(f"The interpolation of {key} at +{hour} h does not cover the area")
+        if key.startswith("specific_humidity"):
+            values = np.maximum(values, 0)
+        return type(last)(values.astype(np.float32), last.latitude, last.longitude, metadata)
+
+    @staticmethod
+    def _place(area, like, outside):
+        """An area array on the grid of ``like``, ``outside`` where the network has no answer."""
+        full = np.full(like.values.shape, outside, np.float64)
+        rows = {round(float(value), 3): i for i, value in enumerate(LATITUDE)}
+        columns = {round(float(value), 3): i for i, value in enumerate(LONGITUDE)}
+        row = [(i, rows[round(float(value), 3)]) for i, value in enumerate(like.latitude) if round(float(value), 3) in rows]
+        column = [(i, columns[round(float(value) % 360, 3)]) for i, value in enumerate(like.longitude)
+                  if round(float(value) % 360, 3) in columns]
+        if row and column:
+            full[np.ix_([i for i, _ in row], [i for i, _ in column])] = area[np.ix_([i for _, i in row], [i for _, i in column])]
+        return full
+
+
+_path_locks = {}
+
+
+def _lock_for(path):
+    with _lock:
+        return _path_locks.setdefault(str(path), threading.Lock())
