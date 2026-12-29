@@ -10,6 +10,9 @@ ECMWF terrain. Snow is the KMA rule applied to the *mean* rain, temperature and 
 weathernext_daily.py draws the current runs into the private bucket. ``main`` here draws samples of an old run as
 a public run artifact, so it takes only leads that are more than an hour past (Google's terms: CC BY 4.0 from
 then on).
+
+From policy.WEATHERNEXT_SNOW_CUTOVER (12-29, user) the snowfall is the mean rain times the share of snow that
+aigfs_snow.py reads from the mean profile, with KMA's green hatch where it is nearly pure. The rule still gates the depth.
 """
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
@@ -30,6 +33,9 @@ SURFACE = {"mean_sea_level_pressure_mean": "pressure_msl", "temperature_2m_mean"
            "dewpoint_temperature_2m_mean": "dewpoint_2m", "u_component_of_wind_10m_mean": "wind_u_10m",
            "v_component_of_wind_10m_mean": "wind_v_10m"}
 RAIN = "total_precipitation_1hr_mean"
+# Share of the mean profile that counts as nearly pure. The members disagree about the phase, which the mean hides: .92, as
+# for AIGFS, marks too much (AIFS-ENS means against the members' own snowfall, 12-29).
+PURE_SHARE = .97
 GRAVITY, DRY_GAS, LAPSE = 9.80665, 287.05, 0.0065
 KOREA = (29, 45, 115, 138)      # producer.crop
 MAPS = (("50m", "physical", "land"), ("10m", "physical", "coastline"), ("50m", "cultural", "admin_0_boundary_lines_land"),
@@ -149,6 +155,36 @@ def snow(rain, fields, cycle):
     return np.where(possible, rain, 0).astype(np.float32), depth
 
 
+def temperature_1000(fields):
+    """K: no 1000 hPa temperature is averaged. The thickness to 925 hPa gives the layer's mean, 925 hPa the other half."""
+    layer = (fields["geopotential_925"] - fields["geopotential_1000"]) / (DRY_GAS * np.log(1000 / 925))
+    moisture = 1 + .608 * (fields["specific_humidity_1000"] + fields["specific_humidity_925"]) / 2
+    return 2 * layer / moisture - fields["temperature_925"]
+
+
+def snow_profile(fields):
+    """What the learned share of snow reads at one end of a window (aigfs_snow.profile)."""
+    from . import aigfs_snow
+    from .diagnostics import wet_bulb_psychrometric
+    from .extended_sources import aigfs_level_wet_bulb
+    kelvin = {1000: temperature_1000(fields), 925: fields["temperature_925"], 850: fields["temperature_850"]}
+    wet = {level: aigfs_level_wet_bulb(level, value, fields[f"specific_humidity_{level}"]) for level, value in kelvin.items()}
+    return aigfs_snow.profile(fields["temperature_2m"] - 273.15,
+                              wet_bulb_psychrometric(fields["temperature_2m"], fields["dewpoint_2m"], fields["surface_pressure"]),
+                              fields["surface_pressure"], {level: value - 273.15 for level, value in kelvin.items()}, wet)
+
+
+def snowfall(rain, hours, start, end):
+    """(water equivalent mm, share for the green hatch) of a window from the profiles at its ends. The first window has
+    no start: this model publishes nothing at 0 h. The network learned 6 h amounts: a longer window is read at its rate."""
+    from . import aigfs_snow
+    from .diagnostics import PURE_SNOW_SHARE, pure_snow_share
+    share = aigfs_snow.snow_share(rain * (6 / hours), end if start is None else start, end)
+    snow = rain * share
+    return snow.astype(np.float32), pure_snow_share(
+        rain * np.minimum(share * (PURE_SNOW_SHARE / PURE_SHARE), 1), rain)
+
+
 def current_style(cycle):
     """Old cycles keep their old look; a sample of an old cycle should show today's. This process only."""
     from . import chart_style, plotter
@@ -195,6 +231,8 @@ def draw_lead(cycle, lead, asia, korea, totals, folder, note=ATTRIBUTION):
     winter = {**korea, "wet_bulb_2m": wet_bulb_psychrometric(korea["temperature_2m"], korea["dewpoint_2m"], korea["surface_pressure"]),
               "snowfall_water_equivalent": totals["snow"], "snowfall_depth_diagnostic": totals["depth"],
               "total_snowfall_water_equivalent": totals["total_snow"], "total_snowfall_depth_diagnostic": totals["total_depth"]}
+    if "pure" in totals:
+        winter["pure_snow_share"] = totals["pure"]
     for name in ("acptot", "acrain"):
         panels = [draw(winter, name + part, "hkor", accumulation=totals["total_rain"] if name == "acrain" else None, panel=True)
                   for part in ("", "_snow", "_snowdepth")]
@@ -225,7 +263,7 @@ def lead_fields(storage, store, terrain_field, cycle, leads, emit, *, keep=None)
     j = np.flatnonzero((surface.latitude >= south - 1e-6) & (surface.latitude <= north + 1e-6))
     i = np.flatnonzero((surface.longitude >= west - 1e-6) & (surface.longitude <= east + 1e-6))
     korea_axes = (surface.latitude[j], surface.longitude[i], *terrain[1:], surface.latitude, surface.longitude)
-    totals = {}
+    totals, before = {}, None
     for lead in drawn:
         between = ai3h.interpolated(lead)
         upper = middle.upper(lead) if between else middle.pack(lead) if middle and lead <= ai3h.LAST_HOUR else averages(lead)
@@ -233,10 +271,15 @@ def lead_fields(storage, store, terrain_field, cycle, leads, emit, *, keep=None)
             keep(lead, upper)
         korea = Lead(upper, fields[lead], rain[lead], terrain[0], korea_axes).fields
         water, depth = snow(korea["precipitation"], korea, cycle)
+        pure = {}
+        if policy.weathernext_snow(cycle):
+            profile = snow_profile(korea)
+            water, share = snowfall(korea["precipitation"], window(cycle, lead), before, profile)
+            before, pure = profile, {"pure": share}
         zero = np.zeros_like(water)
         totals = {"snow": water, "depth": depth, "total_snow": totals.get("total_snow", zero) + water,
                   "total_depth": totals.get("total_depth", zero) + depth,
-                  "total_rain": totals.get("total_rain", zero) + korea["precipitation"]}
+                  "total_rain": totals.get("total_rain", zero) + korea["precipitation"], **pure}
         if lead in leads:
             asia = Lead(upper, fields[lead], rain[lead], terrain[0],
                         (upper["latitude"], upper["longitude"], *terrain[1:], surface.latitude, surface.longitude)).fields

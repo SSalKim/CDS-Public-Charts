@@ -219,6 +219,14 @@ def aigfs_learned(cycle):
     return cycle>=AIGFS_LEARNED_CUTOVER
 
 
+# WeatherNext 3 publishes no snowfall either: from this cycle its charts use the same share of snow (12-29, user).
+WEATHERNEXT_SNOW_CUTOVER = "2026122912"
+
+
+def weathernext_snow(cycle):
+    return cycle>=WEATHERNEXT_SNOW_CUTOVER
+
+
 def render_version(cycle,model=None,product=None,domain=None):
     base=_layout_render_version(cycle,model,product,domain)
     return (base+(PALETTE_RENDER_STEP if palette_enabled(cycle) else 0)
