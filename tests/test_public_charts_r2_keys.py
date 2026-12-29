@@ -317,6 +317,7 @@ class RegistryTests(unittest.TestCase):
         "verify/obs/sonde/20261221.json.gz": r2_keys.VERIFY_OBS("sonde", "20261221"),
         "verify/obs/tastat/20261221.json.gz": r2_keys.VERIFY_OBS("tastat", "20261221"),
         "verify/forecast/20261221.json.gz": r2_keys.VERIFY_FORECAST("20261221"),
+        "verify/dewpoint/aigfs/2026122100.json.gz": r2_keys.VERIFY_DEWPOINT("aigfs", "2026122100"),
         "verify/daily/20261221.json.gz": r2_keys.VERIFY_DAILY("20261221"),
         "verify/upper/icon/2026122100.0123456789ab.bin.gz": r2_keys.VERIFY_UPPER("icon", "2026122100", "0123456789ab"),
         "stage/ecmwf/2026122100/mg-006.npz": r2_keys.STAGE_ECMWF_LEAD("2026122100", "mg", 6),

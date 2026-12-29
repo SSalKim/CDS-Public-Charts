@@ -12,6 +12,7 @@ import time
 import numpy as np
 
 from .. import sources as base
+from ..aigfs_humidity import vapour_pressure
 from ..meteogram.grid import EARTH_RADIUS_KM
 
 BASE = "https://openmeteo.s3.us-west-2.amazonaws.com/data_run/"
@@ -158,10 +159,21 @@ def reader_for(session, model, places, cells, sleep):
     return read
 
 
+def over_water(humidity, celsius):
+    """RH (%) over water, as our formulas want it. Open-Meteo makes AIGFS's RH at pressure levels of its specific humidity
+    over ice below -23 degC and a mixture up to 0 degC (as the IFS does); read as over water it is up to 20 % too
+    moist. On 2026-12-29 NOAA's own values came back within the rounding to 1 %."""
+    t = np.asarray(celsius) + 273.15
+    water, ice = 17.502 * (t - 273.16) / (t - 32.19), 22.587 * (t - 273.16) / (t + 0.7)
+    share = np.clip((t - 250.16) / 23, 0, 1) ** 2
+    return humidity * (share * np.exp(water) + (1 - share) * np.exp(ice)) * 6.1121 / vapour_pressure(t)
+
+
 # --- one run ---------------------------------------------------------------------------------
 def fetch(session, model, cycle, places, names, *, cells=None, sleep=time.sleep):
     """{(lat, lon): {"time": unix seconds, name: values}} of one run: the value of the native cell (``icon``) or grid
-    point (``aigfs``) at each place, as stored. Precipitation is the sum since the time before."""
+    point (``aigfs``) at each place, as stored but for AIGFS's humidity (``over_water``, needs the temperature of the
+    level). Precipitation is the sum since the time before."""
     folder = f"{BASE}{MODELS[model]}/{cycle[:4]}/{cycle[4:6]}/{cycle[6:8]}/{cycle[8:]}00Z/"
     meta = json.loads(download(session, folder + "meta.json", sleep=sleep).content)
     stamp = lambda text: int(datetime.strptime(text, "%Y-%m-%dT%H:%MZ").replace(tzinfo=timezone.utc).timestamp())
@@ -176,4 +188,7 @@ def fetch(session, model, cycle, places, names, *, cells=None, sleep=time.sleep)
             fields[name] = values = np.insert(values, 0, np.nan, axis=1)
         if values.shape != (len(places), len(times)):
             raise ArchiveError(f"{name}: {values.shape[-1]} times instead of {len(times)}")
+    if model == "aigfs":
+        fields.update({name: over_water(values, fields[name.replace("relative_humidity", "temperature")])
+                       for name, values in fields.items() if name.startswith("relative_humidity")})
     return {place: {"time": times, **{name: values[k] for name, values in fields.items()}} for k, place in enumerate(places)}

@@ -11,6 +11,7 @@ Without --dry-run objects go to the chart R2 bucket (PUBLIC_CHARTS_R2_*). With i
 run scores the real meteogram packs without changing the bucket.
 """
 import argparse
+from datetime import datetime, timezone
 import json
 import os
 import sys
@@ -67,7 +68,11 @@ def run_backfill_step(args):
                 with open(os.path.join(args.folder, "stations.json"), "wb") as output:
                     output.write(stations)
             fetch = backfill.fetch_asos if surface else backfill.fetch_sondes
-            fetch(session, apihub_aux.small_keys(), days, args.folder, emit=emit)
+            if surface:   # the daily job has the observations of the others
+                now = datetime.now(timezone.utc)
+                days = [day for day in days if not backfill_surface.packs_held(day, now)]
+            if days:
+                fetch(session, apihub_aux.small_keys(), days, args.folder, emit=emit)
             return 0
         part, parts = (int(value) for value in args.part.split("/"))
         cycles = backfill.cycles_of(days, part, parts)

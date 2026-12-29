@@ -8,8 +8,9 @@ from unittest import mock
 
 import numpy as np
 
-from public_charts import r2_keys, sources as base
+from public_charts import policy, r2_keys, sources as base
 from public_charts.meteogram import collector, grid, weathernext
+from public_charts.meteogram.sources import MeteogramSource
 from public_charts.verify import backfill, backfill_surface as surface, job, obs, om_archive, scores
 from tests import test_public_charts_weathernext as wn
 from tests.test_public_charts_verify_om_archive import FakeArchive
@@ -129,10 +130,24 @@ class OpenMeteoTest(unittest.TestCase):
         return self.pack("aigfs", ground(0.25), gap, reference=reference)
 
     def test_aigfs_dew_point_is_the_estimate_of_the_daily_pack(self):
-        own = self.aigfs()["stations"]["47108"]
-        t = own["t2m"][0] + 273.15
-        expected = surface.dewpoint_from_relative_humidity(t, 60.0) - 273.15   # 60 % at every level is carried down as 60 %
-        self.assertAlmostEqual(own["td2m"][0], float(expected), 1)
+        found = self.aigfs()["stations"]["47108"]
+        lat, lon = np.arange(28.0, 46.1, 0.25), np.arange(114.0, 139.1, 0.25)
+        whole = lambda value: base.Decoded(np.broadcast_to(value, (len(lat), len(lon))).astype(float), lat, lon, {})
+        vapour = om_archive.over_water(60.0, -4.0) / 100 * om_archive.vapour_pressure(269.15)
+
+        def fetch(cycle, lead, wanted):
+            values = {"temperature_2m": lat[:, None] + 273.15, "pressure_msl": (1000 + lon) * 100, "wind_u_10m": 10.0, "wind_v_10m": -1.0,
+                      "wind_u_925": 3.0, "wind_v_925": 4.0}
+            for level in (1000, 925, 850):
+                values.update({f"temperature_{level}": 269.15, f"specific_humidity_{level}": .622 * vapour / (level - .378 * vapour)})
+            return {key: whole(values[key]) for key in wanted}
+        source = MeteogramSource("aigfs", mock.Mock())
+        source.provider, source._reference = mock.Mock(fetch=fetch), (whole(86.0), whole(1.0))
+        with mock.patch.multiple(policy, aigfs_learned=lambda cycle: True, aigfs_sea_full=lambda cycle: True):
+            for lead in (6, 168):
+                expected = source.aigfs_surface(CYCLE, lead)["dewpoint_2m"]
+                j, i = (np.abs(axis - found["grid"][name]).argmin() for axis, name in ((expected.latitude, "lat"), (expected.longitude, "lon")))
+                self.assertAlmostEqual(found["td2m"][surface.LEADS.index(lead)], expected.values[j, i] - 273.15, 1)
 
     def test_only_the_first_rain_may_be_missing(self):
         own = self.aigfs()["stations"]["47108"]
@@ -245,6 +260,91 @@ class ScoreTest(unittest.TestCase):
             events = self.run_score(folder, storage, guests=False)
             self.assertEqual(json.loads(storage.get(job.INDEX_KEY))["daily"], {})
             self.assertIn({"event": "backfill_day_left_out", "day": "20261201", "guest": []}, events)
+
+
+class PacksHeldTest(unittest.TestCase):
+    """The days the daily job scored itself: only AIGFS's dew point is made again."""
+    DAY = "20261220"
+    CYCLES = [f"20261220{hour}" for hour in ("00", "12")]
+
+    def cut(self, folder, cycles):
+        lat, lon = np.arange(28.0, 46.1, 0.25), np.arange(114.0, 139.1, 0.25)
+        reference = tuple(base.Decoded(np.full((len(lat), len(lon)), value), lat, lon, {}) for value in (86.0, 1.0))
+        write_stations(folder)
+        archives = {cycle: FakeArchive("aigfs", cycle, lambda name, y, x, lead: 1000.0 if name == "pressure_msl" else 50.0 if "humidity" in name else 1.0)
+                    for cycle in cycles}
+        session = mock.Mock()
+        session.get = lambda url, **options: archives["".join(url.split("/")[-5:-2]) + url.split("/")[-2][:2]].get(url)
+        with next(iter(archives.values())).patch(), mock.patch.object(surface.om_archive, "recent", lambda fetch, now: ground(0.25)), \
+                mock.patch.object(surface, "MeteogramSource", lambda *_: mock.Mock(_reference=reference)):
+            return surface.cut("aigfs", cycles, folder, work=folder, session=session, now=NOW, emit=QUIET, sleep=lambda _: None)
+
+    def test_the_new_dew_points_reach_the_last_lead_and_a_cycle_that_has_them_is_not_read(self):
+        with tempfile.TemporaryDirectory() as folder:
+            with mock.patch.object(policy, "AIGFS_LEARNED_CUTOVER", self.CYCLES[1]):
+                self.assertEqual(sorted(self.cut(folder, self.CYCLES)), self.CYCLES)
+            self.assertFalse(surface.dewpoint_path(folder, self.CYCLES[1]).exists())
+            self.assertFalse(surface.pack_path(folder, "aigfs", self.CYCLES[0]).exists())
+            found = json.loads(gzip.decompress(surface.dewpoint_path(folder, self.CYCLES[0]).read_bytes()))
+            self.assertEqual((found["leads"][0], found["leads"][-1], len(found["stations"]["47108"])), (6, 360, 60))
+            self.assertEqual(found["points"], {"47108": [37.5, 127.0]})
+        self.assertEqual([surface.packs_held(day, NOW) for day in ("20261217", "20261218", "20261226")], [False, True, True])
+        self.assertEqual([surface.packs_held("20261218", NOW + timedelta(days=more)) for more in (5, 6)], [True, False])
+
+    def store(self, folder, storage):
+        models = {}
+        for number, model in enumerate(surface.MODELS):
+            for cycle in self.CYCLES:
+                key = r2_keys.METEOGRAM_PACK(model, cycle, "0123456789ab")
+                collector.put_json(storage, key, pack(model, cycle, error=1.0 + number, leads=(0, *surface.LEADS)), job.FRESH)
+                models.setdefault(model, {"cycles": {}})["cycles"][cycle] = {"stations": key}
+        collector.put_json(storage, collector.INDEX_KEY, {"models": models}, job.FRESH)
+        collector.put_json(storage, collector.STATIONS_KEY, {"stations": STATIONS}, job.FRESH)
+        index = {"format": 1, "obs": {"asos": {}}}
+        for day, value in asos_days("20261215", 12).items():
+            job.put_gz(storage, job.day_key("asos", day), value)
+            index["obs"]["asos"][day] = {"key": job.day_key("asos", day), "hours": 24, "complete": True, "rev": obs.ASOS_REV}
+        collector.put_json(storage, job.INDEX_KEY, index, job.FRESH)
+
+    def again(self, folder, cycle, point):
+        path = surface.dewpoint_path(folder, cycle)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(gzip.compress(json.dumps({"format": 1, "model": "aigfs", "cycle": cycle, "rev": "x", "leads": list(surface.DEWPOINT_LEADS),
+            "points": {"47108": point}, "stations": {"47108": [-3.0] * len(surface.DEWPOINT_LEADS)}}).encode()))
+
+    def test_the_daily_job_scores_the_new_dew_points_from_then_on(self):
+        with tempfile.TemporaryDirectory() as folder:
+            storage = collector.LocalStorage(Path(folder) / "r2")
+            self.store(folder, storage)
+            daily = lambda: job.Verifier(storage, now=NOW, emit=QUIET).run(("score",))
+            errors = lambda: {var: {model: sum(cell[2] for cell in own[var].values()) for model, own in json.loads(gzip.decompress(
+                storage.get(job.daily_key(self.DAY))))["sums"]["00"].items()} for var in ("td2m", "t2m")}
+            daily()
+            before, forecast = errors(), storage.get(job.forecast_key(self.DAY))
+            self.assertGreater(before["td2m"]["aigfs"], 0)
+            for cycle in self.CYCLES:
+                self.again(folder, cycle, [37.5, 127.0])
+            verifier = job.Verifier(storage, now=NOW, emit=QUIET)
+            surface.score(verifier, folder, [self.DAY])
+            self.assertEqual((verifier.summary["errors"], verifier.summary["scored"]), ([], [self.DAY]))
+            after = errors()
+            self.assertEqual(after["td2m"].pop("aigfs"), 0)
+            before["td2m"].pop("aigfs")
+            self.assertEqual(after, before)
+            self.assertNotEqual(storage.get(job.forecast_key(self.DAY)), forecast)
+            index = daily()
+            self.assertEqual(errors()["td2m"]["aigfs"], 0)
+            self.assertFalse(index["daily"][self.DAY]["final"])
+
+    def test_dew_points_of_another_grid_point_are_refused(self):
+        with tempfile.TemporaryDirectory() as folder:
+            storage = collector.LocalStorage(Path(folder) / "r2")
+            self.store(folder, storage)
+            self.again(folder, self.CYCLES[0], [37.25, 127.0])
+            verifier = job.Verifier(storage, now=NOW, emit=QUIET)
+            surface.score(verifier, folder, [self.DAY])
+            self.assertIn("another grid point", verifier.summary["errors"][0]["detail"])
+            self.assertNotIn("dewpoint", json.loads(storage.get(job.INDEX_KEY)))
 
 
 class PlanTest(unittest.TestCase):

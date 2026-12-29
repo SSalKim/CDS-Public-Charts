@@ -61,6 +61,23 @@ class FileTest(unittest.TestCase):
             self.assertEqual(session.get.call_count, calls)
 
 
+class HumidityTest(unittest.TestCase):
+    def test_the_archive_s_humidity_is_read_over_ice_when_it_is_cold(self):
+        found = om_archive.over_water(np.array([60.0, 60.0, 60.0, 100.0]), np.array([20.0, 0.0, -30.0, -11.5]))
+        self.assertAlmostEqual(found[0], 60, 0)
+        self.assertAlmostEqual(found[1], 60, 0)
+        self.assertAlmostEqual(found[2] / 60, 0.3801 / 0.5088, 2)   # WMO tables, ice over water at -30 degC
+        self.assertTrue(89 < found[3] < 100)   # the mixture
+
+    def test_only_aigfs_humidity_is_changed(self):
+        names = ["temperature_925hPa", "relative_humidity_925hPa", "relative_humidity_2m"]
+        for model, cells, changed in (("aigfs", None, True), ("icon", FetchTest.CELLS, False)):
+            archive = FakeArchive(model, FetchTest.CYCLE, lambda name, lat, lon, lead: -25.0 if name.startswith("t") else 50.0, cells)
+            with archive.patch():
+                found = om_archive.fetch(archive, model, FetchTest.CYCLE, [(37.5, 127.0)], names if model == "icon" else names[:2], cells=cells)
+            self.assertEqual(found[37.5, 127.0]["relative_humidity_925hPa"][0] < 45, changed)
+
+
 class FetchTest(unittest.TestCase):
     CYCLE = "2026120100"
     CELLS = np.array([10.0, 37.5, 37.55, 37.4, 37.5, 38.5]), np.array([0.0, 127.0, 127.1, 127.0, 126.8, 129.0])
