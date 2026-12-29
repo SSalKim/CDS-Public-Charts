@@ -12,6 +12,8 @@ import time
 import numpy as np
 import requests
 
+from . import mid
+
 MIRRORS = ("https://storage.googleapis.com/ecmwf-open-data/", "https://ecmwf-forecasts.s3.eu-central-1.amazonaws.com/",
            "https://data.ecmwf.int/forecasts/")
 LEADS = range(0, 361, 6)
@@ -106,20 +108,24 @@ def complete(cycle):
         get(path(cycle, LEADS[-1], system) + ".index")
 
 
-def fetch(cycle, lead, target):
-    """Writes ``target`` and returns the bytes received."""
-    if target.exists():
+def fetch(cycle, lead, target, *, between=False):
+    """Writes ``target`` and returns the bytes received. ``between``: also net/{lead}.npz, what the interpolation of the
+    hours between the leads reads (mid)."""
+    between = between and lead <= mid.LAST
+    network = target.parent.parent/f"net/{lead:03}.npz"
+    if target.exists() and (not between or network.exists()):
         return 0
     from .maps import KI        # noqa: F401  the map code and these boxes belong together
     jobs = {}
-    for system, wanted in (("pf", FIELDS), ("cf", FIELDS+CONTROL_ONLY), ("single", FIELDS)):
+    fields = FIELDS+(mid.EXTRA if between else ())
+    for system, wanted in (("pf", fields), ("cf", fields+CONTROL_ONLY), ("single", fields)):
         for (field, member), span in index(path(cycle, lead, system), wanted).items():
             jobs[system, field, member] = path(cycle, lead, system) + ".grib2", span
-    received, kept = 0, {}
+    received, kept, inputs = 0, {}, {}
     with ThreadPoolExecutor(WORKERS) as pool:
         waiting = {key: pool.submit(get, *job) for key, job in jobs.items()}
         # GRIB is decoded in this one thread: eccodes loads its tables on first use and may not do so in several.
-        for field in FIELDS:
+        for field in fields:
             keys = [("cf", field, 0), *(("pf", field, member) for member in range(1, MEMBERS+1)), ("single", field, 0)]
             if lead == 0 and field == "tp" and not any(key in waiting for key in keys):
                 continue
@@ -136,14 +142,21 @@ def fetch(cycle, lead, target):
                 values[place] = one
             if len(units) != 1:
                 raise ValueError(f"{field} has mixed units")
-            kept.update(reduce(field, values, units.pop()))
+            unit = units.pop()
+            if between:
+                scale = 1/9.80665 if field == "z500" else 1000 if field == "tp" and unit == "m" else 1
+                inputs[field] = values[(slice(None), *mid.BOX)]*np.float32(scale)
+            if field in FIELDS:
+                kept.update(reduce(field, values, unit))
             del values
         height, _ = decode(waiting.pop(("cf", "z850", 0)).result())
         kept["z850"] = np.round(height[NORTH]/9.80665).astype("i2")
-    if not all(np.isfinite(value).all() for value in kept.values()):
+    if not all(np.isfinite(value).all() for value in (*kept.values(), *inputs.values())):
         raise ValueError(f"+{lead} h holds missing values")
-    target.parent.mkdir(parents=True, exist_ok=True)
-    part = target.with_suffix(".part.npz")
-    np.savez(part, **kept)
-    os.replace(part, target)
+    for place, arrays in ((network, inputs), (target, kept)):
+        if arrays:
+            place.parent.mkdir(parents=True, exist_ok=True)
+            part = place.with_suffix(".part.npz")
+            np.savez(part, **arrays)
+            os.replace(part, place)
     return received

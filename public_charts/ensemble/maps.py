@@ -18,7 +18,7 @@ KI=(slice(68,232),slice(290,470))          # tp(75..-5N,30..210E)에서 58..17.2
 def three_hourly():
     """3시간 보간값(mid/)이 다 있는가. 없으면 6시간 원자료로만 그린다. 원자료 폴더와 섞지 않는다."""
     return all((work()/f'mid/{h:03}.npz').exists() for h in range(3,136,6))
-NOTE3='3h interpolated'
+NOTE3='ML-based 6- to 3-hourly interpolation'
 @functools.lru_cache(64)
 def tpk(h):
     if not h: return np.zeros((51,164,180),'f4')
