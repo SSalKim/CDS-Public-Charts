@@ -137,7 +137,7 @@ def wait_for_charts(model, cycle, lead, *, clock=time.monotonic, now=None):
     if reader is None or not charts_stage(model, cycle):
         return
     # The ECMWF charts' rain and snow steps also stage the leads between their own.
-    hours = tuple(leads(model, cycle)) if model == "ecmwf" else base.forecast_hours(model)
+    hours = tuple(leads(model, cycle)) if model == "ecmwf" else base.forecast_hours(model, cycle)
     if lead not in hours or (model, cycle) in _stage_gave_up:
         return
     from datetime import datetime, timezone
@@ -237,6 +237,13 @@ def grid_note(model, variant=None):
     return GRID_NOTE.get((model, variant), GRID_NOTE[model])
 
 
+def three_hourly(model, cycle):
+    """True where AIFS and AIGFS come 3-hourly to 84 h: the charts' interpolation (ai3h), taken over from their
+    stage so that both show the same values (user, 12-29). Without the stage they stay 6-hourly."""
+    from .. import grib_stage
+    return policy.ai_3h(model, cycle) and grib_stage.READER is not None
+
+
 def leads(model, cycle, variant=None):
     """Every lead the source publishes, at its finest time step (user 12-17: each model's maximum
     native time resolution), up to 360 h."""
@@ -251,6 +258,9 @@ def leads(model, cycle, variant=None):
             return list(range(0, 91)) + list(range(93, 145, 3)) + list(range(150, 361, 6))
         return list(range(0, 145, 3))
     if model in ("aifs", "aigfs"):
+        if three_hourly(model, cycle):
+            from ..ai3h import LAST_HOUR
+            return list(range(0, LAST_HOUR, 3)) + list(range(LAST_HOUR, 361, 6))
         return list(range(0, 361, 6))
     if model == "gfs":
         # sflux and pgrb2 are hourly to 120 h, then 3-hourly.
@@ -446,6 +456,7 @@ class MeteogramSource:
             self.provider = self.reader = None
         else:
             self.provider = base.Provider(model, client)
+        self.leads = None   # of the grid being filled (follow)
         self._reference = None
         # Radiosonde verification boxes cut from the same downloads (see the module docstring).
         self.upper = {}
@@ -481,8 +492,16 @@ class MeteogramSource:
         lat, lon, boxed = _box(fields)
         return lat, lon, boxed["terrain_height"], boxed["land_mask"], source
 
+    def follow(self, plan):
+        """Fill a grid with these leads: an AIFS or AIGFS grid may be 3-hourly or 6-hourly (``three_hourly``)."""
+        if self.model in ("aifs", "aigfs"):
+            self.leads, self.provider.interpolate = list(plan), any(lead % 6 for lead in plan)
+
     def previous(self, cycle, lead):
         """The lead at which the precipitation of ``lead`` starts, None at the first one."""
+        if self.leads:
+            position = self.leads.index(lead)
+            return self.leads[position - 1] if position else None
         return previous_lead(self.model, cycle, lead)
 
     def lead(self, cycle, lead):

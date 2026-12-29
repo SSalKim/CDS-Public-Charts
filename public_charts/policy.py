@@ -318,8 +318,23 @@ def extended(cycle):
     return bool(cycle) and cycle >= EXTENSION_CUTOVER
 
 
+# First cycle whose AIFS and AIGFS charts are 3-hourly to 84 h (ai3h: a network fills the hours between their
+# 6-hourly output and splits their 6 h rain). The viewer has the same date (AI_3H_START, AI_3H_CUTOVER).
+AI_3H_CUTOVER = "2026122906"
+
+
+def ai_3h(model, cycle):
+    return model in {"aifs", "aigfs"} and bool(cycle) and cycle >= AI_3H_CUTOVER
+
+
+def interpolated_label(model, cycle, hour):
+    """Note on every chart of the 3-hourly part of a run, published hours too (ai3h; user, 12-29), else None."""
+    from . import ai3h
+    return ai3h.LABEL if ai_3h(model, cycle) and hour <= ai3h.LAST_HOUR else None
+
+
 def hours(model, cycle=None):
-    step = 6 if model in {"aifs", "aigfs"} else 3
+    step = 6 if model in {"aifs", "aigfs"} and not ai_3h(model, cycle) else 3
     if model not in RETENTION and model != "icon":
         raise ValueError("Unknown model")
     maximum = 144 if model in {"ecmwf",ECMWF_FINE,"ukmo"} else 240

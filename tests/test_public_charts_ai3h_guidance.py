@@ -1,0 +1,143 @@
+"""The weekly guidance shows the 3-hourly AIFS and AIGFS values the charts computed (grib_stage hand-over)."""
+from datetime import datetime, timedelta, timezone
+import tempfile
+import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import numpy as np
+
+from public_charts import ai3h, grib_stage, policy, sources
+from public_charts.meteogram import collector, grid, sources as mg
+from test_public_charts_ai3h import START, Network, Source, known
+
+SURFACE = {"temperature_2m", "dewpoint_2m", "wind_u_10m", "wind_v_10m", "pressure_msl"}
+
+
+def south_up(field):
+    """Axes ascend in every field that ``sources.decode`` returns."""
+    return type(field)(field.values[::-1], field.latitude[::-1], field.longitude, field.metadata)
+
+
+class Guidance(Source):
+    """The same model read by the guidance: every field cut to the staged box, none after ``last``."""
+    last = 999
+
+    def published(self, cycle, hour, wanted):
+        if hour > self.last:
+            raise sources.NotReady("not published yet")
+        return {key: south_up(grib_stage.crop(field)) for key, field in super().published(cycle, hour, wanted).items()}
+
+
+class HandOver(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root, self.network = folder.name, Network()
+        self.storage = collector.LocalStorage(self.root+"/r2")
+        for patcher in (patch.object(policy, "AI_3H_CUTOVER", START), patch.object(ai3h, "constants", known),
+                        patch.object(ai3h, "network", lambda: self.network), patch.dict(ai3h._loaded, clear=True),
+                        patch.object(grib_stage, "READER", None), patch.object(grib_stage, "RECORDER", None),
+                        patch.object(mg, "wait_for_charts", lambda *a: None)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def charts(self, hours=range(0, 85, 3), model="aifs"):
+        """Draws the leads as a chart run does; returns what it read."""
+        grib_stage.RECORDER = grib_stage.Recorder(self.storage, emit=lambda event: None)
+        provider = Source(model, self.root+"/charts")
+        read = {hour: provider.fetch(START, hour, SURFACE | {"precipitation", "temperature_925", "geopotential_500"})
+                if hour else provider.published(START, 0, SURFACE) for hour in hours}
+        grib_stage.RECORDER.flush()
+        grib_stage.RECORDER.wait()
+        grib_stage.RECORDER = None
+        ai3h._loaded.clear()
+        return read
+
+    def reader(self):
+        grib_stage.READER = grib_stage.Reader(self.storage.get, retry_seconds=0)
+
+    def source(self, last=999):
+        source = mg.MeteogramSource("aifs", SimpleNamespace(root=self.root, context={}))
+        source.provider = Guidance("aifs", self.root+"/guidance", interpolate=False)
+        source.provider.last = last
+        def static(cycle):
+            lat, lon, boxed = mg._box(source.provider.published(cycle, 0, {"pressure_msl"}))
+            return lat, lon, np.zeros_like(boxed["pressure_msl"]), np.ones_like(boxed["pressure_msl"]), "test"
+        source.static = static
+        source.with_upper = lambda cycle, lead, latitude, longitude, result: result
+        return source
+
+    def collect(self, hours_after, last=999):
+        now = datetime.strptime(START, "%Y%m%d%H").replace(tzinfo=timezone.utc)+timedelta(hours=hours_after)
+        events = []
+        job = collector.Collector(self.storage, source_factory=lambda model: self.source(last), now=now, emit=events.append)
+        job.stations = []
+        index = {"format": 1, "models": {}}
+        for _ in range(2):
+            job.cycle(index, "aifs", START)
+        entry = index["models"]["aifs"]["cycles"].get(START)
+        return entry and grid.GridSeries.decode(self.storage.get(entry["grid"])), entry, events
+
+    def test_the_guidance_reads_the_values_of_the_charts_and_runs_no_network(self):
+        charts = self.charts()
+        runs = self.network.runs
+        self.reader()
+        provider = Guidance("aifs", self.root+"/guidance")
+        for hour in (3, 6, 45, 81, 84):
+            ours = provider.fetch(START, hour, SURFACE | {"precipitation", "temperature_925", "geopotential_500"})
+            for key, field in ours.items():
+                np.testing.assert_allclose(field.values, south_up(grib_stage.crop(charts[hour][key])).values, rtol=1e-6, err_msg=f"{key} {hour}")
+        self.assertEqual(self.network.runs, runs)
+
+    def test_a_field_that_was_not_handed_over_is_refused(self):
+        self.charts([3])
+        self.reader()
+        blob = self.storage.get(grib_stage.object_key("aifs", START, 3))
+        entries = {k: v for k, v in grib_stage.decode(blob).items() if not k.endswith("/2t")}
+        self.storage.put(grib_stage.object_key("aifs", START, 3), grib_stage.encode(entries), cache_control="", content_type="")
+        with self.assertRaisesRegex(ValueError, "does not cover"):
+            Guidance("aifs", self.root+"/guidance").fetch(START, 3, {"temperature_2m"})
+
+    def test_leads_are_3_hourly_only_with_the_hand_over_and_from_the_cutover(self):
+        self.assertEqual(mg.leads("aifs", START)[:3], [0, 6, 12])
+        self.reader()
+        for model in ai3h.MODELS:
+            plan = mg.leads(model, START)
+            self.assertEqual((plan[:3], plan[27:31], plan[-1]), ([0, 3, 6], [81, 84, 90, 96], 360))
+            self.assertEqual(mg.leads(model, "2026123118")[:3], [0, 6, 12])
+
+    def test_a_cycle_is_filled_3_hourly_and_its_rain_adds_up(self):
+        self.charts()
+        self.reader()
+        series, _, _ = self.collect(6)
+        self.assertEqual(series.leads, mg.leads("aifs", START))
+        self.assertEqual(series.filled(), series.leads)
+        rain = series.data[grid.FIELD_NAMES.index("precip"), :, 5, 5]
+        plain = self.source()
+        plain.follow(range(0, 361, 6))
+        for end in (6, 48, 84):
+            k = series.leads.index(end)
+            whole = plain.lead(START, end)["precip"][5, 5]
+            self.assertAlmostEqual(rain[k]+rain[k-1], whole, delta=.02)
+
+    def test_a_late_source_waits_and_a_lost_interpolation_goes_back_to_6_hourly(self):
+        self.charts(range(0, 25, 3))     # the charts stopped after +24 h
+        self.reader()
+        series, _, _ = self.collect(6)
+        self.assertEqual((len(series.leads), max(series.filled())), (75, 24), "waiting")
+        series, _, _ = self.collect(12, last=24)
+        self.assertEqual((len(series.leads), max(series.filled())), (75, 24), "the source itself is late")
+        series, _, events = self.collect(12)
+        self.assertEqual(series.leads, list(range(0, 361, 6)))
+        self.assertEqual(series.filled(), series.leads)
+        self.assertIn("meteogram_six_hourly", {event["event"] for event in events})
+        plain = self.source()
+        plain.follow(range(0, 361, 6))
+        for lead in (6, 24, 30, 90):
+            np.testing.assert_allclose(series.data[grid.FIELD_NAMES.index("precip"), series.leads.index(lead)],
+                                       plain.lead(START, lead)["precip"], atol=.02)
+
+
+if __name__ == "__main__":
+    unittest.main()
