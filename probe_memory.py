@@ -1,39 +1,32 @@
-"""Temporary: where the memory of an AIFS preparation goes, on a hosted runner."""
-import ctypes,sys,threading,time,tempfile,gc
+"""Temporary: two late AIFS leads at once from nothing, as on the compute helper."""
+import multiprocessing as mp,os,sys,tempfile,time
 from pathlib import Path
-mode,hours=sys.argv[1],[int(x) for x in sys.argv[2].split(',')]
-libc=ctypes.CDLL("libc.so.6")
-if mode=='mmap': libc.mallopt(-3,1<<20); libc.mallopt(-1,1<<20)   # fixed M_MMAP_THRESHOLD and M_TRIM_THRESHOLD
-def status():
-    d={l.split(':')[0]:int(l.split()[1])//1024 for l in open('/proc/self/status') if l.startswith(('VmRSS','RssAnon','RssFile','VmHWM'))}
-    return d
-from public_charts import ai3h,producer,sources
-import numpy as np
-t0=time.time(); ev=[]; last={'v':0}; phase=['start']; peaks={}
-real=ai3h.run
-def run(v):
-    b=status()['VmRSS']; old=phase[0]; phase[0]='network'; r=real(v); phase[0]=old; ev.append((round(time.time()-t0),b,status()['VmRSS'])); return r
-ai3h.run=run
-comp=ai3h.Interpolator._compute
-def compute(self,*a):
-    old=phase[0]; phase[0]='compute'
-    try: return comp(self,*a)
-    finally: phase[0]=old
-ai3h.Interpolator._compute=compute
-def watch():
+CYCLE='2026122906'
+def lead(h,work,t0):
+    os.environ["PUBLIC_CHARTS_AI3H_DIR"]=str(work/"raw-cache"/"ai3h")
+    os.environ["PUBLIC_CHARTS_FIELD_CACHE_DIR"]=str(work/"raw-cache"/"partial-fields")
+    from public_charts import ai3h,producer,sources
+    n=[0]; real=ai3h.run
+    def run(v): n[0]+=1; return real(v)
+    ai3h.run=run
+    got=[0,0]; g=sources.HttpCache._bounded_body
+    def body(*a,**k):
+        v=g(*a,**k); got[0]+=1; got[1]+=len(v); return v
+    sources.HttpCache._bounded_body=staticmethod(body)
+    root=work/f"lead{h}"; tries=0
     while True:
-        r=status()['RssAnon']; peaks[phase[0]]=max(peaks.get(phase[0],0),r); time.sleep(.05)
-threading.Thread(target=watch,daemon=True).start()
-root=Path(tempfile.mkdtemp()); cycle='2026122906'
-from public_charts import policy
-def lead(h):
-    arrays,_,_=sources.collect('aifs',cycle,h,root,upper_level=300,include_products=True)
-    try: producer.prefetch_surface('aifs',cycle,h,root,arrays,root/'checkpoints')
-    except Exception as e: print('ERR',h,type(e).__name__,str(e)[:150])
-if mode=='pair':
-    T=[threading.Thread(target=lead,args=(h,)) for h in hours]; [x.start() for x in T]; [x.join() for x in T]
-else:
-    for h in hours: lead(h)
-gc.collect(); a=status(); libc.malloc_trim(0)
-print(f"RESULT {sys.argv[1:]} t={time.time()-t0:.0f}s now={a} after_trim={status()['VmRSS']} peaks={peaks}",flush=True)
-print('RESULT runs(before,after)',ev,flush=True)
+        tries+=1
+        try:
+            arrays,_,_=sources.collect('aifs',CYCLE,h,root,upper_level=300,include_products=True)
+            producer.prefetch_surface('aifs',CYCLE,h,root,arrays,work/'raw-cache'/'checkpoints'); break
+        except sources.NotReady as e: print(f"RESULT +{h} deferred {getattr(e,'reason','')} at {time.time()-t0:.0f}s",flush=True)
+    hwm=[int(l.split()[1])//1024 for l in open('/proc/self/status') if l.startswith('VmHWM')][0]
+    print(f"RESULT +{h} done {time.time()-t0:.0f}s tries={tries} network_runs={n[0]} downloads={got[0]} MB={got[1]>>20} peak={hwm}",flush=True)
+if __name__=='__main__':
+    work=Path(tempfile.mkdtemp()); (work/'raw-cache'/'ai3h').mkdir(parents=True); (work/'raw-cache'/'partial-fields').mkdir()
+    c=mp.get_context('spawn'); t0=time.time(); P=[c.Process(target=lead,args=(int(h),work,t0)) for h in sys.argv[1].split(',')]
+    [p.start() for p in P]; [p.join() for p in P]
+    import numpy as np
+    for f in sorted((work/'raw-cache'/'checkpoints').rglob('*.npz')):
+        if f.parent.name.startswith('depth') and '081' in f.name or f.name.startswith('300') and 'snow' in str(f):
+            with np.load(f) as z: print('RESULT sum',f.relative_to(work/'raw-cache'/'checkpoints'),{k:round(float(z[k].sum()),6) for k in z.files if 'total' in k})

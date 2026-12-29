@@ -7,11 +7,11 @@ permissions:
 jobs:
   probe:
     runs-on: ubuntu-24.04
-    timeout-minutes: 9
+    timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
-        case: ["one 27,33", "pair 27,33"]
+        case: ["288,300"]
         code: [before, after]
     env: {OPENBLAS_NUM_THREADS: '1', OMP_NUM_THREADS: '1', PYTHONUTF8: '1'}
     steps:
@@ -22,4 +22,6 @@ jobs:
       - run: pip install -q -r requirements-public-charts.txt
       - if: matrix.code == 'before'
         run: git fetch -q --depth 1 origin main && git checkout -q FETCH_HEAD -- public_charts
-      - run: timeout 400 python probe_memory.py ${{ matrix.case }}
+      - run: timeout 500 python probe_memory.py ${{ matrix.case }}
+      - if: matrix.code == 'after'
+        run: python -m unittest discover -s tests -p 'test_public_charts_ai3h*.py' 2>&1 | grep -E '^(Ran|OK|FAILED|ERROR|FAIL)' | sed 's/^/RESULT tests /'
