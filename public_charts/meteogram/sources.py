@@ -191,8 +191,9 @@ def upper_onto(fields, latitude, longitude):
     return upper_physical(values)
 
 
-def optional_upper(fetch, model=None, cycle=None, lead=None):
-    """Like ``optional`` for the pressure-level fields: None (with an event) unless they all arrive."""
+def optional_upper(fetch, model=None, cycle=None, lead=None, *, waiting=False):
+    """Like ``optional`` for the pressure-level fields: None (with an event) unless they all arrive. ``waiting``:
+    fields that are not out yet raise NotReady instead, so a repair can tell them from an unusable answer."""
     try:
         return fetch()
     except base.SourceDeferred:
@@ -201,6 +202,8 @@ def optional_upper(fetch, model=None, cycle=None, lead=None):
         print(json.dumps({"event": "meteogram_upper_waiting" if isinstance(error, base.NotReady)
                           else "meteogram_upper_skipped", "model": model, "cycle": cycle, "lead": lead,
                           "error": type(error).__name__, "detail": str(error)[:160]}), flush=True)
+        if waiting and isinstance(error, base.NotReady):
+            raise
         return None
 
 
@@ -561,10 +564,10 @@ class MeteogramSource:
         return self.with_upper(cycle, lead, lat, lon, physical(boxed, start))
 
     # --- pressure levels (optional) ------------------------------------------------------------
-    def with_upper(self, cycle, lead, latitude, longitude, result):
+    def with_upper(self, cycle, lead, latitude, longitude, result, *, waiting=False):
         if upper_wanted(self.model, lead):
             upper = optional_upper(lambda: upper_onto(self.upper_fields(cycle, lead), latitude, longitude),
-                                   self.model, cycle, lead)
+                                   self.model, cycle, lead, waiting=waiting)
             if upper is not None:
                 result.update(upper)
                 if verify_lead(self.model, cycle, lead):
@@ -573,9 +576,9 @@ class MeteogramSource:
 
     def upper_only(self, cycle, lead, latitude, longitude):
         """The pressure-level fields of a lead already filled without them (the surface files came
-        first; 12-21: GFS pgrb2 lagged sflux, so 3-9 leads a cycle had no upper-air values). {} while
-        they are still missing."""
-        return self.with_upper(cycle, lead, latitude, longitude, {})
+        first; 12-21: GFS pgrb2 lagged sflux, so 3-9 leads a cycle had no upper-air values). NotReady while
+        they are still missing, {} when they cannot be used."""
+        return self.with_upper(cycle, lead, latitude, longitude, {}, waiting=True)
 
     def verify_upper(self, cycle, lead):
         """Cut the radiosonde verification box from the files just read (shared HTTP cache: only the

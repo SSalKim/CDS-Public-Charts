@@ -515,6 +515,50 @@ class CollectorTest(unittest.TestCase):
             self.assertTrue(entry["complete"])
             self.assertEqual(entry["upper_tries"]["9"][0], collector.UPPER_REPAIR_TRIES)
 
+    def test_upper_files_that_are_not_out_yet_do_not_use_up_the_tries(self):
+        # 12-30: KIM 00Z +21..26 h spent its three tries while APIHUB could not be reached.
+        asked, answer = [], [base.NotReady("not published")]
+
+        class LateFake(FakeSource):
+            def lead(self, cycle, lead):
+                fields = super().lead(cycle, lead)
+                return fields if lead in (3, 6) else {**fields, **self.values(lead)}
+
+            def values(self, lead):
+                lat, lon = axes()
+                return {name: np.full((len(lat), len(lon)), float(lead)) for name in grid.UPPER_NAMES}
+
+            def upper_only(self, cycle, lead, latitude, longitude):
+                if cycle == "2026121300":
+                    asked.append(lead)
+                if answer[0]:
+                    raise answer[0]
+                return self.values(lead)
+
+        def run(now, **options):
+            asked.clear()
+            job = collector.Collector(self.storage, source_factory=lambda model: LateFake(model, 360),
+                                      now=now, emit=self.events.append, **options)
+            return job.run(["gfs"])["models"]["gfs"]["cycles"]["2026121300"]
+
+        spacing = timedelta(minutes=collector.UPPER_REPAIR_SPACING_MINUTES)
+        with mock.patch.dict(os.environ, {"METEOGRAM_UPPER_MODELS": ""}):
+            for attempt in range(collector.UPPER_REPAIR_TRIES + 2):
+                entry = run(self.now + attempt * spacing)
+                self.assertEqual((asked, entry["complete"]), ([3, 6], False))
+            answer[0] = base.SourceDeferred("apihub_unreachable")
+            for attempt in range(10, 10 + collector.UPPER_REPAIR_TRIES + 2):
+                entry = run(self.now + attempt * spacing)
+                self.assertEqual((asked, entry["complete"]), ([3], False))  # no answer: the rest waits
+            entry = run(self.now + timedelta(hours=collector.UPPER_REPAIR_HOURS))
+            self.assertEqual((asked, entry["complete"], sorted(entry["upper_tries"])), ([], True, ["3", "6"]))
+            # Asked for by name, the finished cycle is opened again.
+            answer[0] = None
+            later = self.now + timedelta(hours=collector.UPPER_REPAIR_HOURS + 1)
+            self.assertFalse(run(later)["complete"] is False or asked)
+            entry = run(later, only_cycle="2026121300")
+            self.assertEqual((asked, entry["complete"], entry.get("upper_tries")), ([3, 6], True, None))
+
     def test_a_model_that_cannot_publish_does_not_stop_the_others(self):
         # 12-21: KIM's grid passed the byte limit and the exception ended the whole run.
         storage = self.storage
