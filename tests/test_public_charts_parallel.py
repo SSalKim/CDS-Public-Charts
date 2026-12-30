@@ -250,16 +250,23 @@ class QueueTests(unittest.TestCase):
         queue.refresh([target(),target("gfs")])
         self.assertEqual(queue.next(set()),target("gfs"))
 
-    def test_runner_takes_the_latest_lead_of_a_model_the_helper_works_from_the_front(self):
-        queue=LeadQueue([target("aifs",h) for h in (0,6,12,18)]+[target("gfs",h) for h in (0,3)],set(),10)
+    def test_both_pools_work_from_the_front_until_one_is_measured_slower(self):
+        queue=LeadQueue([target("aifs",h) for h in (0,6,12,18,24)]+[target("gfs",h) for h in (0,3)],set(),10)
         queue.tail_models=frozenset({"aifs"})
-        self.assertEqual(queue.next(set()),target("aifs",18))
-        self.assertEqual(queue.next(set(),remote=True,models={"aifs"}),target("aifs",0))
+        self.assertEqual(queue.front_pools(),{"aifs":"both"})
+        self.assertEqual(queue.next(set()),target("aifs",0))
+        self.assertEqual(queue.next(set(),remote=True,models={"aifs"}),target("aifs",6))
         self.assertEqual(queue.next(set()),target("gfs",0))
         self.assertEqual(queue.next(set()),target("aifs",12))
+        queue.tail_pool["aifs"]="local"
+        self.assertEqual(queue.next(set(),models={"aifs"}),target("aifs",24))
+        # Without a helper at work the runner draws in order, whatever was measured before.
+        queue.tail_models=frozenset()
+        self.assertEqual(queue.next(set(),models={"aifs"}),target("aifs",18))
 
-    def test_the_measurably_faster_pool_takes_the_front_of_a_tail_model(self):
-        queue=LeadQueue([target("aifs",h) for h in [*range(0,97,6),*range(108,241,12)]],set(),100)
+    def test_the_measurably_slower_pool_takes_the_tail_of_a_model(self):
+        hours=[*range(0,85,3),90,96,*range(108,361,12)]
+        queue=LeadQueue([{"model":"aifs","cycle":"2026122918","hour":h} for h in hours],set(),100)
         queue.tail_models=frozenset({"aifs"})
         clock=[1000.]
         def lead(remote,seconds):
@@ -268,23 +275,30 @@ class QueueTests(unittest.TestCase):
                 clock[0]+=seconds
                 queue.finished(item,None)
             return item["hour"]
-        self.assertEqual([lead(False,300),lead(True,100)],[240,0])
-        for _ in range(2):
-            lead(False,300)
-            lead(True,100)
+        for turn in range(3):
+            self.assertEqual(queue.front_pools(),{"aifs":"both"},"too few leads to judge")
+            self.assertEqual([lead(False,300),lead(True,100)],[6*turn,6*turn+3])
         self.assertEqual(queue.front_pools(),{"aifs":"remote"})
-        # The runner turns clearly faster: after enough leads it takes the front, the helper the tail.
+        self.assertEqual([lead(False,300),lead(True,100)],[360,18])
+        # About as fast again: both return to the front.
+        for _ in range(6):
+            lead(False,100)
+        self.assertEqual(queue.front_pools(),{"aifs":"both"})
+        # A small edge does not split the model; a clear one sends the slower helper to the tail.
+        for _ in range(6):
+            lead(False,80)
+        self.assertEqual(queue.front_pools(),{"aifs":"both"})
         for _ in range(6):
             lead(False,60)
         self.assertEqual(queue.front_pools(),{"aifs":"local"})
         self.assertEqual(queue.lead_time_medians("aifs"),{"local_median_seconds":60,"remote_median_seconds":100})
-        self.assertEqual(lead(False,60),18)
-        self.assertEqual(lead(True,100),132)
-        # A small edge does not swing it back; a clear one does.
-        for _ in range(3):
-            lead(True,55)
+        first,last=min(t["hour"] for t in queue.queues["aifs"]),max(t["hour"] for t in queue.queues["aifs"])
+        self.assertEqual([lead(False,60),lead(True,100)],[first,last])
+        # Between the two bounds the split stays as it is.
+        for _ in range(6):
+            lead(True,72)
         self.assertEqual(queue.front_pools(),{"aifs":"local"})
-        for _ in range(3):
+        for _ in range(6):
             lead(True,20)
         self.assertEqual(queue.front_pools(),{"aifs":"remote"})
         # Failed or returned leads do not count.

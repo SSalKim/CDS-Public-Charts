@@ -64,11 +64,13 @@ SLOW_PREPARE_SECONDS = 60
 # discovery. On 2026-12-03 the four render slots stayed full for 45 minutes, so the last prepare
 # worker was the only one ever free and ICON 12Z (all inputs seen at 16:12) got no lead after 16:37.
 YIELD_LIMIT_SECONDS = 600
-# Recent successful leads per pool and model that decide which pool takes a tail model's front.
+# Recent successful leads per pool and model that show whether one pool is clearly slower than the other.
 FRONT_WINDOW = 6
 FRONT_SAMPLES = 3
-# The other pool takes the front only when its median lead time is under this share of the current one.
+# A pool works from the tail once the other one's median lead time is under FRONT_MARGIN of its own, and goes
+# back to the front when that share reaches FRONT_RELEASE.
 FRONT_MARGIN = 0.75
+FRONT_RELEASE = 0.9
 # Source errors that say this runner could not fetch an input that is there, in the time it had.
 TRANSFER_REASONS = frozenset({"source_transfer_budget","source_mirrors_transient"})
 # Recent helper leads of a model that show how long it takes, before a lead is handed over to it.
@@ -483,14 +485,16 @@ class LeadQueue:
         self.ready_cycles = {(key.split("/")[0], key.split("/")[1]) for key in existing}
         # Model cycles this run has started work on.
         self.run_cycles = set()
-        # Models a faster helper is working on: the GitHub runner takes their latest ready lead,
-        # so the helper fills the front in order and the runner's slower leads are the late ones.
+        # Models both pools work on: a pool measured clearly slower takes their latest ready lead, so its
+        # leads are the late ones. Until then both work from the front. The GitHub runner used to start at the
+        # tail, from the time the helper was a faster laptop: with two equal runners its finished late leads
+        # waited behind the few the helper prepares at once (AIFS 18Z on 2026-12-29, up to 10 minutes).
         self.tail_models = frozenset()
-        # Recent seconds from claim to finish of successful leads, by pool and model. When the
-        # runner proves clearly faster on a tail model, it takes the front and the helper the tail.
+        # Recent seconds from claim to finish of successful leads, by pool and model, and the slower pool
+        # ("local" or "remote") of the models where one is.
         self.claimed_at = {}
         self.lead_seconds = {"local":{},"remote":{}}
-        self.helper_tail = set()
+        self.tail_pool = {}
         # Models whose leads the helper takes over when the GitHub runner cannot fetch their inputs. On
         # 2026-12-24 a runner with a slow line to DWD kept ICON +48 h for 32 minutes: each failed try kept
         # the lead from the helper for 3 more minutes while the next try started after one, and the leads
@@ -562,9 +566,8 @@ class LeadQueue:
 
         models limits the choice to those models. Within a priority, models outside shared come
         first; a model with leads handed over to the helper does not count as shared. A pool takes a
-        model's earliest ready lead, except that the GitHub runner takes the latest one of a
-        tail_models model, which the faster helper works through from the front.
-        front_pools() hands the front of such a model to the runner when it measures clearly faster."""
+        model's earliest ready lead, or the latest one of a tail_models model on which front_pools()
+        measured it clearly slower than the other pool."""
         candidates = self._candidates(active,preparing,remote)
         if models is not None:
             candidates = (item for item in candidates if item[2] in models)
@@ -582,8 +585,8 @@ class LeadQueue:
             if others and yielding and min(others) <= min(yielding):
                 candidates = [item for item in candidates if item[2] not in yield_models]
         shared = frozenset(shared)-{model for model,_,_ in self.handed_over}
-        tail = (self.tail_models & self.helper_tail if remote
-                else self.tail_models - self.helper_tail)
+        pool = "remote" if remote else "local"
+        tail = {model for model in self.tail_models if self.tail_pool.get(model) == pool}
         chosen = min(candidates,key=lambda item:(item[0],item[2] in shared,item[1],
                                                  -item[3]["hour"] if item[2] in tail else item[3]["hour"]),default=None)
         if chosen is None:
@@ -612,22 +615,25 @@ class LeadQueue:
 
     @_queue_locked
     def front_pools(self):
-        """{model: pool that takes the front} for tail_models; the other pool takes the latest lead.
+        """{model: pool that takes the front, or "both"} for tail_models; a slower pool takes the latest lead.
 
-        The helper keeps the front until both pools have FRONT_SAMPLES recent leads of the model
-        and the runner's median is under FRONT_MARGIN of the helper's; it gets the front back
-        only when its own median is under FRONT_MARGIN of the runner's."""
+        Both start at the front. With FRONT_SAMPLES recent leads of the model from each, the pool whose
+        median is clearly longer (FRONT_MARGIN) goes to the tail, until it is about as fast (FRONT_RELEASE)."""
         for model in self.tail_models:
-            local = self.lead_seconds["local"].get(model,())
-            remote = self.lead_seconds["remote"].get(model,())
-            if len(local) < FRONT_SAMPLES or len(remote) < FRONT_SAMPLES:
+            medians = {}
+            for pool in ("local","remote"):
+                times = self.lead_seconds[pool].get(model,())
+                if len(times) >= FRONT_SAMPLES:
+                    medians[pool] = statistics.median(times)
+            if len(medians) < 2:
                 continue
-            local, remote = statistics.median(local), statistics.median(remote)
-            if model not in self.helper_tail and local < FRONT_MARGIN*remote:
-                self.helper_tail.add(model)
-            elif model in self.helper_tail and remote < FRONT_MARGIN*local:
-                self.helper_tail.discard(model)
-        return {model:"local" if model in self.helper_tail else "remote" for model in self.tail_models}
+            fast,slow = sorted(medians,key=medians.get)
+            if medians[fast] < FRONT_MARGIN*medians[slow]:
+                self.tail_pool[model] = slow
+            elif self.tail_pool.get(model) == fast or medians[fast] >= FRONT_RELEASE*medians[slow]:
+                self.tail_pool.pop(model,None)
+        other = {"local":"remote","remote":"local"}
+        return {model:other.get(self.tail_pool.get(model),"both") for model in self.tail_models}
 
     @_queue_locked
     def operational_waiting(self, active=()):
@@ -679,7 +685,7 @@ class LeadQueue:
         usual = self.lead_seconds["remote"].get(target["model"],())
         if (pool != "local" or error.get("reason") not in TRANSFER_REASONS
                 or target["model"] not in self.takeover_models or identity in self.remote_excluded
-                or target["model"] in self.helper_tail or not self._helper_may_draw(identity)
+                or self.tail_pool.get(target["model"]) == "remote" or not self._helper_may_draw(identity)
                 or len(usual) < HANDOVER_SAMPLES or spent < statistics.median(usual)):
             return False
         # The input is there, so the lead stays ready, and no retry pause of the runner holds it back.

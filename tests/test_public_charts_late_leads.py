@@ -112,6 +112,21 @@ class LeaseAnswerTests(Clocked):
         helper.queue.finished(target,staged["error"])
         helper.consume(target,staged)
 
+    def test_both_sides_accept_a_lead_for_each_of_eight_workers(self):
+        self.helper.memory_budget.configure_pipeline(4,4)
+        self.queue = LeadQueue([{"model":"aifs","cycle":"2026122918","hour":h} for h in range(0,31,3)],set(),100)
+        self.queue.model_parallel_limit = 7  # as execute_leads sets it for four render and four prepare workers
+        broker = self.coordinator(self.queue,{"aifs"},lambda target,staged:None)
+        for _ in range(6):
+            self.helper.tick()
+            broker.tick()
+            self.now += 5
+        self.helper.tick()
+        self.assertEqual(broker.capacity,8)
+        self.assertEqual([target["hour"] for target in self.helper.targets()],list(range(0,22,3)))
+        self.assertFalse(broker.disabled)
+        self.assertFalse(self.named("helper_channel_retry"))
+
     def run_until(self, end, coordinator_every):
         broker = self.coordinator(self.queue,{"ecmwf"},lambda target,staged:None)
         start = self.now
@@ -298,7 +313,7 @@ class HandoverTests(Clocked):
         excluded = self.queue()
         excluded.exclude_remote(self.lead)
         front = self.queue()
-        front.helper_tail.add("icon")
+        front.tail_pool["icon"] = "remote"
         for name,queue,options in (("helper as slow",self.queue(usual=(130,150)),{}),
                                    ("one helper lead only",self.queue(usual=(80,)),{}),
                                    ("input not posted",self.queue(),{"reason":"not_posted"}),

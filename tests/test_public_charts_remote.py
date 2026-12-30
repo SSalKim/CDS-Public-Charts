@@ -517,14 +517,14 @@ class HelperModelTests(unittest.TestCase):
         self.heartbeat(broker,capacity=1)
         self.assertEqual([lease["target"] for lease in broker.leases.values()],[target("ukmo")])
 
-    def test_on_a_shared_model_the_helper_takes_the_front_and_the_runner_the_tail(self):
+    def test_on_a_shared_model_both_pools_start_from_the_front(self):
         broker = self.broker([target("aifs",h) for h in (0,6,12,18)],models={"aifs"})
         self.assertEqual(self.queue.next(set()),target("aifs"))
         self.heartbeat(broker,capacity=1)
         self.assertEqual([lease["target"] for lease in broker.leases.values()],[target("aifs",6)])
-        self.assertEqual(self.queue.next(set()),target("aifs",18))
+        self.assertEqual(self.queue.next(set()),target("aifs",12))
 
-    def test_runner_works_from_the_tail_only_of_proven_helper_models_while_the_helper_runs(self):
+    def test_a_model_is_split_only_while_the_helper_runs_and_is_proven_on_it(self):
         broker = self.broker([target("aifs",h) for h in (0,6)]+[target("cmc",0)],models={"aifs"},trial_models={"cmc"})
         self.assertEqual(self.queue.tail_models,frozenset())
         self.heartbeat(broker,capacity=2)
@@ -786,6 +786,19 @@ class ActionRoleTests(unittest.TestCase):
                 sampler.return_value.finish.return_value={}
                 self.assertEqual(helper.run(),0)
                 execute.assert_called_once()
+
+    def test_a_github_helper_prepares_four_leads_at_once_and_a_laptop_two(self):
+        from public_charts_helper import ComputeHelper
+        for runner,workers in (("github-hosted",4),("self-hosted",2)):
+            with self.subTest(runner),patch.dict("os.environ",{"RUNNER_ENVIRONMENT":runner}), \
+                 patch("public_charts_helper.LaptopLease") as lease,patch("public_charts_helper.ResourceSampler") as sampler, \
+                 patch("public_charts_helper.execute_leads") as execute,patch("sys.stdout",new_callable=io.StringIO):
+                helper=ComputeHelper(FakeArtifacts(),SESSION,SHA,"unused",4)
+                lease.return_value.acquire.return_value=True
+                sampler.return_value.finish.return_value={}
+                with patch.object(helper,"tick"):
+                    self.assertEqual(helper.run(),0)
+                self.assertEqual(execute.call_args.kwargs["prepare_workers"],workers)
 
     def test_helper_still_stops_on_stale_control_deadline_and_safety_caps(self):
         from public_charts_helper import ComputeHelper

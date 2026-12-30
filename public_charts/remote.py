@@ -23,6 +23,8 @@ from .parallel import TRANSFER_REASONS, child_path, model_workspace
 SCHEMA = 1
 HEARTBEAT_SECONDS = 30
 LOST_HELPER_SECONDS = 90
+# Leads a helper may hold at once: one for each of its workers (four render, up to four prepare).
+MAX_HELPER_LEADS = 8
 STARTUP_SECONDS = 180
 LEASE_SECONDS = 600
 PROGRESS_GRACE_SECONDS = 360
@@ -56,7 +58,7 @@ FINISH_MARGIN = 1.2
 # Models a GitHub-hosted helper may take unless the repository variable says otherwise. AIFS and
 # UKMO worked there in run 1499; CMC (slow first mirror) and GFS (no accumulation prefix cache) did not.
 HOSTED_HELPER_MODELS = "aifs,ukmo"
-# Models both pools work through from the front, never split into a front and a tail. ECMWF 06/18Z posts
+# Models both pools always work through from the front, even when one is slower. ECMWF 06/18Z posts
 # every lead at once, so leads drawn from the tail would only wait at the publish order gate until the two
 # pools meet. ECMWF 00/12Z never goes to the helper (APIHUB inputs), so a split would leave the GitHub
 # runner alone drawing the last lead first.
@@ -453,13 +455,13 @@ class RemoteCoordinator:
         changed = False
         validate_message(message,self.session,self.code_sha)
         if message.get("kind") == "heartbeat":
-            if files or type(message.get("capacity")) is not int or not 0 <= message["capacity"] <= 6:
+            if files or type(message.get("capacity")) is not int or not 0 <= message["capacity"] <= MAX_HELPER_LEADS:
                 raise ValueError("Invalid helper capacity")
             at = float(message.get("generated_at",0))
             active, heavy_capacity = message.get("active",[]), message.get("heavy_capacity",message["capacity"])
             if (not math.isfinite(at) or at > now+30 or at < self.started-30
                     or type(heavy_capacity) is not int or not 0 <= heavy_capacity <= message["capacity"]
-                    or not isinstance(active,list) or len(active) > 6
+                    or not isinstance(active,list) or len(active) > MAX_HELPER_LEADS
                     or any(not isinstance(token,str) or not re.fullmatch(r"[a-f0-9]{32}",token) for token in active)):
                 raise ValueError("Invalid helper heartbeat time")
             self.last_heartbeat = max(self.last_heartbeat or 0,min(now,at))
@@ -472,7 +474,7 @@ class RemoteCoordinator:
             self.trial_target = trial if not self.capacity and not active and now-at <= 45 else None
             waiting, released = message.get("waiting",[]), message.get("released",[])
             for tokens in (waiting,released):
-                if (not isinstance(tokens,list) or len(tokens) > 6 or len(tokens) != len(set(tokens))
+                if (not isinstance(tokens,list) or len(tokens) > MAX_HELPER_LEADS or len(tokens) != len(set(tokens))
                         or any(not isinstance(token,str) or not re.fullmatch(r"[a-f0-9]{32}",token) for token in tokens)
                         or set(tokens) & self.reported_active):
                     raise ValueError("Invalid helper waiting acknowledgement")
@@ -628,7 +630,7 @@ class RemoteCoordinator:
                 self.proven_models() & (self.assignable_models(now) or frozenset())
                 if self.capacity and now < self.deadline and self.can_assign() else frozenset())
             for model,pool in sorted(self.queue.front_pools().items()):
-                if self.front_pools.get(model,"remote") != pool:
+                if self.front_pools.get(model,"both") != pool:
                     self.emit({"event":"lead_front_pool_changed","model":model,"front":pool,
                                **self.queue.lead_time_medians(model)})
                 self.front_pools[model] = pool
