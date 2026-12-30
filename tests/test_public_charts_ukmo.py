@@ -168,8 +168,10 @@ class UkmoDiagnosticsTests(unittest.TestCase):
         from public_charts import ukmo
         from public_charts.extended_sources import DiagnosticDeferred
         from public_charts.sources import NotReady
+        cut=requests.exceptions.ChunkedEncodingError("Connection broken: IncompleteRead")   # run 2995, 12-30
         slow,busy,missing=requests.ReadTimeout("source delay"),self.source_response(503),self.source_response(404)
         cases=(([slow,missing],NotReady,2,None),([busy,slow,missing],NotReady,3,None),([missing],NotReady,1,None),
+               ([cut,missing],NotReady,2,None),([cut]*9,SourceDeferred,ukmo.REQUEST_ATTEMPTS,None),
                ([slow]*9,SourceDeferred,ukmo.REQUEST_ATTEMPTS,None),([slow]*9,DiagnosticDeferred,1,1))
         for answers,expected,calls,deadline in cases:
             with self.subTest(calls=calls,expected=expected.__name__),tempfile.TemporaryDirectory() as root:

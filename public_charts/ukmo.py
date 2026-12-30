@@ -212,7 +212,8 @@ class NativeReader:
                             break
                         reason=f"http_{response.status_code}"
                         response.close()
-                    except (requests.ConnectionError,requests.Timeout) as error:
+                    except (requests.ConnectionError,requests.Timeout,requests.exceptions.ChunkedEncodingError) as error:
+                        # The last one, a transfer cut half-way, is not a ConnectionError in requests.
                         reason=type(error).__name__
                     print(json.dumps({"event":"ukmo_source_retry","model":"ukmo","cycle":reader.cycle,"hour":hour,
                                       "parameter":token,"error":reason,"attempt":attempt}),flush=True)
