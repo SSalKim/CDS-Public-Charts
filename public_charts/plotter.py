@@ -43,7 +43,7 @@ from .hatching import STRANDS, even_hatches
 from .chart_style import (legend_box, map_spec, heading_style, source_note_alpha, STYLE_VERSION, CENTER_MARKER_SIZE, CENTER_MARKER_WIDTH, UPPER_CENTER_COLORS, BARB_LENGTH,
                          ISOTACH_LEVELS, ISOTACH_COLORS, THETA_LEVELS, THETA_COLORS, barb_stride,
                          center_parameters, numeric_extrema_parameters, BARB_WIDTH, BARB_SIZES, contour_steps, surface_steps, upper_level,
-                         kma_center_rule, kma_numeric_rule,
+                         kma_center_rule, kma_numeric_rule, window_rule,
                          DEPRESSION_LEVELS, DEPRESSION_COLORS, PW_LEVELS_SHADED, PW_COLORS, PW_LINE_LEVELS,
                          MOISTURE_ISOBARS, DEWPOINT_LINES, MOISTURE_CENTER_COLORS, MOISTURE_ISOBAR_COLORS, PW_EXTREMA_COLOR,
                          DEWPOINT_SMOOTH_KM, DEPRESSION_EDGE,
@@ -59,6 +59,7 @@ from .chart_style import (legend_box, map_spec, heading_style, source_note_alpha
                          KIM_LOOK_COASTS,KIM_LOOK_EDGE_NAMES,KIM_LOOK_GRID_DASHES,KIM_LOOK_HATCH_WIDTH,KIM_LOOK_STREAM_DENSITY,
                          KIM_LOOK_ARROW_LATTICE,KIM_LOOK_THETA_COLORS)
 from . import kim_map
+from .window_extrema import window_extrema
 from .dates import parse_cycle
 from .policy import WINTER_REGION_CUTOVER, kma_style, model_smoothing
 from .streamlines import streamlines as fast_streamlines
@@ -1379,7 +1380,16 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
                 return result
 
             shown = []
-            for mark, high, color in modes:
+            window = window_rule(domain, kind, cycle, profile)
+            for mark, high, color in modes if window else ():
+                for row, col, actual in window_extrema(value, arrays["latitude"], arrays["longitude"], projection, domain,
+                                                       window, high, valid_mask):
+                    point = annotation_point(row, col, edge=True)
+                    if point is None or (contour_filter is not None and quality_kind is not None and
+                                         contour_filter(np.array([[point[0], point[1]]]), actual, quality_kind)):
+                        continue
+                    shown.append((mark, color, (0., row, col, actual)))
+            for mark, high, color in () if window else modes:
                 found = usable(high, rule["prominence"])
                 kept = spaced_centers(found, arrays["latitude"], arrays["longitude"], rule["spacing_km"], rule["limit"])
                 if kind == "pressure" and not high:
@@ -1394,7 +1404,7 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
                 shown += [(mark, color, item) for item in kept]
             # A region with no centre at all may show up to two weaker ones (half the prominence),
             # but only far from every centre already drawn, of either kind.
-            extras = sorted(((item, mark, color) for mark, high, color in modes
+            extras = [] if window else sorted(((item, mark, color) for mark, high, color in modes
                              for item in usable(high, rule["prominence"] * rule["sparse_relief"])),
                             key=lambda entry: entry[0][0], reverse=True)
             added = 0
@@ -1477,7 +1487,12 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
             settings = kma_numeric_rule(domain, kind, look) if kma else numeric_extrema_parameters(domain, kind, model_id if public else None)
             selected=base_grid if grid is None else grid
             modes = (True,) if kind in ("precipitation", "precipitable_water") else (True, False)
-            candidates = [(*item, high) for high in modes for item in
+            window = window_rule(domain, kind, cycle, profile)
+            if window:
+                settings = {"minimum": 0, "spacing_px": 0}
+            candidates = [(abs(item[2]), *item, high) for high in modes for item in
+                          window_extrema(value, selected["latitude"], selected["longitude"], projection, domain, window,
+                                         high, valid_mask)] if window else [(*item, high) for high in modes for item in
                           extrema_candidates(value, selected["latitude"], selected["longitude"],
                                              settings["radius"], settings["prominence"], high,valid_mask,
                                              smooth_km=settings.get("smooth_km") if kma else None)]

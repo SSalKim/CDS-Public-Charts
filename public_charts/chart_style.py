@@ -468,6 +468,27 @@ MOISTURE_ISOBAR_COLORS = {"anlsfc": "#0000cd", "anltpw": "#0000ff"}
 PW_EXTREMA_COLOR = "#0000ff"
 
 
+# KMA's own rule (user, 2026-12-31): the highest or lowest point of a square window on KMA's map grid, see window_extrema.
+# cells is the window's half width (40 km a cell on the Asia map, 20 km on the Korea map), passes the light smoothing
+# before it, lowest the smallest number printed.
+WINDOW_RULES_CUTOVER = "2026123100"
+WINDOW_RULES = {
+    "asia": {"pressure": {"cells": 17, "passes": 12, "lowest": None}, "height": {"cells": 21, "passes": 12, "lowest": None},
+             "temperature": {"cells": 21, "passes": 12, "lowest": None}, "vorticity": {"cells": 17, "passes": 6, "lowest": None},
+             "precipitation": {"cells": 9, "passes": 0, "lowest": .75}},
+    "hkor": {"pressure": {"cells": 4, "passes": 1, "lowest": None}, "height": {"cells": 4, "passes": 1, "lowest": None},
+             "temperature": {"cells": 4, "passes": 1, "lowest": None}, "vorticity": {"cells": 5, "passes": 1, "lowest": None},
+             "wind": {"cells": 5, "passes": 1, "lowest": None}, "precipitation": {"cells": 4, "passes": 0, "lowest": .5}},
+}
+
+
+def window_rule(domain, kind, cycle, profile=PUBLIC_PROFILE):
+    """The window rule of a field, or None where the older rules below stay in use."""
+    if profile != PUBLIC_PROFILE or cycle is None or cycle < WINDOW_RULES_CUTOVER:
+        return None
+    return WINDOW_RULES[domain].get(kind)
+
+
 def kma_center_rule(domain, kind):
     return KMA_CENTER_RULES[domain][kind]
 

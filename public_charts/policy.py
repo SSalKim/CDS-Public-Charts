@@ -3,7 +3,7 @@ from datetime import datetime, timedelta, timezone
 import re
 
 from .dates import parse_cycle
-from .chart_style import ASIA_LAYOUT_CUTOVER
+from .chart_style import ASIA_LAYOUT_CUTOVER, WINDOW_RULES_CUTOVER
 
 # ECMWF keeps up to 9 six-hourly cycles, and retention_current removes any older than 48 h.
 RETENTION = {"aifs": 9, "gfs": 9, "aigfs": 9, "cmc": 5, "ecmwf": 9, "ecmwf01": 9, "icon": 9, "ukmo": 9}
@@ -236,12 +236,17 @@ def weathernext_snow(cycle):
     return cycle>=WEATHERNEXT_SNOW_CUTOVER
 
 
+# Centres and extreme values by KMA's window rule (chart_style.WINDOW_RULES); a cycle that began before the merge is drawn again.
+WINDOW_RULES_RENDER_STEP = 25600
+
+
 def render_version(cycle,model=None,product=None,domain=None):
     base=_layout_render_version(cycle,model,product,domain)
     return (base+(PALETTE_RENDER_STEP if palette_enabled(cycle) else 0)
             +(GFS_OWN_GRIDS_RENDER_STEP if gfs_own_grids(model,cycle) and (product in SURFACE_PRODUCTS or
               product!="surfce" and winter_composite(cycle,model,product,domain)) else 0)
             +(KMA_STYLE_RENDER_STEP if kma_style(cycle) else 0)
+            +(WINDOW_RULES_RENDER_STEP if cycle>=WINDOW_RULES_CUTOVER else 0)
             +(SMOOTHING_RENDER_STEP if model_smoothing(cycle) else 0)
             +(UKMO_BELOW_GROUND_RENDER_STEP if model=="ukmo" and ukmo_below_ground(cycle) else 0)
             +(KMA_SNOW_WINDOW_RENDER_STEP if kma_snow_window(cycle) and product!="surfce"
