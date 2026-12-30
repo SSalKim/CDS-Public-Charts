@@ -56,7 +56,7 @@ FINISH_MARGIN = 1.2
 # Models a GitHub-hosted helper may take unless the repository variable says otherwise. AIFS and
 # UKMO worked there in run 1499; CMC (slow first mirror) and GFS (no accumulation prefix cache) did not.
 HOSTED_HELPER_MODELS = "aifs,ukmo"
-# Models both pools work through from the front, never split into a front and a tail. ECMWF 06/18Z posts
+# Models both pools always work through from the front, even when one is slower. ECMWF 06/18Z posts
 # every lead at once, so leads drawn from the tail would only wait at the publish order gate until the two
 # pools meet. ECMWF 00/12Z never goes to the helper (APIHUB inputs), so a split would leave the GitHub
 # runner alone drawing the last lead first.
@@ -628,7 +628,7 @@ class RemoteCoordinator:
                 self.proven_models() & (self.assignable_models(now) or frozenset())
                 if self.capacity and now < self.deadline and self.can_assign() else frozenset())
             for model,pool in sorted(self.queue.front_pools().items()):
-                if self.front_pools.get(model,"remote") != pool:
+                if self.front_pools.get(model,"both") != pool:
                     self.emit({"event":"lead_front_pool_changed","model":model,"front":pool,
                                **self.queue.lead_time_medians(model)})
                 self.front_pools[model] = pool

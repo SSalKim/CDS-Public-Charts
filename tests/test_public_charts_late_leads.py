@@ -298,7 +298,7 @@ class HandoverTests(Clocked):
         excluded = self.queue()
         excluded.exclude_remote(self.lead)
         front = self.queue()
-        front.helper_tail.add("icon")
+        front.tail_pool["icon"] = "remote"
         for name,queue,options in (("helper as slow",self.queue(usual=(130,150)),{}),
                                    ("one helper lead only",self.queue(usual=(80,)),{}),
                                    ("input not posted",self.queue(),{"reason":"not_posted"}),
