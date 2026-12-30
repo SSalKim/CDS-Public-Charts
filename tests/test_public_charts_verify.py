@@ -69,7 +69,7 @@ class AsosTest(unittest.TestCase):
         rows = obs.parse_asos(ASOS_TEXT)
         when = datetime(2026, 12, 18, 3, tzinfo=UTC)
         self.assertEqual(rows[when, 108], {"ta": 3.5, "td": -5.0, "ps": 1020.5, "ws": 2.0, "wd": 40.0, "rn": 0.0,
-                                          "sd3": None, "sdt": None})
+                                          "sd3": None, "sdt": None, "rnd": 0.0})
         self.assertIsNone(rows[when, 159]["ta"])  # 80 C is outside the limits
         self.assertEqual(rows[when, 159]["wd"], 80.0)
         self.assertEqual(rows[when, 159]["rn"], 1.5)
@@ -133,6 +133,15 @@ class PeriodAndStatsTest(unittest.TestCase):
         first = rows[datetime(2026, 12, 18, 0, tzinfo=UTC), 108]
         self.assertEqual((first["ta"], first["sd3"], first["sdt"]), (3.5, 1.2, 3.0))
         self.assertIsNone(rows[datetime(2026, 12, 18, 1, tzinfo=UTC), 108]["sd3"])  # 10 KST: not a 3-hourly report
+
+    def test_rain_of_the_day_is_kept_as_reported(self):
+        # Ulleungdo 12-26: RN only every 3 h, RN_DAY every hour; the 00 KST row still holds the day before.
+        line = "{} 115 18  2.0   -9   -9.0  -9  1010.0 1020.5 -9 -9.0  {}  -5.0  50.0   4.0  {}  {}  -9.0  -9.0  -9.0  -9.0  -9.0 -9 -9 -"
+        rows = obs.parse_asos("\n".join(line.format(*row) for row in (
+            ("202612260000", "1.0", "7.9", "15.6"), ("202612260100", "1.0", "-9.0", "1.8"),
+            ("202612280100", "1.0", "-9.0", "-9.0"), ("202612280200", "-99.9", "-9.0", "-9.0"))))
+        self.assertEqual([(row["rn"], row["rnd"]) for row in rows.values()],
+                         [(7.9, 15.6), (0.0, 1.8), (0.0, 0.0), (None, None)])
 
     def test_sts_ta_csv(self):
         text = """#  YMD               : 시각(년월일)
@@ -806,6 +815,37 @@ class ObsOutageTest(unittest.TestCase):
             self.assertEqual((index(storage)["rev"], index(storage)["complete"]), (obs.ASOS_REV, True))
             self.assertEqual(job.get_gz(storage, old["key"])["hours"]["00"], {"108": [2.0]})
             self.assertNotIn("20261218", run())
+
+    def test_many_outdated_days_come_a_week_at_a_time(self):
+        days = [f"202612{n:02}" for n in range(1, 18)]
+        with tempfile.TemporaryDirectory() as root:
+            storage = collector.LocalStorage(root)
+            old = {day: {"key": job.day_key("asos", day), "hours": 24, "complete": True, "rev": obs.ASOS_REV - 1} for day in days}
+            collector.put_json(storage, job.INDEX_KEY, {"format": 1, "obs": {"asos": old}}, "no-cache")
+            record = lambda day: {"format": 1, "date": day, "columns": ["ta"], "failed_hours": [],
+                                  "hours": {f"{hour:02}": {"108": [2.0]} for hour in range(24)}}
+            weeks, single = [], []
+
+            def week(session, key, first, last, **_):
+                weeks.append((first, last))
+                if first == "20261215" and len(weeks) == 3:
+                    raise obs.ObsError("HTTP 504")
+                return {day: record(day) for day in days if first <= day <= last}
+
+            def run():
+                weeks_before = len(weeks)
+                single.clear()
+                with mock.patch.object(obs, "asos_days", week), \
+                        mock.patch.object(obs, "asos_day", lambda session, key, day, **_: single.append(day) or record(day)), \
+                        mock.patch.object(obs, "sonde_day", side_effect=obs.ObsError("down")), \
+                        mock.patch.object(obs, "ta_stats", return_value={}):
+                    job.Verifier(storage, session=object(), auth_key="k", now=datetime(2026, 12, 26, 5, tzinfo=UTC),
+                                 emit=lambda event: None).run(steps=("obs",))
+                stored = json.loads(storage.get(job.INDEX_KEY))["obs"]["asos"]
+                return weeks[weeks_before:], [day for day in days if stored[day]["rev"] == obs.ASOS_REV]
+            self.assertEqual(run(), ([("20261201", "20261207"), ("20261208", "20261214"), ("20261215", "20261217")], days[:14]))
+            self.assertEqual(single, ["20261224", "20261225", "20261226"])
+            self.assertEqual(run(), ([("20261215", "20261217")], days))
 
     def test_an_unreachable_host_is_no_error_and_changes_nothing(self):
         with tempfile.TemporaryDirectory() as root:
