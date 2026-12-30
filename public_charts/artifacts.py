@@ -16,6 +16,7 @@ import requests
 
 MAX_ARCHIVE_BYTES = 64 * 1024 * 1024
 MAX_METADATA_BYTES = 1024 * 1024
+MAX_FILES = 24
 # run id-attempt, plus -N for a helper the coordinator relaunched within the same run.
 SESSION_PATTERN = re.compile(r"[1-9][0-9]*-[1-9][0-9]*(?:-[1-9][0-9]*)?\Z")
 BUDGET_LOG_SECONDS = 300
@@ -158,7 +159,7 @@ class GitHubArtifacts:
         with tempfile.TemporaryDirectory(prefix="chart-transfer-") as directory:
             root = Path(directory)
             metadata = json.dumps(manifest, allow_nan=False).encode("utf-8")
-            if len(metadata) > MAX_METADATA_BYTES or len(files or {}) > 24:
+            if len(metadata) > MAX_METADATA_BYTES or len(files or {}) > MAX_FILES:
                 raise ArtifactError("Transfer metadata exceeds its limit")
             (root / "manifest.json").write_bytes(metadata)
             size = len(metadata)

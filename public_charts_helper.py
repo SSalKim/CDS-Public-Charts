@@ -9,7 +9,7 @@ import time
 from threading import RLock
 
 from public_charts.artifacts import ArtifactError, GitHubArtifacts, validate_session
-from public_charts import input_cache, laptop
+from public_charts import grib_stage, input_cache, laptop
 from public_charts.parallel import LeadQueue, execute_leads
 from public_charts.remote import (HEARTBEAT_SECONDS, MAX_HELPER_LEADS, POLL_SECONDS, SCHEMA, identity,
                                   image_size, pack_bundle, target_keys, validate_message)
@@ -298,7 +298,8 @@ class ComputeHelper:
         key = identity(target)
         if key in self.waiting:
             previous = self.waiting[key][1]
-            staged = {**staged,"artifacts":previous["artifacts"]+staged["artifacts"]}
+            kept = {name:previous[name] for name in ("hand_over","fields") if previous.get(name)}
+            staged = {**kept,**staged,"artifacts":previous["artifacts"]+staged["artifacts"]}
         self.waiting[key] = (target,staged,time.time())
         if len(staged["artifacts"]) >= 4 or not staged.get("partial"):
             self.flush(key)
@@ -396,6 +397,8 @@ def main():
     args = parser.parse_args()
     if any(name.startswith(("PUBLIC_CHARTS_DRIVE", "PUBLIC_CHARTS_R2")) for name in os.environ):
         raise RuntimeError("Compute helper must not receive Drive or R2 credentials")
+    # What the guidance needs of each lead goes back with the images (grib_stage.Spool).
+    os.environ[grib_stage.SPOOL_ENV] = str(args.workdir.resolve()/"grib-spool")
     workers = 2 if args.smoke else worker_count()
     return ComputeHelper(GitHubArtifacts(),args.session,args.code_sha,args.workdir,workers,smoke=args.smoke).run()
 

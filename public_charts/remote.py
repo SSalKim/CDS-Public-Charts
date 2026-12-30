@@ -16,7 +16,7 @@ import uuid
 from PIL import Image
 
 from . import policy
-from .artifacts import ArtifactError, validate_session
+from .artifacts import MAX_FILES, ArtifactError, validate_session
 from .chart_style import public_image_size, winter_composite_size
 from .parallel import TRANSFER_REASONS, child_path, model_workspace
 
@@ -137,6 +137,12 @@ def pack_bundle(lease, target, staged):
         digest = hashlib.sha256(data).hexdigest()
         files[digest + ".npz"] = path
         message["hand_over"] = {"hour": staged["hand_over"]["hour"], "sha256": digest, "size": len(data)}
+    if staged.get("fields") and len(files) < MAX_FILES:     # the images come first
+        path = Path(staged["fields"]["path"])
+        data = path.read_bytes()
+        digest = hashlib.sha256(data).hexdigest()
+        files[digest + ".npz"] = path
+        message["fields"] = {"sha256": digest, "size": len(data)}
     return message, files
 
 
@@ -197,13 +203,27 @@ def import_bundle(message, files, lease, work):
         handed = {"hour": handed.get("hour"),
                   "fields": read_hand_over(data,target["model"],target["cycle"],target["hour"],handed.get("hour"))}
         used.add(filename)
+    fields = message.get("fields")
+    if fields is not None:
+        if not isinstance(fields,dict) or not re.fullmatch(r"[a-f0-9]{64}",str(fields.get("sha256"))):
+            raise ValueError("Invalid helper field record")
+        filename = fields["sha256"]+".npz"
+        data = files.get(filename)
+        if data is None or len(data) != fields.get("size") or hashlib.sha256(data).hexdigest() != fields["sha256"]:
+            raise ValueError("Helper field integrity failure")
+        used.add(filename)
+        from .grib_stage import read_bundle
+        try:
+            fields = read_bundle(data,*identity(target))
+        except Exception:       # the guidance downloads them itself; the images are good
+            fields = {}
     if set(files) != used:
         raise ValueError("Undeclared files in helper bundle")
     error = message.get("error")
     if error is not None and (not isinstance(error,dict) or not isinstance(error.get("type"),str)
                               or type(error.get("pending")) is not bool):
         raise ValueError("Invalid helper error record")
-    return {"artifacts": artifacts, "result": message.get("result",{}), "error": error, "hand_over": handed,
+    return {"artifacts": artifacts, "result": message.get("result",{}), "error": error, "hand_over": handed, "fields": fields,
             "partial": bool(message.get("partial")), "pid": None,
             "render_seconds": message.get("render_seconds",0), "prefetch_seconds": message.get("prefetch_seconds",0)}
 
@@ -519,6 +539,14 @@ class RemoteCoordinator:
                     self.stage.keep(lease["target"]["model"],lease["target"]["cycle"],handed["hour"],handed["fields"])
                     self.stage.flush()
                     self.staging = True
+                fields = staged.pop("fields")
+                if fields == {}:
+                    self.emit({"event":"helper_fields_refused",**lease["target"]})
+                if fields and self.stage is not None:
+                    for hour, entries in fields.items():
+                        self.stage.keep(lease["target"]["model"],lease["target"]["cycle"],hour,entries)
+                    self.stage.flush()
+                    self.staging = True
                 if staged["artifacts"] and now <= lease["expires_at"]:
                     lease["expires_at"] = min(max(lease["expires_at"],now+PROGRESS_GRACE_SECONDS),lease["hard_expires_at"])
                     changed = True
@@ -529,7 +557,8 @@ class RemoteCoordinator:
                                        "reason":"helper_incomplete_output"}
                 self.consume(lease["target"],staged)
                 self.emit({"event":"helper_bundle_received",**lease["target"],"lease":lease["id"],
-                           "images":len(staged["artifacts"]),"partial":staged["partial"]})
+                           "images":len(staged["artifacts"]),"partial":staged["partial"],
+                           "fields":sum(map(len,(fields or {}).values()))})
                 if not staged["partial"]:
                     error=staged["error"] or {}
                     retry=(lease["target"]["model"]=="icon" and error.get("pending")
