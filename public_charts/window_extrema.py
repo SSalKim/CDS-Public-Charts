@@ -4,6 +4,8 @@ KMA puts a field on a square grid on the map (40 km on the Asia map, 20 km on th
 its file names), smooths it lightly and marks every point that is the highest or lowest of a square window around it.
 There is no condition on depth or spacing. The window ends at the map, whose outermost points are never marked. Read off
 KMA's ECMWF charts (2026122400 and 2026122800, +24 and +96 h).
+
+closed_lows is ours, not KMA's: a typhoon beside a deeper low keeps its L.
 """
 from functools import lru_cache
 
@@ -72,4 +74,44 @@ def window_extrema(value, latitude, longitude, projection, domain, rule, high, v
             continue
         taken.append((p, q))
         found.append((int(first+row), int(left+column), actual))
+    if "closed_low" in rule and not high:
+        found += closed_lows(np.where(valid, value, np.nan), latitude, longitude, rule["closed_low"], found)
     return sorted(found, key=lambda item: -sign*item[2])
+
+
+def _distance_km(lat, lon, lats, lons):
+    lat, lats = np.deg2rad(lat), np.deg2rad(lats)
+    part = np.sin((lats-lat)/2)**2+np.cos(lat)*np.cos(lats)*np.sin(np.deg2rad(lons-lon)/2)**2
+    return 2*6371*np.arcsin(np.sqrt(np.clip(part, 0, 1)))
+
+
+def closed_lows(value, latitude, longitude, rule, marked):
+    """[(row, column, value)] of small deep lows, such as typhoons, that ``marked`` leaves out."""
+    south, north = rule["latitudes"]
+    # Only the rows that count, with room for the circle.
+    rows = np.flatnonzero((latitude >= south-4) & (latitude <= north+4))
+    if not len(rows):
+        return []
+    first, value = rows[0], value[rows[0]:rows[-1]+1]
+    marked = [(row-first, column, actual) for row, column, actual in marked if rows[0] <= row <= rows[-1]]
+    latitude = latitude[rows[0]:rows[-1]+1]
+    reach = [max(1, int(round(1.5/np.median(np.abs(np.diff(axis)))))) for axis in (latitude, longitude)]
+    size = [2*n+1 for n in reach]
+    filled = np.where(np.isfinite(value), value, np.inf)
+    lowest = (np.isfinite(value) & (filled == minimum_filter(filled, size=size, mode="nearest")) &
+              (filled < maximum_filter(filled, size=size, mode="nearest")))   # not in a flat field
+    lowest &= ((latitude >= south) & (latitude <= north))[:, None]
+    lowest &= ~((latitude > rule["inland"][0])[:, None] & (longitude % 360 < rule["inland"][1])[None, :])
+    bearing = np.deg2rad(np.arange(0, 360, 15))
+    kept = list(marked)
+    for row, column in sorted(np.argwhere(lowest).tolist(), key=lambda cell: value[cell[0], cell[1]]):
+        lat, lon, actual = latitude[row], longitude[column], float(value[row, column])
+        if any(_distance_km(lat, lon, latitude[r], longitude[c]) < rule["apart_km"] for r, c, _ in kept):
+            continue
+        degrees = np.rad2deg(rule["ring_km"]/6371)
+        r, inside_rows = _positions(latitude, lat+degrees*np.cos(bearing))
+        c, inside_columns = _positions(longitude, lon+degrees*np.sin(bearing)/np.cos(np.deg2rad(lat)))
+        # A missing value on the circle makes the comparison false.
+        if (inside_rows & inside_columns).all() and np.min(map_coordinates(value, [r, c], order=1)) >= actual+rule["depth"]:
+            kept.append((row, column, actual))
+    return [(int(first+row), column, actual) for row, column, actual in kept[len(marked):]]

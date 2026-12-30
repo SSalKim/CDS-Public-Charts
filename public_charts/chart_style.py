@@ -472,8 +472,12 @@ PW_EXTREMA_COLOR = "#0000ff"
 # cells is the window's half width (40 km a cell on the Asia map, 20 km on the Korea map), passes the light smoothing
 # before it, lowest the smallest number printed.
 WINDOW_RULES_CUTOVER = "2026123018"
+# A typhoon keeps its L on the Asia map although a deeper low lies in its window (user, 2026-12-31): the whole circle of
+# ring_km around it is depth hPa above it. apart_km: not beside an L that is there already. inland: no such low north of 25N and west of 105E, where the
+# pressure over Tibet and the Tien Shan, reduced to sea level, has closed lows of its own.
+CLOSED_LOW = {"ring_km": 300, "depth": 5, "latitudes": (5, 45), "inland": (25, 105), "apart_km": 200}
 WINDOW_RULES = {
-    "asia": {"pressure": {"cells": 17, "passes": 12, "lowest": None}, "height": {"cells": 21, "passes": 12, "lowest": None},
+    "asia": {"pressure": {"cells": 17, "passes": 12, "lowest": None, "closed_low": CLOSED_LOW}, "height": {"cells": 21, "passes": 12, "lowest": None},
              "temperature": {"cells": 21, "passes": 12, "lowest": None}, "vorticity": {"cells": 17, "passes": 6, "lowest": None},
              "precipitation": {"cells": 9, "passes": 0, "lowest": .75}},
     "hkor": {"pressure": {"cells": 4, "passes": 1, "lowest": None}, "height": {"cells": 4, "passes": 1, "lowest": None},
