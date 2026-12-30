@@ -45,8 +45,10 @@ UPPER_REPAIR_HOURS = 18
 # arrival of the first file, though the source is there.
 INTERPOLATION_WAIT_HOURS = 2.5
 UPPER_REPAIR_PER_PASS = 6
-# Tries per lead (kept in the grid header), so a level a source never publishes at some lead costs
-# a few requests, not one every pass for 18 hours.
+# Tries per lead (kept in the grid header) that brought an answer without usable fields. A file that is not out yet
+# and a source that cannot be reached are asked again every UPPER_REPAIR_SPACING_MINUTES for UPPER_REPAIR_HOURS
+# without counting: KIM publishes its pressure levels after the surface, and 6 of 51 cycles gave up on them within
+# 45 minutes, on 12-30 with tries spent while the runner could not connect to APIHUB.
 UPPER_REPAIR_TRIES = 3
 UPPER_REPAIR_SPACING_MINUTES = 15
 WORKERS = 4
@@ -292,8 +294,8 @@ class Collector:
             return
         if entry and entry.get("stations_rev") != self.stations_rev and self.stations:
             self.repack(entry, model, cycle)
-        if entry and entry.get("complete"):
-            return
+        if entry and entry.get("complete") and not (self.only_cycle and entry.get("upper_tries")):
+            return      # a cycle asked for by name is opened again for the upper-air fields it gave up on
         variant = entry.get("variant") if entry else mg.base_variant(model, cycle)
         if variant == mg.KIM_FILES and mg.fallback_variant(model, cycle) is None:
             return      # the switch was turned off: no more of these files, also for a cycle begun with them
@@ -349,11 +351,11 @@ class Collector:
         """Filled leads that still lack their pressure-level fields and may still get them."""
         if not hasattr(source, "upper_only"):
             return []
-        if self.now - parse_cycle(grid.cycle) > timedelta(hours=UPPER_REPAIR_HOURS):
+        if not self.only_cycle and self.now - parse_cycle(grid.cycle) > timedelta(hours=UPPER_REPAIR_HOURS):
             return []
         tries = grid.meta.get("upper_tries") or {}
         return [lead for lead in grid.filled() if mg.upper_wanted(grid.model, lead) and grid.upper_missing(lead)
-                and tries.get(str(lead), [0])[0] < UPPER_REPAIR_TRIES]
+                and (self.only_cycle or tries.get(str(lead), [0])[0] < UPPER_REPAIR_TRIES)]
 
     def repair_due(self, grid, lead):
         """At most one try per UPPER_REPAIR_SPACING_MINUTES (a run makes many passes)."""
@@ -370,18 +372,24 @@ class Collector:
             if self.expired():
                 break
             tries = grid.meta.setdefault("upper_tries", {})
-            tries[str(lead)] = [tries.get(str(lead), [0])[0] + 1, self.now.isoformat(timespec="seconds")]
+            counted, when = tries.get(str(lead), [0])[0], self.now.isoformat(timespec="seconds")
+            tries[str(lead)] = [counted, when]
             try:
                 fields = source.upper_only(grid.cycle, lead, grid.latitude, grid.longitude)
+            except base.SourceDeferred:
+                break       # the source does not answer: the other leads are asked in a later pass
             except base.NotReady:
                 continue
             except Exception as error:  # keep the leads already added; retry next run
+                tries[str(lead)] = [counted + 1, when]
                 self.failed(grid.model, grid.cycle, error, lead=lead)
                 continue
             if fields:
                 grid.set_upper(lead, fields)
                 tries.pop(str(lead), None)
                 repaired.append(lead)
+            else:
+                tries[str(lead)] = [counted + 1, when]
         if not grid.meta.get("upper_tries", True):
             grid.meta.pop("upper_tries")
         if repaired:

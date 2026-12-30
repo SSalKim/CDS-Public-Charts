@@ -199,11 +199,11 @@ class KimApiSource:
         return result
 
     def upper_only(self, cycle, lead, latitude=None, longitude=None):
-        """Pressure-level fields of a lead filled without them, or {} (see MeteogramSource.upper_only)."""
+        """Pressure-level fields of a lead filled without them, {} or NotReady (see MeteogramSource.upper_only)."""
         from .sources import optional_upper, upper_wanted
         if not upper_wanted("kim", lead):
             return {}
-        return optional_upper(lambda: self.levels(cycle, lead), "kim", cycle, lead) or {}
+        return optional_upper(lambda: self.levels(cycle, lead), "kim", cycle, lead, waiting=True) or {}
 
     def level(self, cycle, lead, kind, level, area):
         """Decoded of one pressure-group variable at one level; the name is the first the API knows."""
