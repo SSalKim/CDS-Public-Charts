@@ -234,7 +234,7 @@ class Collector:
         for tier in self.order(models):
             pending = tier
             while pending and not self.expired():
-                again = []  # cycles cut short by their time slice get another turn after the others of the tier
+                again = False  # a cycle cut short by its time slice gets another turn after the others of the tier
                 for model, cycle in pending:
                     if self.expired():
                         break
@@ -245,9 +245,10 @@ class Collector:
                     (self.backlog.add if self.sliced else self.backlog.discard)((model, cycle))
                     if self.dirty:
                         self.save(index)
-                    if self.sliced:
-                        again.append((model, cycle))
-                pending = again
+                    again = again or self.sliced
+                # The others too: they may have new leads by then (12-30: KIM took three slices in a row and
+                # AIGFS and GFS, which arrived meanwhile, were not looked at for 11 minutes).
+                pending = tier if again else []
             if self.expired():
                 break
 

@@ -577,6 +577,36 @@ class CollectorTest(unittest.TestCase):
         self.assertGreater(aifs, 0)
         self.assertGreater(gfs, 5)  # the slow model came back for more after the others had a turn
 
+    def test_a_model_that_grows_is_visited_between_the_slices_of_a_slow_one(self):
+        # 12-30: KIM took three slices in a row; AIGFS, published just before, was not looked at again until KIM ended.
+        clock = [0.0]
+
+        class Slow(FakeSource):
+            def lead(self, cycle, lead):
+                clock[0] += 10.0
+                return super().lead(cycle, lead)
+
+        class Growing(FakeSource):
+            def lead(self, cycle, lead):
+                self.ready_until = int(clock[0] // 60)  # a lead a minute
+                return super().lead(cycle, lead)
+
+        published = []
+
+        def emit(event):
+            if event["event"] == "meteogram_published":
+                published.append((event["model"], clock[0]))
+        job = collector.Collector(self.storage, source_factory=lambda model: Slow(model, 119) if model == "gfs"
+                                  else Growing(model, 0),     # 120 leads of 10 s: five slices
+                                  now=self.now, emit=emit, workers=1, clock=lambda: clock[0], deadline=2000.0,
+                                  poll_seconds=60, slice_seconds=240,
+                                  sleep=lambda seconds: clock.__setitem__(0, clock[0] + seconds))
+        job.order = lambda models: [[(model, "2026121300") for model in models]]
+        job.run(["cmc", "gfs"])
+        self.assertEqual([model for model, _ in published[:10]], ["cmc", "gfs"] * 5)
+        cmc = [at for model, at in published if model == "cmc"]
+        self.assertTrue(all(later - at >= collector.PUBLISH_GAP_SECONDS for at, later in zip(cmc, cmc[1:])))
+
     def test_a_failed_lead_keeps_the_leads_before_it(self):
         index, job, _ = self.run_once(30, fail={12})
         entry = index["models"]["gfs"]["cycles"]["2026121300"]
