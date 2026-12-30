@@ -84,6 +84,31 @@ class WindowExtremaTest(unittest.TestCase):
         self.assertEqual(actual, rain[row, column])
         self.assertEqual(actual, rain.max())
 
+    def test_a_typhoon_beside_a_deeper_low_keeps_its_mark(self):
+        latitude, longitude = grid("asia")
+        def lows(*items, step=1, mask=None):
+            value = 1010.-sum(bump(latitude, longitude, *item) for item in items)
+            value = value[::step]
+            axis = latitude[::step]
+            return [(axis[r], longitude[c], round(v, 1)) for r, c, v in
+                    self.find(value, axis, longitude, "asia", mask=None if mask is None else mask[::step])]
+        deep, typhoon = (22, 130, 60, 150), (22, 136, 35, 120)
+        for step in (1, -1):
+            found = lows(deep, typhoon, step=step)
+            for lat, lon, size, _ in (deep, typhoon):
+                self.assertEqual([v for a, b, v in found if (a, b) == (lat, lon)], [1010.-size], found)
+        # One mark for one typhoon; none for a shallow low, a broad one, one far north or one beside missing data.
+        self.assertEqual(len([1 for a, b, _ in lows(typhoon) if abs(a-22) < 3 and abs(b-136) < 3]), 1)
+        for other in ((22, 136, 4, 120), (22, 136, 35, 1200)):
+            self.assertFalse([1 for a, b, _ in lows(deep, other) if (a, b) == other[:2]], other)
+        self.assertFalse([1 for a, b, _ in lows((50, 130, 60, 150), (50, 137, 35, 120)) if (a, b) == (50, 137)])
+        inland = lows((40, 95, 60, 150), (40, 101, 35, 120)), lows((18, 85, 60, 150), (18, 91, 35, 120))
+        self.assertEqual([len([1 for a, b, _ in found if (a, b) in ((40, 101), (18, 91))]) for found in inland], [0, 1])
+        hole = np.ones((len(latitude), len(longitude)), dtype=bool)
+        hole[(latitude > 24) & (latitude < 25.5)] = False
+        self.assertFalse([1 for a, b, _ in lows(deep, typhoon, mask=hole) if (a, b) == (22, 136)])
+        self.assertNotIn("closed_low", S.WINDOW_RULES["hkor"]["pressure"])
+
     def test_whole_cycles_change_at_the_cutover(self):
         self.assertIsNone(S.window_rule("asia", "pressure", OLD))
         self.assertIsNone(S.window_rule("asia", "pressure", NEW, "internal"))
