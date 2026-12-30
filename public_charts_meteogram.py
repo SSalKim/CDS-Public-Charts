@@ -28,7 +28,7 @@ import time
 import requests
 
 from public_charts import apihub_aux, r2, r2_keys
-from public_charts.meteogram import collector, dem, ecmwf_probe, grid, kim_api_probe, kma_probe, stations
+from public_charts.meteogram import collector, dem, ecmwf_probe, grid, kim_api_probe, kma_probe, sondes, stations
 from public_charts.meteogram.sources import CYCLE_HOURS, MODELS
 
 
@@ -77,7 +77,9 @@ def run_collect(args, storage):
                               keep_days=keep_days, only_cycle=args.cycle or None,
                               tie_m=float_env("METEOGRAM_TIE_M", grid.TIE_TOLERANCE_M), emit=emit,
                               poll_seconds=None if args.no_poll or args.cycle else args.poll_seconds)
-    job.run(models)
+    # The radiosondes come station by station, so they are looked for all along (12-31, user).
+    with sondes.Watch(storage_for(args), apihub_aux.small_keys(), emit=emit):
+        job.run(models)
     if grib_stage.READER is not None:
         emit({"event": "meteogram_grib_stage", "hits": grib_stage.READER.hits, "misses": grib_stage.READER.misses})
     return 1 if job.summary["errors"] and not job.summary["published"] else 0

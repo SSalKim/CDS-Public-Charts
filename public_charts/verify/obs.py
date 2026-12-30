@@ -50,6 +50,7 @@ ASOS_CHUNK_DAYS = 7  # days of one ``asos_days`` call
 LIMITS = {"ta": (-50.0, 50.0), "td": (-60.0, 40.0), "ps": (900.0, 1080.0), "ws": (0.0, 75.0),
           "wd": (0.0, 360.0), "rn": (0.0, 300.0), "rnd": (0.0, 1500.0), "sd3": (0.0, 200.0), "sdt": (0.0, 500.0)}
 STANDARD_LEVELS = (850, 700, 500, 300, 200)
+SONDE_HOURS = (0, 12)  # UTC
 SONDE_REV = 2  # like ``ASOS_REV``, for the days the job still reads anyway (2: 300 and 200 hPa instead of 250, 12-26)
 SONDE_FIELDS = ("t", "td", "z", "u", "v", "lat", "lon")
 # Column name spellings accepted in the sonde header (upper-cased).
@@ -534,10 +535,8 @@ def standard_levels(levels, wanted=STANDARD_LEVELS):
     return result
 
 
-def sonde_day(session, auth_key, day, *, emit=None, sleep=time.sleep, synoptic_window_h=2.0):
-    """Fixed-station ascents launched within ``synoptic_window_h`` before a 00/12 UTC of ``day``
-    (or of the next day's 00 UTC), at standard levels."""
-    start = datetime.strptime(day, "%Y%m%d").replace(tzinfo=timezone.utc)
+def sonde_ascents(session, auth_key, day, *, emit=None, sleep=time.sleep):
+    """{(stn, launch utc): [level dicts]} of the raw archive of ``day``; empty when it does not come."""
     params = {"YY": day[:4], "MM": day[4:6], "DD1": day[6:8], "DD2": day[6:8], "help": "0"}
     try:
         text = fetch_text(session, SONDE_URL, params, auth_key, sleep=sleep, emit=emit, label="sonde") or ""
@@ -545,18 +544,18 @@ def sonde_day(session, auth_key, day, *, emit=None, sleep=time.sleep, synoptic_w
         if emit:
             emit({"event": "verify_sonde_raw_failed", "date": day, "error": str(error)})
         text = ""
-    ascents = parse_sonde_raw(text)
-    if not ascents:
-        return sonde_temp_day(session, auth_key, day, emit=emit, sleep=sleep)
+    return parse_sonde_raw(text)
+
+
+def sonde_hours(ascents, day, *, synoptic=SONDE_HOURS, wanted=STANDARD_LEVELS, early=timedelta(hours=2), late=timedelta(minutes=30)):
+    """{hour: {stn: levels}} of the ascents launched from ``early`` before to ``late`` after a ``synoptic`` hour (UTC) of
+    ``day``, at the ``wanted`` levels."""
+    start = datetime.strptime(day, "%Y%m%d").replace(tzinfo=timezone.utc)
     result = {}
     for (stn, launch), levels in ascents.items():
-        # The synoptic hour this launch is for: the next 00 or 12 UTC at most synoptic_window_h ahead
-        # (launches run ~40 min early; 06/18 UTC soundings fall outside and are skipped).
-        nominal = (launch + timedelta(hours=synoptic_window_h)).replace(minute=0, second=0, microsecond=0)
-        nominal = nominal.replace(hour=12 if nominal.hour >= 12 else 0)
-        if not launch <= nominal + timedelta(minutes=30) or nominal - launch > timedelta(hours=synoptic_window_h):
-            continue
-        if not start <= nominal < start + timedelta(days=1):
+        # The synoptic hour this launch is for (launches run ~40 min early).
+        nominal = next((when for when in (start + timedelta(hours=hour) for hour in synoptic) if -late <= when - launch <= early), None)
+        if nominal is None:
             continue
         # Descent records repeat pressures after the burst; keep the ascending part only.
         ascending, lowest = [], None
@@ -565,9 +564,18 @@ def sonde_day(session, auth_key, day, *, emit=None, sleep=time.sleep, synoptic_w
                 break
             ascending.append(level)
             lowest = level["p"] if lowest is None else min(lowest, level["p"])
-        values = standard_levels(ascending)
+        values = standard_levels(ascending, wanted)
         if values:
             result.setdefault(nominal.strftime("%H"), {})[str(stn)] = values
+    return result
+
+
+def sonde_day(session, auth_key, day, *, emit=None, sleep=time.sleep):
+    """The day's record: its 00 and 12 UTC ascents at standard levels."""
+    ascents = sonde_ascents(session, auth_key, day, emit=emit, sleep=sleep)
+    if not ascents:
+        return sonde_temp_day(session, auth_key, day, emit=emit, sleep=sleep)
+    result = sonde_hours(ascents, day)
     if emit:
         emit({"event": "verify_sonde_day", "date": day, "ascents": len(ascents),
               "kept": sum(len(rows) for rows in result.values())})

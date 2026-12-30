@@ -2,6 +2,7 @@ import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest import mock
 
 from public_charts.meteogram import collector
 from public_charts.verify import job, obs, sonde_check, upper
@@ -93,6 +94,17 @@ class JobTest(unittest.TestCase):
             self.assertEqual(len(verifier.sondes(index, ["20261202"])), 2)
             self.assertNotIn("check", index["obs"]["sonde"]["20261202"])
             verifier.sondes(index, ["20261202"], lambda *_: self.fail("asked twice in a run"))
+
+    def test_the_soundings_the_guidance_handed_over_are_taken_until_an_hour_is_late(self):
+        day = {**sonde_days("20261202", 1)["20261202"], "from": "guidance"}
+        del day["hours"]["12"]
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(obs, "sonde_day", return_value="asked") as asked:
+            storage = collector.LocalStorage(Path(folder))
+            job.put_gz(storage, job.day_key("sonde", "20261202"), day)
+            for hour, expected in ((13, day), (15, "asked")):
+                verifier = job.Verifier(storage, now=datetime(2026, 12, 2, hour, 14, tzinfo=UTC), emit=lambda event: None)
+                self.assertEqual(verifier.sonde_day(None, "k", "20261202"), expected)
+            self.assertEqual(asked.call_count, 1)
 
 
 if __name__ == "__main__":

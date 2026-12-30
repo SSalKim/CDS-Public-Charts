@@ -377,7 +377,7 @@ class Verifier:
         for day in sorted({*recent, *(outdated["asos"] if past is None else past)}):
             back = (today - datetime.strptime(day, "%Y%m%d").replace(tzinfo=timezone.utc)).days
             settled = self.now >= today - timedelta(days=back - 1) + timedelta(hours=3)
-            for kind, fetch in (("asos", obs.asos_day), ("sonde", obs.sonde_day)):
+            for kind, fetch in (("asos", obs.asos_day), ("sonde", self.sonde_day)):
                 record = index["obs"].setdefault(kind, {}).get(day)
                 again = day in outdated[kind]
                 if (record and record.get("complete") and not again) or (day not in recent and not again) or self.expired():
@@ -413,12 +413,24 @@ class Verifier:
                     value["hours"] = dict(sorted({**value["hours"], **kept}.items()))
                     count = len(value["hours"])
                 complete = settled and (kind == "sonde" or (count >= 24 and not value.get("failed_hours")))
-                put_gz(self.storage, day_key(kind, day), value)
-                index["obs"][kind][day] = {"key": day_key(kind, day), "hours": count, "complete": complete,
+                if value.get("from") != "guidance":   # else it is the stored file
+                    put_gz(self.storage, day_key(kind, day), value)
+                found = {"faults": record["faults"]} if kind == "sonde" and record and record.get("faults") else {}
+                index["obs"][kind][day] = {**found, "key": day_key(kind, day), "hours": count, "complete": complete,
                                            "fetched_at": self.now.isoformat(timespec="seconds"),
                                            "rev": revs[kind]}
                 self._json_cache.pop(day_key(kind, day), None)
                 self.summary["obs_days"].append({"kind": kind, "day": day, "hours": count})
+
+    def sonde_day(self, session, auth_key, day, *, emit=None):
+        """The soundings the weekly guidance handed over (12-31, user: it reads them first, ``meteogram/sondes.py``);
+        asked for here only when an hour is still not there three hours later."""
+        value = get_gz(self.storage, day_key("sonde", day))
+        if value and value.get("from") == "guidance":
+            start = datetime.strptime(day, "%Y%m%d").replace(tzinfo=timezone.utc)
+            if all(f"{hour:02}" in value["hours"] for hour in obs.SONDE_HOURS if self.now >= start + timedelta(hours=hour + 3)):
+                return value
+        return obs.sonde_day(session, auth_key, day, emit=emit)
 
     def fetch_station_obs(self):
         """Every station's hourly reports for the weekly guidance (12-30, user). It has an index of its own, and nothing
@@ -607,8 +619,9 @@ class Verifier:
                     del packs[key]
                 self.emit({"event": "verify_sonde_check", "day": day, "ascents": len(own), "faults": found, "enough": enough})
                 self._sonde_faults[day] = found
+                entry["faults"] = found   # the weekly guidance leaves them out too, also before the verdict is final
                 if enough and entry.get("complete"):
-                    entry.update(check=sonde_check.REVISION, faults=found)
+                    entry["check"] = sonde_check.REVISION
             for (when, stn), levels in own.items():
                 wrong = found.get(f"{when:%H}/{stn}")
                 result[when, stn] = sonde_check.cleaned(levels, wrong) if wrong else levels

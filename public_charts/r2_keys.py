@@ -120,6 +120,7 @@ METEOGRAM_ANALYSIS = Kind("meteogram/analysis/{model}.{rev}.bin", model=MODEL, r
 METEOGRAM_OBS_INDEX = "meteogram/obs.json"
 METEOGRAM_OBS = Kind("meteogram/obs/{rev}.bin", rev=REV)
 METEOGRAM_OBS_STATIONS = Kind("meteogram/obs/stations.{rev}.json", rev=REV)
+METEOGRAM_SONDES = "meteogram/sondes.json.gz"   # radiosondes for the weekly guidance (sondes.py)
 
 # Verification (verify/).
 VERIFY_INDEX = "verify/index.json"
