@@ -12,7 +12,7 @@ import numpy as np
 
 from public_charts import apihub_aux, r2
 from public_charts import sources as base
-from public_charts.meteogram import collector, dem, ecmwf_kma, grid, kim, kim_api, kim_probe, kma_probe, stations
+from public_charts.meteogram import analysis, collector, dem, ecmwf_kma, grid, kim, kim_api, kim_probe, kma_probe, stations
 from public_charts.meteogram import sources as mg
 
 
@@ -678,6 +678,75 @@ class CollectorTest(unittest.TestCase):
         entry = index["models"]["aigfs"]["cycles"]["2026121300"]
         self.assertEqual(entry["estimated"], ["td2m"])
         self.assertEqual(grid.GridSeries.decode(self.storage.get(entry["grid"])).meta["estimated"], ["td2m"])
+
+    def analyses(self, index):
+        record = index["models"]["gfs"]
+        return analysis.Analyses.decode(self.storage.get(record["analysis"]["key"]))
+
+    def test_the_first_lead_of_every_cycle_is_gathered_in_one_file_per_model(self):
+        index, _, _ = self.run_once(0)
+        first = index["models"]["gfs"]["analysis"]
+        known = self.analyses(index)
+        self.assertEqual((sorted(known.cycles), first["cycles"], first["last"]),
+                         (sorted(index["models"]["gfs"]["cycles"]), len(known.cycles), "2026121300"))
+        # A point's record as the browser reads it: int16[fields][cycles]; amounts and window extremes are left out.
+        blob = self.storage.get(first["key"])
+        header, offset = analysis.split(blob)
+        self.assertEqual([field["name"] for field in header["fields"]],
+                         [name for name in grid.FIELD_NAMES if name not in ("precip", "tmax", "tmin")])
+        self.assertLess(offset, 8192)
+        self.assertEqual(len(blob), offset + len(header["lat"]) * len(header["lon"]) * header["point_bytes"])
+        self.assertTrue((known.cycles["2026121300"]["t2m"] == 0).all())
+        self.assertTrue((known.cycles["2026121300"]["t850"] == grid.MISSING).all())
+        # More leads of the same cycles leave the file alone.
+        index, _, _ = self.run_once(9)
+        self.assertEqual(index["models"]["gfs"]["analysis"], first)
+        # The next cycle replaces it; cycles past the retention leave it.
+        index, _, _ = self.run_once(0, now=self.now + timedelta(days=13, hours=18))
+        self.assertIsNone(self.storage.get(first["key"]))
+        known = self.analyses(index)
+        self.assertNotIn("2026121206", known.cycles)
+        self.assertIn("2026121300", known.cycles)
+        self.assertIn("2026122618", known.cycles)
+
+    def test_stored_cycles_are_gathered_while_a_run_waits_and_a_new_grid_starts_a_new_file(self):
+        index, _, _ = self.run_once(3)
+        cycles = set(index["models"]["gfs"]["cycles"])
+        self.storage.delete(index["models"]["gfs"].pop("analysis")["key"])
+        collector.put_json(self.storage, collector.INDEX_KEY, index, collector.FRESH)
+        clock, slept = [0.0], []
+
+        def sleep(seconds):
+            slept.append(seconds)
+            clock[0] += seconds
+        index, job, _ = self.run_once(3, clock=lambda: clock[0], deadline=200.0, poll_seconds=60, sleep=sleep)
+        self.assertEqual(set(self.analyses(index).cycles), cycles)
+        self.assertEqual(slept, [60, 60, 60])           # gathering does not make the sources be asked sooner
+        self.assertFalse(job.backfill_analysis(index, ["gfs"]))
+        # The values are those the cycle's own file holds.
+        entry = index["models"]["gfs"]["cycles"]["2026121300"]
+        own = grid.GridSeries.decode(self.storage.get(entry["grid"]))
+        for name, values in analysis.of_grid(own).items():
+            np.testing.assert_array_equal(values, analysis.of_blob(self.storage.get(entry["grid"]))[2][name])
+        record, shape = index["models"]["gfs"], (3, 4)
+        fields = {name: np.zeros(shape, dtype=np.int16) for name in analysis.NAMES}
+        job.add_analysis(record, "gfs", {"2026121200": ([33, 34, 35], [125, 126, 127, 128], fields)})
+        self.assertEqual(set(self.analyses(index).cycles), cycles)      # an old cycle on another grid is left out
+        job.add_analysis(record, "gfs", {"2026121306": ([33, 34, 35], [125, 126, 127, 128], fields)})
+        self.assertEqual(set(self.analyses(index).cycles), {"2026121306"})
+
+    def test_a_failed_analysis_file_does_not_stop_the_guidance(self):
+        put = self.storage.put
+
+        def refuse(key, *args, **kwargs):
+            if key.startswith("meteogram/analysis/"):
+                raise OSError("refused")
+            return put(key, *args, **kwargs)
+        self.storage.put = refuse
+        index, job, _ = self.run_once(9)
+        self.assertNotIn("analysis", index["models"]["gfs"])
+        self.assertEqual(index["models"]["gfs"]["cycles"]["2026121300"]["last_lead"], 9)
+        self.assertEqual({error["lead"] for error in job.summary["errors"]}, {"analysis"})
 
     def test_poll_waits_for_new_leads_within_the_budget_and_saves_the_index_each_time(self):
         clock, ready = [0.0], [5]

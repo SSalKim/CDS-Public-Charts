@@ -21,6 +21,7 @@ import numpy as np
 
 from .. import apihub_aux, r2_keys, r2_refusals, sources as base
 from ..ai3h import LAST_HOUR, NotStaged
+from .analysis import Analyses, of_blob, of_grid
 from .grid import BOX, FIELD_NAMES, FIELDS, GridSeries, TIE_TOLERANCE_M, select_point
 from .stations import inside
 from . import sources as mg
@@ -59,6 +60,9 @@ POLL_SECONDS = 60
 # publication writes about three R2 objects (grid, station pack, index), and sources that post a lead
 # a minute were published 829 times a day, mostly one or two leads at a time.
 PUBLISH_GAP_SECONDS = 180
+# Stored cycles whose +0 h values are added to the model's analysis file in one idle turn (analysis.py). A new cycle
+# adds its own; this fills the file the first time, or after a turn that failed.
+ANALYSIS_BACKFILL = 6
 # KIM 00/12 UTC with pressure levels (12-21): 187 leads x 18 fields on the 1/12 deg box is ~34 MB, past
 # the old 32 MB. The file holds every lead and field slot whether filled or not, so denser pressure
 # levels do not grow it. The viewer reads one point by Range, so the size does not reach the reader.
@@ -176,6 +180,7 @@ class Collector:
         self.workers, self.keep_days, self.tie_m = workers, keep_days, tie_m
         self.slice_seconds, self.sliced = slice_seconds, False
         self.unstaged = {}      # (model, cycle) -> first lead whose interpolation is missing (NotStaged)
+        self.analyses, self.no_analysis = {}, set()      # model -> Analyses; (model, cycle) without +0 h
         self.published_at, self.backlog = {}, set()  # (model, cycle) -> clock; cut short with leads left
         self.emit = emit or (lambda event: print(json.dumps(event, ensure_ascii=False), flush=True))
         self.summary = {"published": [], "added_leads": 0, "errors": []}
@@ -205,7 +210,10 @@ class Collector:
                 if self.summary["added_leads"] == before:
                     if self.deadline is not None and self.clock() + self.poll_seconds >= self.deadline:
                         break
-                    self.sleep(self.poll_seconds)
+                    waited = self.clock()
+                    while self.clock() - waited < self.poll_seconds and self.backfill_analysis(index, models):
+                        pass
+                    self.sleep(max(0, self.poll_seconds - (self.clock() - waited)))
                 if self.fixed_now is None:
                     self.now = datetime.now(timezone.utc)
             self.retention(index)
@@ -333,6 +341,8 @@ class Collector:
             self.publish(cycles, entry, grid, upper=self.upper_pack(entry, grid, source), source=source)
         except Exception as error:  # one model's failure must not stop the others (12-21: KIM grid size)
             self.failed(model, cycle, error)
+            return
+        self.add_analysis(index["models"][model], model, {cycle: (grid.latitude, grid.longitude, of_grid(grid))})
 
     def upper_holes(self, grid, source):
         """Filled leads that still lack their pressure-level fields and may still get them."""
@@ -376,6 +386,81 @@ class Collector:
         if repaired:
             self.emit({"event": "meteogram_upper_repaired", "model": grid.model, "cycle": grid.cycle, "leads": repaired})
         return repaired
+
+    def analysis(self, record, model):
+        """The model's analysis file, read once a run; None before its first."""
+        if model not in self.analyses:
+            key = (record.get("analysis") or {}).get("key")
+            blob = self.storage.get(key) if key else None
+            try:
+                self.analyses[model] = Analyses.decode(blob) if blob else None
+            except ValueError:      # another layout: begun again from the cycles still stored
+                self.analyses[model] = None
+        return self.analyses[model]
+
+    def add_analysis(self, record, model, columns):
+        """Write the +0 h values of ``columns`` (cycle -> latitude, longitude, fields or None) into the model's analysis
+        file if they are new. A failure costs the days before a forecast only: the next turn tries again."""
+        try:
+            known, changed = self.analysis(record, model), False
+            for cycle, (latitude, longitude, fields) in sorted(columns.items(), reverse=True):
+                if fields is None:
+                    continue
+                if known is None or not known.same_grid(latitude, longitude):
+                    if known is not None and known.cycles and cycle < max(known.cycles):
+                        self.no_analysis.add((model, cycle))     # an old cycle of a former grid
+                        continue
+                    known = Analyses(model, latitude, longitude)
+                changed = known.set(cycle, fields) or changed
+            if not changed:
+                return
+            known.forget((self.now - timedelta(days=self.keep_days)).strftime("%Y%m%d%H"))
+            if not known.cycles:
+                return
+            blob = known.encode()
+            key = r2_keys.METEOGRAM_ANALYSIS(model, hashlib.sha256(blob).hexdigest()[:12])
+            self.storage.put(key, blob, cache_control=IMMUTABLE, content_type="application/octet-stream")
+        except Exception as error:
+            self.analyses.pop(model, None)
+            self.failed(model, max(columns), error, lead="analysis")
+            return
+        self.analyses[model] = known
+        old = (record.get("analysis") or {}).get("key")
+        record["analysis"] = {"key": key, "cycles": len(known.cycles), "last": max(known.cycles)}
+        self.dirty = True
+        if old and old != key:
+            self.drop(old)
+        self.emit({"event": "meteogram_analysis", "model": model, "cycles": len(known.cycles), "bytes": len(blob)})
+
+    def backfill_analysis(self, index, models):
+        """Add stored cycles the analysis file of one model still lacks, newest first; False when there are none."""
+        limit = self.now - timedelta(days=self.keep_days)
+        for model in models:
+            record = index["models"].get(model)
+            if not record or self.only_cycle:
+                continue
+            try:
+                known = self.analysis(record, model)
+                have = known.cycles if known else ()
+                todo = [cycle for cycle, entry in sorted(record["cycles"].items(), reverse=True)
+                        if cycle not in have and (model, cycle) not in self.no_analysis and entry.get("filled")
+                        and parse_cycle(cycle) >= limit][:ANALYSIS_BACKFILL]
+                columns = {}
+                for cycle in todo:
+                    self.no_analysis.add((model, cycle))     # one try a run
+                    blob = self.storage.get(record["cycles"][cycle]["grid"])
+                    if blob:
+                        columns[cycle] = of_blob(blob)
+            except Exception as error:
+                self.failed(model, None, error, lead="analysis")
+                continue
+            if todo:
+                if columns:
+                    self.add_analysis(record, model, columns)
+                if self.dirty:
+                    self.save(index)
+                return True
+        return False
 
     def upper_pack(self, entry, grid, source):
         """Upper-air verification pack from the fields the source kept while downloading (ECMWF

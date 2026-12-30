@@ -302,6 +302,7 @@ class RegistryTests(unittest.TestCase):
         "meteogram/index.json": r2_keys.METEOGRAM_INDEX,
         "meteogram/stations.json": r2_keys.METEOGRAM_STATIONS,
         "meteogram/dem.0123456789ab.bin": r2_keys.METEOGRAM_DEM("0123456789ab"),
+        "meteogram/analysis/kim.0123456789ab.bin": r2_keys.METEOGRAM_ANALYSIS("kim", "0123456789ab"),
         "meteogram/grid/kim/2026122100.0123456789ab.bin": r2_keys.METEOGRAM_GRID("kim", "2026122100", "0123456789ab"),
         "meteogram/station/kim/2026122100.0123456789ab.json": r2_keys.METEOGRAM_PACK("kim", "2026122100", "0123456789ab"),
         "meteogram/station/kim/2026122100.0123456789ab-01234567.json":
