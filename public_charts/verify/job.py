@@ -14,7 +14,7 @@ import time
 import numpy as np
 
 from .. import policy, r2_keys, r2_refusals, sources as base
-from ..meteogram import collector as mg
+from ..meteogram import collector as mg, station_obs
 from ..r2 import R2Error
 from ..meteogram.sources import FIRST_FILE_DELAY_HOURS, MODELS as SURFACE_MODELS
 from . import archive, obs, openmeteo, scores, sonde_check, station_scores, upper
@@ -152,6 +152,7 @@ class Verifier:
                     self.fetch_ta_stats(index)
             except Exception as error:  # the daily statistics must never cost the hourly ASOS index
                 self.failed("obs", error, kind="tastat")
+            self.fetch_station_obs()
         if "guests" in steps and not self.expired():
             try:
                 self.fetch_guests(index)
@@ -418,6 +419,16 @@ class Verifier:
                                            "rev": revs[kind]}
                 self._json_cache.pop(day_key(kind, day), None)
                 self.summary["obs_days"].append({"kind": kind, "day": day, "hours": count})
+
+    def fetch_station_obs(self):
+        """Every station's hourly reports for the weekly guidance (12-30, user). It has an index of its own, and nothing
+        in it may cost this job anything."""
+        if not self.auth_key or self.session is None or self.unreachable or self.expired():
+            return
+        try:
+            station_obs.StationObs(self.storage, self.session, self.auth_key, now=self.now, emit=self.emit).run()
+        except Exception as error:
+            self.failed("obs", error, kind="stations")
 
     def past_asos(self, days):
         """{day: record} of outdated days, a week in one call (12-26, user: do not ask day by day); None for a single

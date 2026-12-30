@@ -115,6 +115,11 @@ METEOGRAM_PACK = Kind("meteogram/station/{model}/{cycle}.{rev}.json", model=MODE
                       rev=Field(r"[a-f0-9]{12}(?:-[a-f0-9]{8})?"))
 # The +0 h values of a model's recent cycles (analysis.py).
 METEOGRAM_ANALYSIS = Kind("meteogram/analysis/{model}.{rev}.bin", model=MODEL, rev=REV)
+# Every station's hourly observations of the last days in one file, the station list, and which file is the current one
+# (station_obs.py).
+METEOGRAM_OBS_INDEX = "meteogram/obs.json"
+METEOGRAM_OBS = Kind("meteogram/obs/{rev}.bin", rev=REV)
+METEOGRAM_OBS_STATIONS = Kind("meteogram/obs/stations.{rev}.json", rev=REV)
 
 # Verification (verify/).
 VERIFY_INDEX = "verify/index.json"
