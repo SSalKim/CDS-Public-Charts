@@ -395,7 +395,7 @@ class StationSummaryTest(unittest.TestCase):
         self.assertNotIn("t2m", ranks["47159"]["ranked"])  # 20 of 28
         self.assertIn("mslp", ranks["47159"]["ranked"])
 
-    def test_the_job_writes_the_listed_stations_and_only_changed_files(self):
+    def test_the_job_writes_every_station_and_only_changed_files(self):
         with tempfile.TemporaryDirectory() as root:
             storage = collector.LocalStorage(root)
             collector.put_json(storage, collector.STATIONS_KEY, {"stations": list(self.stations.values())}, "x")
@@ -419,13 +419,22 @@ class StationSummaryTest(unittest.TestCase):
                 self.assertEqual(verifier.summary["errors"], [])
                 return stored
             index = run(self.NOW - timedelta(days=1))
-            self.assertEqual(set(index["station_files"]), {"47108", "47159"})
+            self.assertEqual(set(index["station_files"]), {"47108", "47159", "47105"})  # also outside the side panel (12-30, user)
             page = json.loads(storage.get(job.station_key("47159")))
             self.assertEqual([(day["date"], day["missing"]) for day in page["days"]], [("20261218", [])])
             self.assertIn("t2m", page["days"][0]["ranked"])
             self.assertEqual(page["leads"]["sums"]["t2m"]["gfs"]["24"][0], 1)
             run(self.NOW)
             self.assertEqual(json.loads(storage.get(job.station_key("47159"))), page)  # nothing changed, not even its time
+            # A day scored for the side panel's stations only gets the others, though its totals are the same.
+            index = json.loads(storage.get(job.INDEX_KEY))
+            index["daily"]["20261218"].update(final=False, stations=2)
+            collector.put_json(storage, job.INDEX_KEY, index, "x")
+            key = job.station_daily_key("rank", "20261218")
+            job.put_gz(storage, key, {**job.get_gz(storage, key), "stations": {}})
+            self.assertEqual(run(self.NOW)["daily"]["20261218"]["stations"], 3)
+            self.assertEqual(set(job.get_gz(storage, key)["stations"]), set(self.stations))
+            self.assertEqual(json.loads(storage.get(job.station_key("47159"))), page)
             later = run(self.NOW + timedelta(days=30))
             self.assertEqual(later["daily"]["20261218"]["station_days"], ["rank"])
             self.assertIsNone(storage.get(job.station_daily_key("lead", "20261218")))
@@ -1420,12 +1429,15 @@ class LayoutTest(unittest.TestCase):
 
     def test_stations_add_every_asos_hidden_from_the_panel(self):
         info = {108: {"lat": 37.57, "lon": 126.97, "elevation_m": 86.0, "source": "SFC"},
-                211: {"lat": 38.06, "lon": 128.17, "elevation_m": 200.0, "source": "SFC", "kma_name": "인제"},
+                211: {"lat": 38.06, "lon": 128.17, "elevation_m": 200.0, "source": "SFC", "kma_name": "인제", "group": stations.centre("11D10401")},
                 999: {"lat": 37.0, "lon": 127.0, "elevation_m": 10.0, "source": "AWS"}}
         built = stations.build_stations(info, "t")
         ids = {station["id"]: station for station in built["stations"]}
         self.assertTrue(ids["47108"]["panel"])
-        self.assertEqual((ids["47211"]["panel"], ids["47211"]["name"]), (False, "인제"))
+        self.assertEqual((ids["47211"]["panel"], ids["47211"]["name"], ids["47211"]["group"]), (False, "인제", "47104"))
+        # 21F20102 is Yeonggwang on the west coast; an unknown zone has no centre.
+        self.assertEqual([stations.centre(zone) for zone in ("21F20102", "21F10602", "11H20304", "11B20101", "", None)],
+                         ["47156", "47146", "47159", "47108", None, None])
         self.assertNotIn("47999", ids)
 
 

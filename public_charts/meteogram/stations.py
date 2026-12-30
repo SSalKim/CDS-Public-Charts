@@ -94,6 +94,10 @@ SIDE_PANEL = (
 STN_INF_URLS = ("https://apihub-pub.kma.go.kr/api/typ01/url/stn_inf.php",
                 "https://apihub.kma.go.kr/api/typ01/url/stn_inf.php")
 STN_TOTAL_URL = "https://apihub-pub.kma.go.kr/api/typ01/url/stn_total.php"
+# Regional centre by KMA forecast zone (stn_total FCT_ID, without its first digit: 2 = the zone's west coast), for the
+# stations outside the side panel: the verification page lists every station under its centre (12-30, user).
+CENTRES = (("1A", "47108"), ("1B", "47108"), ("1C1", "47131"), ("1C2", "47133"), ("1D", "47104"), ("1E", "47143"),
+           ("1F1", "47146"), ("1F2", "47156"), ("1G", "47184"), ("1H1", "47143"), ("1H2", "47159"))
 KOREA = {"south": 32.0, "north": 39.5, "west": 124.0, "east": 132.5}
 
 
@@ -172,8 +176,13 @@ def fetch_stn_inf(session, auth_key, *, kinds=("SFC", "AWS"), emit=print):
     return merged
 
 
+def centre(zone):
+    """The regional centre's id for a forecast zone code such as 11D10301, or None."""
+    return next((found for prefix, found in CENTRES if (zone or "")[1:].startswith(prefix)), None)
+
+
 def parse_stn_total(text, now_kst=None):
-    """{stn: {lat, lon, elevation_m, kma_name}} from stn_total.php. The body is comma-separated with a
+    """{stn: {lat, lon, elevation_m, kma_name, group}} from stn_total.php. The body is comma-separated with a
     ``#STN_ID,TM_ED,TM_ST,...`` column line (12-18); rows whose TM_ST..TM_ED (KST, YYYYMMDDHHMI, empty
     or zero end = still open) cover ``now_kst`` are current. Falls back to the whitespace stn_inf layout."""
     now = now_kst or time.strftime("%Y%m%d%H%M", time.gmtime(time.time() + 9 * 3600))
@@ -203,7 +212,7 @@ def parse_stn_total(text, now_kst=None):
         if not (KOREA["south"] <= lat <= KOREA["north"] and KOREA["west"] <= lon <= KOREA["east"]):
             continue
         result[int(row["STN_ID"])] = {"lat": round(lat, 5), "lon": round(lon, 5), "elevation_m": round(elevation, 2),
-                                      "kma_name": row.get("STN_KO") or row["STN_ID"]}
+                                      "kma_name": row.get("STN_KO") or row["STN_ID"], "group": centre(row.get("FCT_ID"))}
     return result if columns is not None else parse_stn_inf(text)
 
 
@@ -257,7 +266,7 @@ def build_stations(info, generated_at, source="KMA APIHUB stn_inf"):
     for stn, entry in sorted(info.items()):
         if stn in listed or entry.get("source") not in ("SFC", "ASOS"):
             continue
-        stations.append({"id": f"47{stn:03}", "stn": stn, "name": entry.get("kma_name") or str(stn), "group": None,
+        stations.append({"id": f"47{stn:03}", "stn": stn, "name": entry.get("kma_name") or str(stn), "group": entry.get("group"),
                          "panel": False, "lat": entry["lat"], "lon": entry["lon"],
                          "elevation_m": entry["elevation_m"], "source": entry["source"]})
     return {"format": 1, "generated_at": generated_at, "source": source, "stations": stations,

@@ -636,7 +636,6 @@ class Verifier:
         ``lacking``: {variable: leads} no archive holds, which the day is ranked without."""
         stations = self.stations()
         positions = {station["stn"]: (station["lat"], station["lon"]) for station in stations.values()}
-        listed = [name for name, station in stations.items() if station.get("panel") is not False]
         start = datetime.strptime(day, "%Y%m%d").replace(tzinfo=timezone.utc)
         done = index["daily"].get(day)
         obs_days = [(start + timedelta(days=n)).strftime("%Y%m%d") for n in range(0, SCORE_DAYS)]
@@ -651,7 +650,7 @@ class Verifier:
                 if not packs and not uppers:
                     return
                 self.archive(index, day, packs, stations)
-            sums = scores.Sums(stations=listed, sondes=sonde_check.STATION_IDS.values())
+            sums = scores.Sums(stations=stations, sondes=sonde_check.STATION_IDS.values())
             guests = self.guest_packs(index, day) if packs else {}
             scores.surface_scores(sums, {**packs, **guests}, stations,
                                   obs.asos_lookup(self.obs_files(index, "asos", obs_days)), max_dz=self.max_dz, now=self.now)
@@ -670,19 +669,22 @@ class Verifier:
                 **scores.with_group(before, record, "upper"), "generated_at": record["generated_at"]}
             models = record["models"]
         digest = hashlib.sha256(obs.dumps({**record, "generated_at": None}).encode()).hexdigest()[:12]
-        held = bool(done) and (not packs or bool(done.get("station_days"))) and (not uppers or bool(done.get("sonde_days")))
+        # A day scored before every station got its own scores (12-30, user; the side panel's before) is written again.
+        held = bool(done) and (not packs or (bool(done.get("station_days")) and done.get("stations") == len(stations))) and (not uppers or bool(done.get("sonde_days")))
         if held and done.get("digest") == digest:
             done["final"] = final
             return
         put_gz(self.storage, daily_key(day), record)
         self._json_cache[daily_key(day)] = record
-        parts = {name: done[name] for name in ("station_days", "sonde_days") if before and done.get(name)}   # of the kept group
+        parts = {name: done[name] for name in ("station_days", "stations", "sonde_days") if before and done.get(name)}   # of the kept group
         for given, name, prefix, own, group, of in ((packs, "station_days", "", sums.stations, "surface", SURFACE_MODELS),
                                                     (uppers, "sonde_days", "sonde-", sums.sondes, "upper", upper.MODELS)):
             if given:
                 for part, values in zip(("rank", "lead"), scores.station_parts(record, own, list(of), group)):
                     put_gz(self.storage, station_daily_key(prefix + part, day), {"format": 1, "date": day, "stations": values})
                 parts[name] = ["rank", "lead"]
+        if packs:
+            parts["stations"] = len(stations)
         index["daily"][day] = {"key": daily_key(day), "digest": digest, "final": final, "models": models, **parts}
         self.summary["scored"].append(day)
         self.emit({"event": "verify_daily", "day": day, "models": models, "final": final})

@@ -939,7 +939,7 @@ class StnTotalTest(unittest.TestCase):
                 "100,,200611071200,대관령,Daegwallyeong,1,37.67713,128.71834,772.43,773.4,1.5,=\n"
                 "211,0,202701010000,인제,Inje,1,38.06,128.17,200.0,201,1.5,=\n#7777END\n")
         info = stations.parse_stn_total(text, now_kst="202612181900")
-        self.assertEqual(info, {100: {"lat": 37.67713, "lon": 128.71834, "elevation_m": 772.43, "kma_name": "대관령"}})
+        self.assertEqual(info, {100: {"lat": 37.67713, "lon": 128.71834, "elevation_m": 772.43, "kma_name": "대관령", "group": None}})
 
     def test_parses_columns_from_the_header_and_never_logs_the_key(self):
         text = ("#START7777\n# STN_ID LON LAT STN_SP HT HT_PA STN_KO STN_EN\n"
