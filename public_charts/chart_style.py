@@ -471,7 +471,7 @@ PW_EXTREMA_COLOR = "#0000ff"
 # KMA's own rule (user, 2026-12-31): the highest or lowest point of a square window on KMA's map grid, see window_extrema.
 # cells is the window's half width (40 km a cell on the Asia map, 20 km on the Korea map), passes the light smoothing
 # before it, lowest the smallest number printed.
-WINDOW_RULES_CUTOVER = "2026123100"
+WINDOW_RULES_CUTOVER = "2026123018"
 WINDOW_RULES = {
     "asia": {"pressure": {"cells": 17, "passes": 12, "lowest": None}, "height": {"cells": 21, "passes": 12, "lowest": None},
              "temperature": {"cells": 21, "passes": 12, "lowest": None}, "vorticity": {"cells": 17, "passes": 6, "lowest": None},
