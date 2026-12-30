@@ -551,7 +551,7 @@ def decode_message(client, url, byte_range, cycle, hour, key):
             return Decoded(np.array(hit.values, dtype=np.float32), np.array(hit.latitude), np.array(hit.longitude),
                            dict(hit.metadata))
     field = decode(client.get(url, byte_range), cycle, hour, key)
-    recorder = grib_stage.RECORDER
+    recorder = grib_stage.sink()
     if recorder is not None:
         recorder.add(url, byte_range, cycle, hour, key, field)
     return field

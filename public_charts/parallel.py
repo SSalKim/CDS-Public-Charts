@@ -160,6 +160,8 @@ def initialize_renderer(events=None, cancelled=None, task_flags=None, work=None)
             os.environ.pop(name, None)
     for name in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS"):
         os.environ[name] = "1"
+    from . import grib_stage
+    grib_stage.spool_from_env()     # the compute helper only
     if work is not None:
         os.environ["PUBLIC_CHARTS_FIELD_CACHE_DIR"] = str(child_path(input_cache.storage_work(work),"raw-cache","partial-fields"))
         # One decoded APIHUB ECMWF cache for every lead on this machine (apihub_ecmwf.SHARED_ENV).
@@ -413,7 +415,7 @@ def stage_lead(target, work, existing, force=False, raw_override=None, renderer=
         artifacts.append(artifact)
         send("artifact", artifact)
 
-    result, error, handed = {}, None, None
+    result, error, handed, fields = {}, None, None, None
     try:
         kwargs = {"force": force, "checkpoint_root": checkpoints}
         if renderer is None:
@@ -435,12 +437,15 @@ def stage_lead(target, work, existing, force=False, raw_override=None, renderer=
         grib_stage.flush()
         if grib_stage.RECORDER is None:
             handed = hand_over(target, raw, staged)
+            if grib_stage.SPOOL is not None:
+                fields = grib_stage.SPOOL.take(model, cycle, hour, staged)
         if not raw_override:
             input_cache.save(work,target,raw)
             if error is None:
                 cleanup_raw(workspace)
         gc.collect()
     return {"artifacts": artifacts, "result": result, "error": error, **({"hand_over": handed} if handed else {}),
+            **({"fields": fields} if fields else {}),
             "render_seconds": round(time.monotonic() - started, 3), "pid": os.getpid(),
             "prefetch_seconds": preparation["inputs"]["seconds"] if preparation else 0}
 

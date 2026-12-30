@@ -23,13 +23,19 @@ Switched off with ``GRIB_STAGE=off`` (both sides).
 A lead also reads one or two fields of earlier hours (the rain at the start of its window). Each such
 scrap used to be an upload of its own, and the lead of that hour then uploaded the same field again
 (161 of 1,619 uploads in the night of 12-22). A scrap now waits ``SCRAP_HOLD_SECONDS`` for that lead.
+
+The compute helper cannot write to R2 (12-30): its processes keep the same fields on disk (``Spool``), they go
+to the coordinator with the lead's images, and the coordinator stages them after a check (``read_bundle``).
 """
+import hashlib
 import io
 import json
 import os
 import queue
 import threading
 import time
+import uuid
+from pathlib import Path
 
 import numpy as np
 
@@ -159,6 +165,18 @@ def _plain(value):
     return str(value)
 
 
+def staged_part(url, byte_range, key, decoded):
+    """(model, entry id, the field cut to BOX) of a decoded message the stage takes, else None."""
+    path = relative(url) if wanted(key) else None
+    model = path and model_of(path)
+    if not model:
+        return None
+    try:
+        return model, entry_id(path, byte_range, key), crop(decoded)
+    except ValueError:
+        return None
+
+
 class Recorder:
     """Chart side: keep the staged part of each decoded message; ``flush`` uploads in the background."""
 
@@ -171,18 +189,12 @@ class Recorder:
         self.thread = None
 
     def add(self, url, byte_range, cycle, hour, key, decoded):
-        if not wanted(key):
+        part = staged_part(url, byte_range, key, decoded)
+        if part is None:
             return
-        path = relative(url)
-        model = path and model_of(path)
-        if not model:
-            return
-        try:
-            field = crop(decoded)
-        except ValueError:
-            return
+        model, name, field = part
         with self.lock:
-            self.pending.setdefault((model, cycle, int(hour)), {})[entry_id(path, byte_range, key)] = field
+            self.pending.setdefault((model, cycle, int(hour)), {})[name] = field
 
     def keep(self, model, cycle, hour, fields):
         """Stage fields made here ({entry id: Decoded}, already cut), not a message of the source: ai3h."""
@@ -266,6 +278,79 @@ class Recorder:
                    "fields": len(merged), "added": len(fields), "bytes": len(blob)})
 
 
+class Spool:
+    """The compute helper's side: every field in a file of its own as soon as it is decoded, by the hour it is
+    valid at, so that it does not matter which process or lead read it first. ``take`` packs a lead's hours."""
+
+    def __init__(self, root, *, emit=None):
+        self.root = Path(root)
+        self.emit = emit or (lambda event: print(json.dumps(event), flush=True))
+
+    def _directory(self, model, cycle, hour):
+        return self.root/model/cycle/f"{int(hour):03}"
+
+    def add(self, url, byte_range, cycle, hour, key, decoded):
+        try:
+            part = staged_part(url, byte_range, key, decoded)
+            if part is None:
+                return
+            model, name, field = part
+            path = self._directory(model, cycle, hour)/(hashlib.sha256(name.encode()).hexdigest()[:32]+".npz")
+            if path.exists():
+                return
+            path.parent.mkdir(parents=True, exist_ok=True)
+            temporary = path.with_name(f"{uuid.uuid4().hex}.tmp")
+            temporary.write_bytes(encode({name: field}))
+            temporary.replace(path)
+        except Exception as error:  # best effort: the meteogram downloads what is missing
+            self.emit({"event": "grib_spool_failed", "cycle": cycle, "hour": hour, "error": type(error).__name__})
+
+    def take(self, model, cycle, hour, directory):
+        """The file with everything kept so far for a lead, or None. A later try of the lead sends it all again:
+        the coordinator adds only what is new. The name follows the content, so no file changes once made."""
+        try:
+            entries = {}
+            for valid in bundle_hours(model, cycle, hour):
+                for path in sorted(self._directory(model, cycle, valid).glob("*.npz")):
+                    entries.update({f"{valid:03}|{name}": field for name, field in decode(path.read_bytes()).items()})
+            if not entries:
+                return None
+            blob = encode(entries)
+            path = Path(directory)/f"fields-{hashlib.sha256(blob).hexdigest()[:16]}.npz"
+            path.write_bytes(blob)
+            return {"path": str(path), "count": len(entries)}
+        except Exception as error:
+            self.emit({"event": "grib_spool_failed", "model": model, "cycle": cycle, "hour": hour,
+                       "error": type(error).__name__})
+            return None
+
+
+def bundle_hours(model, cycle, hour):
+    """The hours a lead hands over: its own and those after the lead before it (the ECMWF rain and snow steps)."""
+    from .sources import forecast_hours
+    earlier = [lead for lead in forecast_hours(model, cycle) if lead < hour]
+    return range(max(earlier)+1 if earlier else hour, hour+1)
+
+
+def read_bundle(blob, model, cycle, hour):
+    """{hour: {entry id: Decoded}} of a helper's file, checked: nothing but this lead's fields reaches the stage."""
+    hours, result = bundle_hours(model, cycle, hour), {}
+    south, north, west, east = BOX
+    for name, field in decode(blob).items():
+        valid, _, entry = name.partition("|")
+        path, key = entry.partition("|")[0], entry.rpartition("|")[2]
+        latitude, longitude = field.latitude, field.longitude
+        if (not valid.isdigit() or int(valid) not in hours or entry.count("|") != 2 or model_of(path) != model
+                or not wanted(key) or field.values.dtype != np.float32 or not latitude.size or not longitude.size
+                or field.values.shape != (latitude.size, longitude.size)
+                or not (np.diff(latitude) > 0).all() or not (np.diff(longitude) > 0).all()
+                or latitude[0] < south-.01 or latitude[-1] > north+.01
+                or longitude[0] < west-.01 or longitude[-1] > east+.01):
+            raise ValueError("Unexpected field from the helper")
+        result.setdefault(int(valid), {})[entry] = field
+    return result
+
+
 class Reader:
     """Meteogram side: ``lookup`` returns a staged Decoded or None; objects are read once per process
     (a missing one is asked again after ``retry_seconds``)."""
@@ -317,6 +402,21 @@ class Reader:
 
 RECORDER = None
 READER = None
+SPOOL = None
+SPOOL_ENV = "PUBLIC_CHARTS_GRIB_SPOOL"     # set by the compute helper: the directory of its Spool
+
+
+def spool_from_env(env=None):
+    """The helper's worker processes: keep the fields on disk when there is no recorder."""
+    global SPOOL
+    env = os.environ if env is None else env
+    SPOOL = Spool(env[SPOOL_ENV]) if env.get(SPOOL_ENV) and enabled(env) else None
+    return SPOOL
+
+
+def sink():
+    """Where the charts put what they decode: the recorder, the helper's spool, or None."""
+    return RECORDER if RECORDER is not None else SPOOL
 
 
 def held(url, byte_range, cycle, hour, key):
@@ -337,9 +437,10 @@ def icon_wanted(parameter, level):
 
 def icon_record(url, cycle, hour, parameter, level, decoded):
     """Chart side: keep the BOX part of a remapped ICON field (only chart-domain remaps cover BOX)."""
-    if RECORDER is None or not icon_wanted(parameter, level):
+    target = sink()
+    if target is None or not icon_wanted(parameter, level):
         return
-    RECORDER.add(url, None, cycle, hour, ICON_KEY, decoded)
+    target.add(url, None, cycle, hour, ICON_KEY, decoded)
 
 
 def icon_lookup(url, cycle, hour, parameter, level, bounds):
@@ -382,7 +483,8 @@ def flush():
 
 def ukmo_record(url, cycle, hour, arrays, meta):
     """Chart side: keep the BOX part of a UKMO region read (every value and flag array of the file)."""
-    if RECORDER is None:
+    target = sink()
+    if target is None:
         return
     from .sources import Decoded
     latitude, longitude = arrays["latitude"], arrays["longitude"]
@@ -390,8 +492,8 @@ def ukmo_record(url, cycle, hour, arrays, meta):
     for name, values in arrays.items():
         if name in ("latitude", "longitude"):
             continue
-        RECORDER.add(url, None, cycle, hour, f"{UKMO_KEY}:{name}",
-                     Decoded(values, latitude, longitude, {"ukmo_meta": json.dumps(info)}))
+        target.add(url, None, cycle, hour, f"{UKMO_KEY}:{name}",
+                   Decoded(values, latitude, longitude, {"ukmo_meta": json.dumps(info)}))
 
 
 def ukmo_lookup(url, cycle, hour, token, levels, bounds):
