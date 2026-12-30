@@ -6,7 +6,7 @@ import numpy as np
 from public_charts import chart_style as S, plotter as P, policy
 from public_charts.window_extrema import MAP_GRIDS, window_extrema
 
-NEW, OLD = S.WINDOW_RULES_CUTOVER, "2026123018"
+NEW, OLD = S.WINDOW_RULES_CUTOVER, "2026123012"
 
 
 def grid(domain, step=.25):
