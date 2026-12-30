@@ -11,7 +11,7 @@ from threading import RLock
 from public_charts.artifacts import ArtifactError, GitHubArtifacts, validate_session
 from public_charts import input_cache, laptop
 from public_charts.parallel import LeadQueue, execute_leads
-from public_charts.remote import (HEARTBEAT_SECONDS, POLL_SECONDS, SCHEMA, identity,
+from public_charts.remote import (HEARTBEAT_SECONDS, MAX_HELPER_LEADS, POLL_SECONDS, SCHEMA, identity,
                                   image_size, pack_bundle, target_keys, validate_message)
 from public_charts.resources import LaptopLease, ResourceSampler, WorkerMemoryBudget, worker_count
 
@@ -22,6 +22,14 @@ CONTROL_POLL_SECONDS = 10
 # whose bundle still fails goes back to the main runner. Heartbeats try once: the next poll retries.
 UPLOAD_ATTEMPTS = 3
 UPLOAD_RETRY_SECONDS = (5, 15)
+
+
+def prepare_worker_count(env=None):
+    """Four on a GitHub runner, as the coordinator there; a laptop, with less memory, keeps two.
+
+    The helper kept two when the coordinator got four (2026-11-19). On AIFS both were busy more than half of the
+    time, and its short leads waited for them."""
+    return 4 if (os.environ if env is None else env).get("RUNNER_ENVIRONMENT") == "github-hosted" else 2
 
 
 def smoke_renderer(model, cycle, hour, root, existing, publish, **kwargs):
@@ -209,10 +217,10 @@ class ComputeHelper:
             return
         message, files = self.transport.read(latest)
         validate_message(message,self.session,self.code_sha)
-        if files or message.get("kind") != "control" or not isinstance(message.get("leases"),list) or len(message["leases"]) > 6:
+        if files or message.get("kind") != "control" or not isinstance(message.get("leases"),list) or len(message["leases"]) > MAX_HELPER_LEADS:
             raise ValueError("Invalid coordinator control")
         candidates = message.get("candidates",[])
-        if not isinstance(candidates,list) or len(candidates) > 6:
+        if not isinstance(candidates,list) or len(candidates) > MAX_HELPER_LEADS:
             raise ValueError("Invalid helper candidates")
         for candidate in candidates:
             target_keys(candidate)
@@ -355,6 +363,7 @@ class ComputeHelper:
                           can_schedule=self.can_schedule,can_finish=self.can_finish,on_idle=self.tick,
                           target_valid=self.target_valid,
                           progress=self.progress,memory_budget=self.memory_budget,
+                          prepare_workers=prepare_worker_count(),
                           helper_memory_wait=30 if self.reclaim else None)
             for key in list(self.waiting):
                 self.flush(key)

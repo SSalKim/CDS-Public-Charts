@@ -787,6 +787,19 @@ class ActionRoleTests(unittest.TestCase):
                 self.assertEqual(helper.run(),0)
                 execute.assert_called_once()
 
+    def test_a_github_helper_prepares_four_leads_at_once_and_a_laptop_two(self):
+        from public_charts_helper import ComputeHelper
+        for runner,workers in (("github-hosted",4),("self-hosted",2)):
+            with self.subTest(runner),patch.dict("os.environ",{"RUNNER_ENVIRONMENT":runner}), \
+                 patch("public_charts_helper.LaptopLease") as lease,patch("public_charts_helper.ResourceSampler") as sampler, \
+                 patch("public_charts_helper.execute_leads") as execute,patch("sys.stdout",new_callable=io.StringIO):
+                helper=ComputeHelper(FakeArtifacts(),SESSION,SHA,"unused",4)
+                lease.return_value.acquire.return_value=True
+                sampler.return_value.finish.return_value={}
+                with patch.object(helper,"tick"):
+                    self.assertEqual(helper.run(),0)
+                self.assertEqual(execute.call_args.kwargs["prepare_workers"],workers)
+
     def test_helper_still_stops_on_stale_control_deadline_and_safety_caps(self):
         from public_charts_helper import ComputeHelper
         with patch("public_charts_helper.time.time",return_value=100.) as clock:
