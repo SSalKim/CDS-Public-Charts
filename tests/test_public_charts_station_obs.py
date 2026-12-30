@@ -9,6 +9,7 @@ from public_charts.meteogram import mqc, station_obs
 NOW = datetime(2026, 12, 30, 3, 15, tzinfo=timezone.utc)      # 12:15 KST
 HOUR = timedelta(hours=1)
 STATIONS = """#START7777
+# STN_ID LON LAT STN_SP HT HT_WD LAU_ID STN_AD STN_KO STN_EN STN_CD FCT_ID LAW_ID BASIN LAW_ADDR
  419 126.98736000 37.55236000 01111000 267.05 7.00 4108 109 중구 * ---- 11B10101 1114014200 101 서울특별시 중구 예장동
 #7777END
 """

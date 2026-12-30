@@ -137,19 +137,19 @@ def parse_snow(text, when):
 def parse_stations(text):
     """[{id, stn, name, group, lat, lon, elevation_m, address}] from stn_inf.php?inf=AWS, which lists ASOS as well."""
     places = station_list.parse_stn_inf(text)
-    result = []
+    result = {}      # the last row of a station is the current one
     for line in text.splitlines():
         words = line.split()
         if not words or not words[0].isdigit() or int(words[0]) not in places:
             continue
-        place = places.pop(int(words[0]))
+        place = places[int(words[0])]
         zone = next((k for k, word in enumerate(words) if re.fullmatch(r"\d\d[A-H]\d{5}", word)), None)
         # FCT_ID, LAW_ID, BASIN, then the address
         address = " ".join(words[zone + 3:]) if zone else ""
-        result.append({"id": words[0], "stn": int(words[0]), "name": place.get("kma_name") or words[0],
+        result[int(words[0])] = {"id": words[0], "stn": int(words[0]), "name": place.get("kma_name") or words[0],
                        "group": station_list.centre(words[zone]) if zone else None, "lat": place["lat"], "lon": place["lon"],
-                       "elevation_m": place["elevation_m"], "address": address})
-    return sorted(result, key=lambda station: station["stn"])
+                       "elevation_m": place["elevation_m"], "address": address}
+    return [result[number] for number in sorted(result)]
 
 
 class Table:
