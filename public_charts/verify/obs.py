@@ -36,15 +36,19 @@ MAX_BYTES = 16 * 1024 * 1024
 # RN_DAY RN_JUN RN_INT SD_HR3 SD_DAY SD_TOT ...; a "# YYMMDDHHMI STN ..." header row, when the answer has
 # one, wins (``asos_columns``).
 ASOS_COLUMNS = {"tm": 0, "stn": 1, "wd": 2, "ws": 3, "pa": 7, "ps": 8, "ta": 11, "td": 12, "hm": 13, "rn": 15,
-                "sd3": 19, "sdt": 21}
+                "rnd": 16, "sd3": 19, "sdt": 21}
 ASOS_NAMES = {"wd": "WD", "ws": "WS", "pa": "PA", "ps": "PS", "ta": "TA", "td": "TD", "hm": "HM", "rn": "RN",
-              "sd3": "SD_HR3", "sdt": "SD_TOT"}
+              "rnd": "RN_DAY", "sd3": "SD_HR3", "sdt": "SD_TOT"}
 # sd3: 3-hour fresh snow (cm, at 3-hourly KST hours), sdt: snow depth (cm); 12-21, weekly guidance OBS snow.
-ASOS_REV = 2  # of the stored days; a day of an older one is fetched again (2: wind direction in 36 points, 12-26)
-ASOS_FIELDS = ("ta", "td", "ps", "ws", "wd", "rn", "sd3", "sdt")
+# rnd: rain since 00:01 KST (mm), reported every hour in winter too, unlike rn (12-30, user). The 00 KST row still holds the
+# whole day before; 01 KST starts again. The reader takes differences (viewer ``obsRain``).
+# Of the stored days; a day of an older one is fetched again (2: wind direction in 36 points, 12-26; 3: rnd, 12-30).
+ASOS_REV = 3
+ASOS_FIELDS = ("ta", "td", "ps", "ws", "wd", "rn", "sd3", "sdt", "rnd")
+ASOS_CHUNK_DAYS = 7  # days of one ``asos_days`` call
 # Physical limits; outside them the value is dropped (missing flags are -9, -99, -999 ...).
 LIMITS = {"ta": (-50.0, 50.0), "td": (-60.0, 40.0), "ps": (900.0, 1080.0), "ws": (0.0, 75.0),
-          "wd": (0.0, 360.0), "rn": (0.0, 300.0), "sd3": (0.0, 200.0), "sdt": (0.0, 500.0)}
+          "wd": (0.0, 360.0), "rn": (0.0, 300.0), "rnd": (0.0, 1500.0), "sd3": (0.0, 200.0), "sdt": (0.0, 500.0)}
 STANDARD_LEVELS = (850, 700, 500, 300, 200)
 SONDE_REV = 2  # like ``ASOS_REV``, for the days the job still reads anyway (2: 300 and 200 hPa instead of 250, 12-26)
 SONDE_FIELDS = ("t", "td", "z", "u", "v", "lat", "lon")
@@ -191,12 +195,12 @@ def asos_columns(text):
 
 
 def parse_asos(text):
-    """{(utc datetime, stn): {ta, td, ps, ws, wd, rn}} from a kma_sfctm2 answer.
+    """{(utc datetime, stn): {ta, td, ps, ws, wd, rn, sd3, sdt, rnd}} from a kma_sfctm2 answer.
 
     RN is the hourly amount from April to October; from November to March it is the 3-hour amount at
     03, 06, ... 24 KST and -9 in between, so summing the hours of a 6 h (UTC 00/06/12/18) window gives
     the 6 h total either way. -9 (no rain recorded) counts as 0 when the station reported a
-    temperature in the same row, otherwise as missing.
+    temperature in the same row, otherwise as missing. RN_DAY (``rnd``) reads -9 the same way until the first rain of its day.
     """
     degrees = wind_unit(text)
     columns = asos_columns(text)
@@ -212,10 +216,11 @@ def parse_asos(text):
             row["wd"] = (row["wd"] * degrees) % 360.0
         for name in ("ta", "td", "ps", "ws", "wd"):
             row[name] = _limited(name, row[name])
-        rain = row["rn"]
-        if rain is not None and rain < 0:
-            rain = 0.0 if row["ta"] is not None else None
-        row["rn"] = _limited("rn", rain)
+        for name in ("rn", "rnd"):
+            rain = row[name]
+            if rain is not None and rain < 0:
+                rain = 0.0 if row["ta"] is not None else None
+            row[name] = _limited(name, rain)
         # SD_HR3 is reported at 03, 06, ... 24 KST; -9 there with a temperature means no new snow.
         if row["sd3"] is not None and row["sd3"] < 0:
             row["sd3"] = 0.0 if row["ta"] is not None and (valid + KST).hour % 3 == 0 else None

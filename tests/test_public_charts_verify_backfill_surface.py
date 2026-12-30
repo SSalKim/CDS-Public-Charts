@@ -40,7 +40,7 @@ def pack(model, cycle, error=0.0, leads=surface.LEADS, rain=0.0):
 
 
 def asos_days(first, count):
-    row = {"ta": 2.0, "td": -3.0, "ps": 1020.0, "ws": 2.0, "wd": 0, "rn": 0.0, "sd3": None, "sdt": None}
+    row = {"ta": 2.0, "td": -3.0, "ps": 1020.0, "ws": 2.0, "wd": 0, "rn": 0.0, "sd3": None, "sdt": None, "rnd": 0.0}
     hours = {f"{hour:02}": {"108": [row[name] for name in obs.ASOS_FIELDS]} for hour in range(24)}
     days = backfill.days_between(first, (datetime.strptime(first, "%Y%m%d") + timedelta(days=count - 1)).strftime("%Y%m%d"))
     return {day: {"format": 1, "date": day, "columns": list(obs.ASOS_FIELDS), "hours": hours, "failed_hours": []} for day in days}

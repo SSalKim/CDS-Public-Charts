@@ -372,7 +372,8 @@ class Verifier:
         outdated = {kind: {day for day, record in index["obs"].get(kind, {}).items() if record.get("rev") != rev}
                     for kind, rev in revs.items()}
         outdated["sonde"] &= set(recent)  # no older day has a forecast of the new levels
-        for day in sorted({*recent, *outdated["asos"]}):
+        past = self.past_asos(sorted(outdated["asos"] - set(recent)))
+        for day in sorted({*recent, *(outdated["asos"] if past is None else past)}):
             back = (today - datetime.strptime(day, "%Y%m%d").replace(tzinfo=timezone.utc)).days
             settled = self.now >= today - timedelta(days=back - 1) + timedelta(hours=3)
             for kind, fetch in (("asos", obs.asos_day), ("sonde", obs.sonde_day)):
@@ -383,7 +384,8 @@ class Verifier:
                 if kind == "sonde" and back == 0 and self.now.hour < 3:
                     continue
                 try:
-                    value = fetch(self.session, self.auth_key, day, emit=self.emit)
+                    value = past[day] if kind == "asos" and past and day in past else \
+                        fetch(self.session, self.auth_key, day, emit=self.emit)
                 except obs.ObsError as error:
                     self.failed("obs", error, kind=kind, day=day)
                     continue
@@ -416,6 +418,28 @@ class Verifier:
                                            "rev": revs[kind]}
                 self._json_cache.pop(day_key(kind, day), None)
                 self.summary["obs_days"].append({"kind": kind, "day": day, "hours": count})
+
+    def past_asos(self, days):
+        """{day: record} of outdated days, a week in one call (12-26, user: do not ask day by day); None for a single
+        day, which the caller asks for itself. The days of a call that failed wait for the next run."""
+        if len(days) < 2:
+            return None
+        chunks, found = [], {}
+        for day in days:
+            if not chunks or datetime.strptime(day, "%Y%m%d") - datetime.strptime(chunks[-1][0], "%Y%m%d") >= timedelta(
+                    days=obs.ASOS_CHUNK_DAYS):
+                chunks.append([])
+            chunks[-1].append(day)
+        for chunk in chunks:
+            if self.expired():
+                break
+            try:
+                records = obs.asos_days(self.session, self.auth_key, chunk[0], chunk[-1], emit=self.emit)
+            except obs.ObsError as error:
+                self.emit({"event": "verify_obs_past_failed", "from": chunk[0], "to": chunk[-1], "error": str(error)})
+                break
+            found.update({day: records[day] for day in chunk if day in records})
+        return found
 
     def add_sondes(self, index, days):
         self.add_observations(index, "sonde", days)

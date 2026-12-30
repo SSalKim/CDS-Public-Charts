@@ -30,7 +30,7 @@ LAST_LEAD = scores.RANK_LEADS[1]
 LEADS = [lead for lead in scores.UPPER_LEADS if lead <= LAST_LEAD]
 ATTEMPTS = 4
 PATIENCE = 8
-ASOS_CHUNK_DAYS = 7
+ASOS_CHUNK_DAYS = obs.ASOS_CHUNK_DAYS
 
 
 class BudgetSpent(RuntimeError):
