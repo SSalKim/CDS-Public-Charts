@@ -50,10 +50,13 @@ FIELDS = (("ta", 0.1, "TA", (-50, 50), "ta"), ("hm", 0.1, "HM", (0, 100), "hm"),
           ("sd", 0.1, None, (0, 500), "sd"))
 NAMES = tuple(field[0] for field in FIELDS)
 SNOW = NAMES.index("sd")
-# A depth of 2 cm or more that is 0 an hour later and back within these hours was never gone (350, 12-30: 46.7, 0, 0, 46.8).
-DROPOUT_HOURS, DROPOUT_FROM, DROPOUT_BACK = 6, 20, 0.85
+# A depth that is 0 an hour later and back to DROPOUT_BACK of it within some hours was never gone: from 2 cm within 6 hours
+# (350, 12-30: 46.7, 0, 0, 46.8), from 5 cm within 36 (695, 12-19: 22.4, 23 hours of 0, 22.0). No 5 cm melt in an hour,
+# so while the newest hours are such zeros they are hidden too. Counting them would add the old snow as new each time.
+DROPOUTS = ((50, 36), (20, 6))
+DROPOUT_BACK = 0.85
 # KMA stalls now and then in the middle of an answer; the others take 0.3 to 2 s.
-TIMEOUT, ATTEMPTS = (5, 15), 4
+TIMEOUT, ATTEMPTS = (4, 6), 4
 FRESH, IMMUTABLE = "no-cache", "public, max-age=31536000, immutable"
 
 
@@ -237,14 +240,15 @@ class Table:
 def dropouts(depth):
     """Mask of the hours at which a snow depth is 0 between two like ones (int16[station, hour])."""
     mask = np.zeros(depth.shape, dtype=bool)
-    for row, k in zip(*np.nonzero((depth[:, :-1] >= DROPOUT_FROM) & (depth[:, 1:] == 0))):
+    end = depth.shape[1]
+    for row, k in zip(*np.nonzero((depth[:, :-1] >= DROPOUTS[-1][0]) & (depth[:, 1:] == 0))):
         before = depth[row, k]
-        for later in range(k + 2, min(k + 2 + DROPOUT_HOURS, depth.shape[1])):
-            if depth[row, later] >= before * DROPOUT_BACK:
-                mask[row, k + 1:later] = depth[row, k + 1:later] == 0
-                break
-            if depth[row, later] > 0:
-                break
+        hours = next(hours for least, hours in DROPOUTS if before >= least)
+        back = next((later for later in range(k + 2, min(k + 2 + hours, end)) if depth[row, later] > 0), None)
+        if back is None and before >= DROPOUTS[0][0] and end - (k + 1) <= hours:
+            back = end
+        if back is not None and (back == end or depth[row, back] >= before * DROPOUT_BACK):
+            mask[row, k + 1:back] = depth[row, k + 1:back] == 0
     return mask
 
 

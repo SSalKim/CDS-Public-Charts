@@ -3,6 +3,8 @@ from datetime import datetime, timedelta, timezone
 import json
 import unittest
 
+import numpy as np
+
 from public_charts import apihub_aux
 from public_charts.meteogram import mqc, station_obs
 
@@ -176,8 +178,16 @@ class StationObsTest(unittest.TestCase):
     def test_a_depth_that_drops_out_is_no_melting(self):
         table = self.run_with(Hub(depth=lambda when: 0.0 if when in (kst(8), kst(9)) else 12.0))
         self.assertLess(self.at(table, "sd", 8), station_obs.WITHHELD_BELOW)
-        table = self.run_with(Hub(depth=lambda when: 0.0 if when >= kst(8) else 12.0))
-        self.assertEqual(self.at(table, "sd", 8), 0)
+
+    def test_how_long_a_depth_may_drop_out(self):
+        def hidden(before, zeros, after):
+            depth = np.array([[before, *[0] * zeros, *after]], dtype=np.int16)
+            return int(station_obs.dropouts(depth).sum())
+        self.assertEqual(hidden(224, 23, [220, 220]), 23)
+        self.assertEqual(hidden(224, 37, [220]), 0)
+        self.assertEqual([hidden(30, 6, [29]), hidden(30, 7, [29])], [6, 0])
+        self.assertEqual(hidden(224, 5, [40]), 0)                    # new snow after the old was gone
+        self.assertEqual([hidden(224, 5, []), hidden(30, 5, [])], [5, 0])    # not back yet
 
     def test_each_failure_leaves_what_is_stored(self):
         records = [record(419, "202612300900", "202612301100", "20261230120000", flag(), "오탐지")]
