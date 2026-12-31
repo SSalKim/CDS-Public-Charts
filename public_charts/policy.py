@@ -238,6 +238,10 @@ def weathernext_snow(cycle):
 
 # Centres and extreme values by KMA's window rule (chart_style.WINDOW_RULES); a cycle that began before the merge is drawn again.
 WINDOW_RULES_RENDER_STEP = 25600
+# The Korea map's own windows and its limit of letters (chart_style.KOREA_WINDOW_CELLS). They begin in the middle of cycle
+# 2026123100: its charts drawn before the merge stay as they are (user), so the version changes from the next cycle on.
+KOREA_LETTERS_VERSION_CUTOVER = "2026123106"
+KOREA_LETTERS_RENDER_STEP = 51200
 
 
 def render_version(cycle,model=None,product=None,domain=None):
@@ -247,6 +251,7 @@ def render_version(cycle,model=None,product=None,domain=None):
               product!="surfce" and winter_composite(cycle,model,product,domain)) else 0)
             +(KMA_STYLE_RENDER_STEP if kma_style(cycle) else 0)
             +(WINDOW_RULES_RENDER_STEP if cycle>=WINDOW_RULES_CUTOVER else 0)
+            +(KOREA_LETTERS_RENDER_STEP if domain!="asia" and cycle>=KOREA_LETTERS_VERSION_CUTOVER else 0)
             +(SMOOTHING_RENDER_STEP if model_smoothing(cycle) else 0)
             +(UKMO_BELOW_GROUND_RENDER_STEP if model=="ukmo" and ukmo_below_ground(cycle) else 0)
             +(KMA_SNOW_WINDOW_RENDER_STEP if kma_snow_window(cycle) and product!="surfce"
