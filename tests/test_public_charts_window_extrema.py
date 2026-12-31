@@ -1,7 +1,11 @@
+import tempfile
 import unittest
+from pathlib import Path
+from unittest import mock
 
 import cartopy.crs as ccrs
 import numpy as np
+from matplotlib.axes import Axes
 
 from public_charts import chart_style as S, plotter as P, policy
 from public_charts.window_extrema import MAP_GRIDS, window_extrema
@@ -117,6 +121,41 @@ class WindowExtremaTest(unittest.TestCase):
         for product in ("surfce", "gph500"):
             self.assertEqual(policy.render_version(NEW, "gfs", product, "asia")-policy.render_version(OLD, "gfs", product, "asia"),
                              policy.WINDOW_RULES_RENDER_STEP)
+
+    def test_the_korea_map_has_a_window_for_each_model_and_a_limit(self):
+        after, before = S.KOREA_LETTERS_CUTOVER, NEW
+        cells = {model: tuple(S.window_rule("hkor", kind, after, model=model)["cells"] for kind in ("pressure", "height", "temperature"))
+                 for model in ("ecmwf", "ecmwf01", "icon", "gfs", "aigfs", "aifs", None)}
+        self.assertEqual(cells, {"ecmwf": (4, 4, 4), "ecmwf01": (4, 4, 4), "icon": (4, 4, 4), "gfs": (5, 5, 4), "aigfs": (6, 6, 5),
+                                 "aifs": (3, 3, 2), None: (4, 4, 4)})
+        self.assertIs(S.window_rule("hkor", "pressure", before, model="aigfs"), S.WINDOW_RULES["hkor"]["pressure"])
+        for domain, kind in (("asia", "pressure"), ("asia", "temperature"), ("hkor", "wind"), ("hkor", "vorticity"), ("hkor", "precipitation")):
+            self.assertIs(S.window_rule(domain, kind, after, model="aigfs"), S.WINDOW_RULES[domain][kind])
+        self.assertEqual(policy.render_version(after, "gfs", "gph700", "hkor")-policy.render_version(before, "gfs", "gph700", "hkor"),
+                         policy.KOREA_LETTERS_RENDER_STEP)
+        self.assertEqual(policy.render_version(after, "gfs", "gph700", "asia"), policy.render_version(before, "gfs", "gph700", "asia"))
+
+    def test_a_crowded_korea_map_is_drawn_with_a_wider_window(self):
+        latitude, longitude = grid("hkor")
+        rows, columns = np.meshgrid(latitude, longitude, indexing="ij")
+        crowded = 101500+200*np.sin(rows*2.6)*np.cos(columns*2.1)+20*(rows-37)
+        quiet = 101500+900*np.sin((rows-30)*.35)*np.cos((columns-126)*.3)
+        def letters(value, cycle):
+            arrays = {"latitude": latitude, "longitude": longitude, "pressure_msl": value,
+                      "total_precipitation_3h": np.zeros_like(value), "total_precipitation_12h": np.zeros_like(value)}
+            for level, height in ((850, 1450), (925, 750)):
+                arrays[f"geopotential_{level}"], arrays[f"temperature_{level}"] = np.full_like(value, height*9.80665), np.full_like(value, 270.)
+            seen, annotate = [], Axes.annotate
+            def record(axes, text, *args, **options):
+                if str(options.get("gid", "")).startswith("center-pressure"):
+                    seen.append(text)
+                return annotate(axes, text, *args, **options)
+            with mock.patch.object(Axes, "annotate", record), tempfile.TemporaryDirectory() as folder:
+                P.render(arrays, cycle, 24, "surfce", "hkor", Path(folder)/"map.png", profile=S.PUBLIC_PROFILE, model_id="gfs")
+            return len(seen)//2
+        self.assertGreater(letters(crowded, NEW), S.KOREA_LETTERS_LIMIT)
+        self.assertTrue(0 < letters(crowded, S.KOREA_LETTERS_CUTOVER) <= S.KOREA_LETTERS_LIMIT)
+        self.assertTrue(0 < letters(quiet, S.KOREA_LETTERS_CUTOVER) <= S.KOREA_LETTERS_LIMIT)
 
 
 if __name__ == "__main__":

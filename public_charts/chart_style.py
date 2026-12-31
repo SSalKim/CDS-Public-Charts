@@ -486,11 +486,24 @@ WINDOW_RULES = {
 }
 
 
-def window_rule(domain, kind, cycle, profile=PUBLIC_PROFILE):
+# The Korea map carries about 1.2 times KMA's letters (user, 2026-12-31). The finer a model's field, the wider its window:
+# cells for pressure and height, and for temperature; the other models keep the 4 cells of WINDOW_RULES. Where a field would
+# still get more than limit letters, highs and lows together, its window grows a cell at a time until it does not.
+# Counted against KMA's ECMWF charts of 2026122400, 2026122800 and 2026123012, +24 to +240 h.
+KOREA_LETTERS_CUTOVER = "2026123106"
+KOREA_LETTERS_LIMIT = 8
+KOREA_WINDOW_CELLS = {"gfs": (5, 4), "aigfs": (6, 5), "aifs": (3, 2)}
+
+
+def window_rule(domain, kind, cycle, profile=PUBLIC_PROFILE, model=None):
     """The window rule of a field, or None where the older rules below stay in use."""
     if profile != PUBLIC_PROFILE or cycle is None or cycle < WINDOW_RULES_CUTOVER:
         return None
-    return WINDOW_RULES[domain].get(kind)
+    rule = WINDOW_RULES[domain].get(kind)
+    if domain == "hkor" and kind in ("pressure", "height", "temperature") and cycle >= KOREA_LETTERS_CUTOVER:
+        cells = KOREA_WINDOW_CELLS.get(model, (rule["cells"],)*2)[kind == "temperature"]
+        return {**rule, "cells": cells, "limit": KOREA_LETTERS_LIMIT}
+    return rule
 
 
 def kma_center_rule(domain, kind):

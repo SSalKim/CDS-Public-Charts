@@ -59,7 +59,7 @@ from .chart_style import (legend_box, map_spec, heading_style, source_note_alpha
                          KIM_LOOK_COASTS,KIM_LOOK_EDGE_NAMES,KIM_LOOK_GRID_DASHES,KIM_LOOK_HATCH_WIDTH,KIM_LOOK_STREAM_DENSITY,
                          KIM_LOOK_ARROW_LATTICE,KIM_LOOK_THETA_COLORS)
 from . import kim_map
-from .window_extrema import window_extrema
+from .window_extrema import MAP_GRIDS, window_extrema
 from .dates import parse_cycle
 from .policy import WINTER_REGION_CUTOVER, kma_style, model_smoothing
 from .streamlines import streamlines as fast_streamlines
@@ -1380,15 +1380,20 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
                 return result
 
             shown = []
-            window = window_rule(domain, kind, cycle, profile)
-            for mark, high, color in modes if window else ():
-                for row, col, actual in window_extrema(value, arrays["latitude"], arrays["longitude"], projection, domain,
-                                                       window, high, valid_mask):
-                    point = annotation_point(row, col, edge=True)
-                    if point is None or (contour_filter is not None and quality_kind is not None and
-                                         contour_filter(np.array([[point[0], point[1]]]), actual, quality_kind)):
-                        continue
-                    shown.append((mark, color, (0., row, col, actual)))
+            window = window_rule(domain, kind, cycle, profile, model_id)
+            while window:
+                for mark, high, color in modes:
+                    for row, col, actual in window_extrema(value, arrays["latitude"], arrays["longitude"], projection, domain,
+                                                           window, high, valid_mask):
+                        point = annotation_point(row, col, edge=True)
+                        if point is None or (contour_filter is not None and quality_kind is not None and
+                                             contour_filter(np.array([[point[0], point[1]]]), actual, quality_kind)):
+                            continue
+                        shown.append((mark, color, (0., row, col, actual)))
+                # A crowded map is searched again with a wider window; one as wide as the map leaves a high and a low.
+                if len(shown) <= window.get("limit", len(shown)) or window["cells"] >= max(MAP_GRIDS[domain][3:]):
+                    break
+                window, shown = {**window, "cells": window["cells"]+1}, []
             for mark, high, color in () if window else modes:
                 found = usable(high, rule["prominence"])
                 kept = spaced_centers(found, arrays["latitude"], arrays["longitude"], rule["spacing_km"], rule["limit"])
@@ -1487,7 +1492,7 @@ def render(arrays, cycle, hour, product, domain, target, accumulation=None, *,
             settings = kma_numeric_rule(domain, kind, look) if kma else numeric_extrema_parameters(domain, kind, model_id if public else None)
             selected=base_grid if grid is None else grid
             modes = (True,) if kind in ("precipitation", "precipitable_water") else (True, False)
-            window = window_rule(domain, kind, cycle, profile)
+            window = window_rule(domain, kind, cycle, profile, model_id)
             if window:
                 settings = {"minimum": 0, "spacing_px": 0}
             candidates = [(abs(item[2]), *item, high) for high in modes for item in
