@@ -490,7 +490,7 @@ WINDOW_RULES = {
 # cells for pressure and height, and for temperature; the other models keep the 4 cells of WINDOW_RULES. Where a field would
 # still get more than limit letters, highs and lows together, its window grows a cell at a time until it does not.
 # Counted against KMA's ECMWF charts of 2026122400, 2026122800 and 2026123012, +24 to +240 h.
-KOREA_LETTERS_CUTOVER = "2026123106"
+KOREA_LETTERS_CUTOVER = "2026123100"
 KOREA_LETTERS_LIMIT = 8
 KOREA_WINDOW_CELLS = {"gfs": (5, 4), "aigfs": (6, 5), "aifs": (3, 2)}
 

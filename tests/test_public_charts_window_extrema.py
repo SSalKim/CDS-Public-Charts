@@ -131,9 +131,11 @@ class WindowExtremaTest(unittest.TestCase):
         self.assertIs(S.window_rule("hkor", "pressure", before, model="aigfs"), S.WINDOW_RULES["hkor"]["pressure"])
         for domain, kind in (("asia", "pressure"), ("asia", "temperature"), ("hkor", "wind"), ("hkor", "vorticity"), ("hkor", "precipitation")):
             self.assertIs(S.window_rule(domain, kind, after, model="aigfs"), S.WINDOW_RULES[domain][kind])
-        self.assertEqual(policy.render_version(after, "gfs", "gph700", "hkor")-policy.render_version(before, "gfs", "gph700", "hkor"),
-                         policy.KOREA_LETTERS_RENDER_STEP)
-        self.assertEqual(policy.render_version(after, "gfs", "gph700", "asia"), policy.render_version(before, "gfs", "gph700", "asia"))
+        # The charts of the first cycle that were there before the merge stay; from the next cycle the version is a new one.
+        version = lambda cycle, domain: policy.render_version(cycle, "gfs", "gph700", domain)
+        self.assertEqual(version(after, "hkor"), version(before, "hkor"))
+        self.assertEqual(version(policy.KOREA_LETTERS_VERSION_CUTOVER, "hkor")-version(after, "hkor"), policy.KOREA_LETTERS_RENDER_STEP)
+        self.assertEqual(version(policy.KOREA_LETTERS_VERSION_CUTOVER, "asia"), version(before, "asia"))
 
     def test_a_crowded_korea_map_is_drawn_with_a_wider_window(self):
         latitude, longitude = grid("hkor")
